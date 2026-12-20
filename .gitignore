@@ -1,0 +1,13 @@
+/target/
+/tools/
+*.db
+*.db-wal
+*.db-shm
+.starcy-cache/
+/out/
+*.log
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db

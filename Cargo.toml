@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/starcy-model",
+    "crates/starcy-toolmgr",
+    "crates/starcy-native",
+    "crates/starcy-adapters",
+    "crates/starcy-intel",
+    "crates/starcy-correlate",
+    "crates/starcy-score",
+    "crates/starcy-report",
+    "crates/starcy-serve",
+    "crates/starcy-core",
+    "crates/starcy-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Starcy Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[workspace.dependencies]
+# Internal crates
+starcy-model = { path = "crates/starcy-model" }
+starcy-toolmgr = { path = "crates/starcy-toolmgr" }
+starcy-native = { path = "crates/starcy-native" }
+starcy-adapters = { path = "crates/starcy-adapters" }
+starcy-intel = { path = "crates/starcy-intel" }
+starcy-correlate = { path = "crates/starcy-correlate" }
+starcy-score = { path = "crates/starcy-score" }
+starcy-report = { path = "crates/starcy-report" }
+starcy-serve = { path = "crates/starcy-serve" }
+starcy-core = { path = "crates/starcy-core" }
+
+# Core / Async / CLI / Error / Logging
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4.5", features = ["derive", "env"] }
+indicatif = "0.17"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Serialization / Hashing / Time / FS
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+md-5 = "0.10"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+toml = "0.8"
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate", "bzip2"] }
+
+# Native Binary / Parsing / Analysis
+goblin = "0.9"
+quick-xml = "0.37"
+yara-x = "0.12"
+
+# Intel / Storage / HTTP / Serve
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Testing
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
