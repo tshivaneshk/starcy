@@ -1,34 +1,31 @@
-# Starcy Benchmarks & Memory-Guard Checks
+# Starcy benchmarks and memory checks
 
-This directory documents the repeatable performance and memory-safety checks required by `docs/spec/M8.md` and `docs/spec/acceptance.md`.
+Commands for the performance and safety checks in `docs/spec/M8.md` and `docs/spec/acceptance.md`.
 
-## Streaming 200 MiB+ Guard Test
+## 200 MiB+ streaming guard
 
-Verifies that Stage 0 streaming hashing (`compute_hashes`) handles a 205 MiB chunk-written artifact without loading it into RAM, produces deterministic lowercase SHA-256/SHA-1/MD5 digests across two passes, and rejects synthetic zip bombs across entry-byte, total-byte, and compression-ratio caps. All temporary artifacts are cleaned up automatically via `tempfile`.
+Writes a 205 MiB temp file in chunks, hashes it twice with `compute_hashes` without loading it into memory, checks that SHA-256/SHA-1/MD5 match across both passes, and verifies that synthetic zip bombs fail on entry-size, total-size, and compression-ratio limits. Temp files are removed automatically.
 
 ```powershell
 cargo test -p starcy-native --test streaming_guard -- --nocapture
 ```
 
-For release-profile throughput numbers:
+For release-mode timing:
 
 ```powershell
 cargo test --release -p starcy-native --test streaming_guard -- --nocapture
 ```
 
-## Warm-Cache Rescan Timing Check
+## Warm-cache rescan timing
 
-Verifies that rescanning an unchanged APK hits the content-addressed cache and completes in seconds:
+Compare a cold scan with a repeat scan of the same APK:
 
 ```powershell
-# Cold scan (populates cache)
 Measure-Command { .\target\release\starcy.exe scan path\to\sample.apk --profile quick --offline }
-
-# Warm rescan (should hit content-addressed cache)
-Measure-Command { .\target\release\starcy.exe scan path\to\sample.apk --profile quick --offline }
+Measure-Command { .\target\release\starcy.exe scan path\to\sample.apk --profile quick --offline --keep-cache }
 ```
 
-## Related Hardening Suites
+## Related test suites
 
 ```powershell
 cargo test -p starcy-native --test native_tests -q

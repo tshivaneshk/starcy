@@ -1,25 +1,24 @@
 # Starcy
 
-Universal, evidence-first Rust Android static-analysis engine targeting Windows 10/11 (edition 2021).
-Starcy analyzes `.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, and `.jar` artifacts across Java/Kotlin, Flutter, React Native (Hermes/JSC), Unity (Mono/IL2CPP), Xamarin/.NET MAUI, and Cordova/Ionic/Capacitor, producing a single offline interactive HTML report alongside deterministic machine-readable outputs.
+Starcy is a Rust Android static-analysis tool for Windows 10/11. It scans `.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, and `.jar` files across Java/Kotlin, Flutter, React Native (Hermes and JSC), Unity (Mono and IL2CPP), Xamarin/.NET MAUI, and Cordova/Ionic/Capacitor apps. Each scan writes an offline HTML report along with JSON, SARIF, CycloneDX SBOM, and Frida hint files.
 
 ## Quick start (Windows)
 
-Run `setup.ps1` from PowerShell to check runtimes, install Python sidecars from `requirements.txt`, download Quark rules (`freshquark`), build `target\release\starcy.exe`, and verify everything with `starcy.exe doctor`:
+Run `setup.ps1` from PowerShell. It checks your runtimes, installs the Python dependencies from `requirements.txt`, downloads Quark rules (`freshquark`), builds `target\release\starcy.exe`, and checks every tool with `starcy.exe doctor`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-To also install optional CLI tools (`Gitleaks`, `Graphviz`, `Syft`, `OSV-Scanner`, `Rizin`) via `winget`:
+Pass `-InstallCliTools` if you also want `winget` to install Gitleaks, Graphviz, Syft, OSV-Scanner, and Rizin:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1 -InstallCliTools
 ```
 
-Useful flags: `-SkipPython`, `-SkipBuild`, `-InstallCliTools`.
+Other flags: `-SkipPython` and `-SkipBuild`.
 
-Once setup finishes, scan an APK and open the report:
+After setup finishes, scan an APK and open the report:
 
 ```powershell
 .\target\release\starcy.exe scan "C:\path\to\app.apk" --out out\my-scan
@@ -27,224 +26,178 @@ Start-Process out\my-scan\report.html          # offline report
 .\target\release\starcy.exe serve out\my-scan  # interactive local server (127.0.0.1)
 ```
 
-Use `--profile quick` for a fast pass or `--deep` to add FlowDroid and Ghidra/Rizin.
+Use `--profile quick` for a fast pass, or `--deep` to add FlowDroid and Ghidra (with Rizin fallback).
 
-## Key Advantages
+## What Starcy does
 
-- **Live vulnerability intelligence (zero hardcoded CVEs):** Queries OSV.dev, NVD API 2.0, GHSA, CISA KEV, and FIRST EPSS at scan time with SQLite caching (`~/.starcy/intel.db`). No CVE IDs or vulnerable version ranges are hardcoded in source code or rules. `--offline` scans transparently report cache status and timestamps.
-- **Reachability-aware risk scoring:** Correlates findings with Androguard call-graph reachability from exported components so reachable vulnerabilities rank above unreachable code.
-- **Evidence-first findings:** Every finding carries file path, line range, snippet, source tool(s), standards mapping (OWASP MASVS v2 / MASTG, CWE, CVSS), remediation guidance with before/after examples, and a `starcy://` deep link to open the class and line in `jadx-gui`.
-- **Cross-tool correlation:** Duplicate findings reported by multiple tools merge into a single entry with all contributing `sources` preserved and upgraded confidence; repeated occurrences collapse cleanly.
-- **Offline interactive HTML report:** Single self-contained HTML file with inline CSS/JS, dark/light themes, strict CSP, and zero external CDN requests. Sample-derived strings are HTML-escaped for inert rendering.
-- **Frida handoff (`dynamic_hints.json`):** Emits deterministic targeting hints for the sibling Frida dynamic analyzer (`dimic`).
-- **Hardened Rust implementation:** Workspace-enforced `#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, and `expect_used = "deny"` in non-test code; `thiserror` in libraries and `anyhow` only in `starcy-cli`.
+- Looks up live vulnerability data at scan time from OSV.dev, NVD API 2.0, GHSA, CISA KEV, and FIRST EPSS, cached in SQLite at `~/.starcy/intel.db`. No CVE IDs or version ranges are hardcoded in source code or rules. With `--offline`, Starcy uses only the cache and prints the cache date.
+- Links findings to Androguard call-graph reachability from exported components, so issues reachable from the outside rank higher than dead code.
+- Attaches file path, line range, code snippet, source tool, MASVS v2 / MASTG / CWE / CVSS mappings, a fix example, and a `starcy://` link for `jadx-gui` to each finding.
+- Merges duplicate findings reported by multiple tools into one entry that lists every source and raises confidence.
+- Writes a single self-contained HTML report with inline CSS and JS, dark/light themes, strict CSP, and no CDN calls. Sample-derived strings are HTML-escaped so hostile app names or snippets render inert.
+- Exports `dynamic_hints.json` for the sibling Frida dynamic analyzer (`dimic`).
+- Enforces `#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, and `expect_used = "deny"` across non-test Rust code. Libraries use `thiserror`; only `starcy-cli` uses `anyhow`.
 
 ## Architecture
 
-### Workspace (11 Crates)
+### Rust workspace (11 crates)
 
-| Crate | Responsibility |
+| Crate | What it does |
 |---|---|
-| `starcy-cli` | `clap` CLI (`scan`, `serve`, `open`, `diff`, `tools`, `intel`, `rules`, `register-protocol`), `indicatif` progress, `anyhow` boundary |
-| `starcy-core` | Pipeline orchestrator (Stages 0–7), bounded `tokio` semaphore, content-addressed cache, config (`starcy.toml`), scan diffing |
-| `starcy-model` | Shared `serde` data model (`Finding`, `Evidence`, `Remediation`, `Standards`, `CveRef`, `Reachability`, `Component`, `DynamicHints`, `Report`) |
-| `starcy-adapters` | One module per external tool implementing `ToolAdapter` (JADX, APKTool, AAPT2, APKSigner, APKiD, Gitleaks, APKLeaks, Semgrep, Syft, OSV-Scanner, Blutter, Hermes, FlowDroid, Ghidra, Rizin, Baksmali, dex2jar, Python sidecars) |
-| `starcy-native` | Pure-Rust `checksec` (`goblin`), `yara-x` scanner, YAML rules engine & fixture runner, binary manifest parser, streaming zip-safe intake, framework detection, native Hermes `.hbc` metadata/string inspector, DEX metadata parser |
-| `starcy-intel` | Live OSV.dev, NVD API 2.0, GHSA, CISA KEV, FIRST EPSS clients with SQLite cache (`~/.starcy/intel.db`) |
-| `starcy-correlate` | Cross-tool deduplication, finding merge, confidence upgrade, occurrence collapse, reachability attachment |
-| `starcy-score` | Risk scoring, 0–100 posture score breakdown, OWASP MASVS v2 compliance matrix |
-| `starcy-report` | Self-contained HTML, deterministic JSON, SARIF, CycloneDX, optional PDF, and `dynamic_hints.json` renderers |
-| `starcy-serve` | `axum` loopback-only (`127.0.0.1`) report server with per-session token, strict `Origin` check, and `jadx-gui` launcher |
-| `starcy-toolmgr` | `PATH` discovery, pinned downloads into `tools/`, SHA-256 verification against `tools.lock.toml` |
+| `starcy-cli` | `clap` CLI (`scan`, `doctor`, `serve`, `open`, `diff`, `tools`, `intel`, `rules`, `register-protocol`) and progress output |
+| `starcy-core` | Pipeline runner (Stages 0 to 7), bounded `tokio` semaphore, per-app cache, `starcy.toml` config, call graph DOT/SVG export, and scan diffing |
+| `starcy-model` | Shared `serde` types (`Finding`, `Evidence`, `Remediation`, `Standards`, `CveRef`, `Reachability`, `Component`, `DynamicHints`, `Report`) |
+| `starcy-adapters` | One `ToolAdapter` module per external tool (JADX, APKTool, AAPT2, APKSigner, APKiD, Gitleaks, APKLeaks, Semgrep, Syft, OSV-Scanner, Blutter, Hermes, FlowDroid, Ghidra, Rizin, Baksmali, dex2jar, and Python sidecars) |
+| `starcy-native` | Pure-Rust ELF `checksec` (`goblin`), `yara-x` scanner, YAML rules engine and fixture runner, AXML/XML manifest parser, streaming zip-safe intake, framework detection, Hermes `.hbc` inspector, and DEX metadata parser |
+| `starcy-intel` | Live OSV.dev, NVD 2.0, GHSA, CISA KEV, and FIRST EPSS clients with SQLite cache |
+| `starcy-correlate` | Cross-tool deduplication, confidence boost, occurrence collapse, and reachability tagging |
+| `starcy-score` | Risk scoring, 0 to 100 posture score with deductions, coverage check, and MASVS v2 matrix |
+| `starcy-report` | HTML, JSON, SARIF, CycloneDX, optional PDF, and `dynamic_hints.json` renderers |
+| `starcy-serve` | `axum` loopback server (`127.0.0.1`) with per-session token, `Origin` check, jailed `/api/source`, and `jadx-gui` launcher |
+| `starcy-toolmgr` | Tool discovery (`CLI override -> PATH -> Android SDK -> tools/`), execution probes, and SHA-256 verification against `tools.lock.toml` |
 
-### Python Sidecars (3)
+### Python sidecars (3)
 
-Only tools that are Python-native use thin JSON-over-stdout worker scripts under `sidecars/python/`:
+Python-native tools run through thin JSON-over-stdout scripts in `sidecars/python/`:
 
-- `androguard_worker.py` — DEX call graph, cross-references, API usage, and permission-to-API mapping
-- `lief_worker.py` — ELF/DEX/OAT binary metadata extraction (complementing the pure-Rust `goblin` fast path)
-- `quark_worker.py` — Android behavior-chain detection
+- `androguard_worker.py`: DEX call graph, cross-references, API usage, and permission-to-API map
+- `lief_worker.py`: ELF/DEX/OAT metadata (complements the pure-Rust `goblin` fast path)
+- `quark_worker.py`: Android behavior-chain detection
 
 ### Rulesets
 
-- `rules/starcy/android_rules.yaml` — **24** native YAML rules with positive/negative test fixtures under `rules/starcy/fixtures/`
-- `rules/semgrep/android_security.yaml` — **24** Semgrep rules for Java, Kotlin, and XML
-- `rules/yara/android_security.yar` — **5** YARA-X rules (root detection, Frida/anti-tamper indicators, commercial packer markers, hardcoded PEM private keys, suspicious dynamic loading/exec)
+- `rules/starcy/android_rules.yaml`: 24 native YAML rules with positive and negative fixtures in `rules/starcy/fixtures/`
+- `rules/semgrep/android_security.yaml`: 24 Semgrep rules for Java, Kotlin, and XML
+- `rules/yara/android_security.yar`: 5 YARA-X rules (root checks, Frida/anti-tamper markers, packer signatures, PEM private keys, and dynamic loading/exec strings)
 
-### Pipeline DAG
+### Pipeline stages
 
 ```text
-Stage 0  Intake     Unpack apk/aab/xapk/apks/dex/jar, streaming hashes (SHA-256/MD5/SHA-1), file inventory
+Stage 0  Intake     Unpack apk/aab/xapk/apks/dex/jar, stream SHA-256/MD5/SHA-1 hashes, inventory files
 Stage 1  Identify   AAPT2 + native manifest parser, APKiD, framework detection, APKSigner
 Stage 2  Extract    apktool || jadx || LIEF/goblin (native libraries)
-Stage 3  Analyze    (parallel) Semgrep + native rules; Gitleaks + APKLeaks; Androguard;
-                    Quark; YARA-X; checksec-native; Syft SBOM -> OSV-Scanner + live intel;
+Stage 3  Analyze    (parallel) Semgrep + native rules; Gitleaks + APKLeaks + .so string scan;
+                    Androguard; Quark; YARA-X; checksec; Syft -> OSV-Scanner;
                     conditional Blutter / Hermes / Unity; deep mode: FlowDroid, Ghidra (Rizin fallback)
-Stage 4  Correlate  Deduplicate, merge sources, upgrade confidence, compute reachability
-Stage 5  Intel      Live CVE / KEV / EPSS enrichment (or cached --offline)
-Stage 6  Score      Risk score, posture breakdown, MASVS v2 compliance matrix
-Stage 7  Report     HTML, JSON, SARIF, CycloneDX, optional PDF, dynamic_hints.json
+Stage 4  Correlate  Merge duplicates, raise confidence, compute reachability
+Stage 5  Intel      Live CVE / KEV / EPSS lookup (or cached --offline)
+Stage 6  Score      Risk score, posture breakdown, coverage check, MASVS v2 matrix
+Stage 7  Report     HTML, JSON, SARIF, CycloneDX, optional PDF, dynamic_hints.json, call graph DOT/SVG
 ```
 
-Stages that cannot run degrade gracefully and report the exact fix command rather than failing silently.
+If a tool is missing or fails, that stage is marked `degraded` with its install command or error instead of crashing the scan.
 
-## Windows Setup & Tool Management
+## Manual setup and tool checks
 
-### Prerequisites
-
-- **Rust stable** (edition 2021) for building from source
-- **Java 17+** (for JADX, APKTool, APKSigner, FlowDroid, Ghidra, Baksmali, dex2jar)
-- **Python 3.10+** (for Androguard, LIEF, Quark Engine, APKiD, APKLeaks, Semgrep)
-
-### Build
+You need Rust stable (edition 2021) to build from source, Java 17+ for the JVM tools, and Python 3.10+ for the sidecars.
 
 ```powershell
 cargo build --release
 ```
 
-This produces `target\release\starcy.exe`.
+The binary is written to `target\release\starcy.exe`.
 
-### Tool Manager (`starcy tools`)
-
-`starcy-toolmgr` checks `PATH` first, installs pinned versions into `tools/`, and verifies SHA-256 checksums against `tools.lock.toml`.
+Check every tool and verify it actually executes:
 
 ```powershell
-# Diagnose Java 17+, Python 3.10+, and all declared tools with fix commands
-starcy tools doctor
-
-# List all declared tools and their discovery/verification status
+starcy doctor
 starcy tools list
-
-# Install specific tools (or all tools if none are named)
-starcy tools install jadx apktool gitleaks
-
-# Check/update specific tools (or all tools if none are named)
-starcy tools update jadx apktool
-
-# Machine-readable JSON output + custom lockfile/directory overrides
 starcy tools doctor --json
-starcy tools list --lockfile tools.lock.toml --tools-dir tools
+starcy tools install jadx apktool gitleaks
+starcy tools update jadx apktool
 ```
 
-## CLI Usage
-
-### Subcommands
+## CLI reference
 
 | Command | Purpose |
 |---|---|
-| `starcy scan <file>` | Analyze an Android artifact (`.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, `.jar`) |
-| `starcy serve [dir] [--port 8787]` | Start loopback-only read-only report server with JADX launch endpoint |
-| `starcy open [target] [--class ...] [--line ...]` | Open a scan report in the browser or launch a `starcy://` URI in JADX |
-| `starcy diff <old_dir> <new_dir> [--json] [--out <file>]` | Diff two scan output directories (`new`, `fixed`, `unchanged`) |
-| `starcy tools <doctor\|list\|install\|update>` | Inspect and manage external analysis tools |
-| `starcy intel <status\|update [--force]>` | Inspect or refresh `~/.starcy/intel.db` (override with `--db <path>`) |
-| `starcy rules <list\|test\|add <file>>` | List, fixture-test, or validate and add native YAML rules (override with `--dir <path>`) |
-| `starcy register-protocol` | Register the `starcy://` protocol handler for JADX deep links on Windows |
+| `starcy scan <file>` | Scan an Android package (`.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, `.jar`) |
+| `starcy doctor [--profile <p>] [--json]` | Check runtimes and verify every tool executes |
+| `starcy serve [dir] [--port 8787]` | Serve a scan report locally on `127.0.0.1` |
+| `starcy open [target] [--class ...] [--line ...]` | Open a report or dispatch a `starcy://` link to JADX |
+| `starcy diff <old_dir> <new_dir> [--json] [--out <file>]` | Compare two scans (`new`, `fixed`, `unchanged`) |
+| `starcy tools <doctor\|list\|install\|update>` | Inspect or manage external tools |
+| `starcy intel <status\|update [--force]>` | Inspect or refresh `~/.starcy/intel.db` (override with `--db`) |
+| `starcy rules <list\|test\|add <file>>` | List, test, or add native YAML rules |
+| `starcy register-protocol` | Register the `starcy://` URL handler on Windows (HKCU, no admin) |
 
-### Scan Profiles
+### Scan profiles
 
-| Profile | Flag | Description |
+| Profile | Flag | What it runs |
 |---|---|---|
-| `quick` | `--profile quick` | Fast triage profile |
-| `standard` | `--profile standard` (default) | Balanced full static analysis |
-| `deep` | `--profile deep` or `--deep` | Enables heavy analysis stages (FlowDroid, Ghidra with Rizin fallback; double semaphore weight) |
+| `quick` | `--profile quick` | Fast triage, skips heavy decompilers and SAST |
+| `standard` | `--profile standard` (default) | All non-deep stages |
+| `deep` | `--profile deep` or `--deep` | Adds FlowDroid and Ghidra (Rizin fallback) |
 
-### Common Scan & CI Flags
+### Common flags
 
 ```powershell
-# Standard scan (outputs json, sarif, cdx, html by default into starcy-out/)
+# Standard scan (writes json, sarif, cdx, html, dynamic_hints.json)
 starcy scan app.apk -o out\app
 
-# CI scan: offline intel, SARIF + JSON only, fail on High+, quiet stderr/progress
+# CI scan: offline intel, JSON + SARIF only, fail on High or Critical, quiet output
 starcy scan app.apk -o out\app --offline --format json,sarif --fail-on high --quiet
 
-# Refresh live vulnerability intel cache explicitly
+# Force fresh intel lookup
 starcy scan app.apk -o out\app --refresh-intel
 
-# Deep scan with baseline comparison (adds diff section when html format is enabled)
+# Deep scan compared against an earlier baseline
 starcy scan app-v2.apk -o out\v2 --deep --baseline out\v1
 
-# Run only specific stages or skip specific tools
+# Cache control (default auto-cleans only this app's workdir)
+starcy scan app.apk -o out\app --clean-cache
+starcy scan app.apk -o out\app --keep-cache
+
+# Override a specific tool path or pass a GitHub token for GHSA rate limits
+starcy scan app.apk --tool-path jadx=C:\tools\jadx\bin\jadx.bat --blutter-path C:\tools\blutter\blutter.py
+starcy scan app.apk --github-token $env:GITHUB_TOKEN
+
+# Run only selected stages or skip specific tools
 starcy scan app.apk --only stage0,stage1 --skip apkid,apksigner --threads 4 --config starcy.toml
 ```
 
-Supported `--format` values (comma-separated): `json`, `sarif`, `cdx` (alias `cyclonedx`), `html`, `pdf`.
-Supported `--fail-on` thresholds: `critical`, `high`, `medium`, `low`, `info`.
+Supported `--format` values: `json`, `sarif`, `cdx` (or `cyclonedx`), `html`, `pdf`.
+Supported `--fail-on` values: `critical`, `high`, `medium`, `low`, `info`.
 
-### Intel & Rules Commands
+### Intel and rules
 
 ```powershell
 starcy intel status
 starcy intel update --force
-starcy intel status --db C:\path\to\intel.db --json
-
 starcy rules list
 starcy rules test
 starcy rules add my-rule.yaml
-starcy rules list --dir rules\starcy --json
 ```
 
-### Diffing Two Scans
+### Diff and local server
 
 ```powershell
 starcy diff out\v1 out\v2
 starcy diff out\v1 out\v2 --json --out out\diff.json
-```
 
-### Interactive Report Server & JADX Deep Links
-
-```powershell
 starcy register-protocol
 starcy serve out\app --port 8787
 starcy open "starcy://open?scan=out/app&class=com.example.MainActivity&line=42"
 ```
 
-## Rule Authoring Guide
+## Writing rules
 
-Starcy supports three rule formats:
+1. Native Starcy YAML (`rules/starcy/android_rules.yaml`): runs in-process with no external binary. Fields are `id`, `title`, `category`, `severity`, `confidence`, `languages`, `pattern`, `regex`, `negative_pattern`, `summary`, `impact`, `masvs`, `mastg`, `cwe`, `remediation_summary`, `before`, and `after`. Add a rule with `starcy rules add path\to\new_rule.yaml`, pair it with `<rule-id>.pos.<ext>` and `<rule-id>.neg.<ext>` fixtures under `rules/starcy/fixtures/`, register them in `fixtures.yaml`, and run `starcy rules test`.
+2. Semgrep (`rules/semgrep/android_security.yaml`): standard Semgrep YAML rules for `java`, `kotlin`, and `xml` with `metadata` keys `category`, `severity`, `masvs`, `mastg`, `cwe`, `remediation_summary`, `before`, and `after`.
+3. YARA-X (`rules/yara/android_security.yar`): compiled in-process by `yara-x` and run across extracted files and native libraries. Include `meta` fields `description`, `author`, `severity`, `category`, and `masvs`.
 
-1. **Native Starcy YAML rules (`rules/starcy/android_rules.yaml`)**
-   - Executed directly by `starcy-native` with zero external binary dependencies.
-   - Fields: `id`, `title`, `category`, `severity`, `confidence`, `languages`, `pattern`, `regex`, `negative_pattern`, `summary`, `impact`, `masvs`, `mastg`, `cwe`, `remediation_summary`, `before`, `after`.
-   - Validate and register a new rule file with:
-     ```powershell
-     starcy rules add path\to\new_rule.yaml
-     ```
-   - Pair every rule with positive (`<rule-id>.pos.<ext>`) and negative (`<rule-id>.neg.<ext>`) fixtures in `rules/starcy/fixtures/` registered in `fixtures.yaml`, then run:
-     ```powershell
-     starcy rules test
-     ```
+## Frida integration (`dynamic_hints.json`)
 
-2. **Semgrep rules (`rules/semgrep/android_security.yaml`)**
-   - Standard Semgrep YAML rules targeting `java`, `kotlin`, and `xml`.
-   - Include `metadata` keys `category`, `severity`, `masvs`, `mastg`, `cwe`, `remediation_summary`, `before`, and `after` so normalized findings integrate seamlessly into the HTML report and MASVS matrix.
+Every scan writes `dynamic_hints.json` (schema `1.0`) for the sibling Frida analyzer (`dimic`). It lists `schema_version`, `package_name`, `exported_components`, `deep_links`, `webview_js_bridges`, `crypto_call_sites`, `pinning_classes`, `native_libs`, and `interesting_classes`.
 
-3. **YARA-X rules (`rules/yara/android_security.yar`)**
-   - Compiled and executed in-process by the `yara-x` Rust crate across extracted APK content and native libraries.
-   - Include `meta` fields `description`, `author`, `severity`, `category`, and `masvs`.
+## Safety guarantees
 
-## Integration with Sibling Frida Dynamic Analyzer (`dynamic_hints.json`)
+Starcy treats every APK, manifest, filename, and tool output as untrusted input:
 
-Every scan emits `dynamic_hints.json` (schema version `1.0`) designed for consumption by the sibling Frida dynamic security analysis project (`dimic`). It deterministically summarizes static targets worth instrumenting dynamically:
-
-- `schema_version`, `package_name`
-- `exported_components` (name, kind, guarding permission, actions, deep links, risk note when unguarded)
-- `deep_links` (App Links and custom URI schemes)
-- `webview_js_bridges` (`addJavascriptInterface` sites)
-- `crypto_call_sites` (locations of cryptographic API usage)
-- `pinning_classes` (`TrustManager` / `HostnameVerifier` / pinning candidates)
-- `native_libs` (shared libraries in the APK)
-- `interesting_classes` (application class, auth, storage, anti-tamper, and root-check candidates)
-
-## Hostile-Input Safety Guarantees
-
-Starcy treats every input artifact, manifest, filename, and tool output as hostile:
-
-- **Memory-safe Rust:** `#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, and `expect_used = "deny"` enforced workspace-wide.
-- **Zip-slip & zip-bomb defenses:** Streaming intake (`starcy-native`) sanitizes all archive paths and enforces default limits of **512 MiB** per entry (`DEFAULT_MAX_ENTRY_BYTES`), **2 GiB** total extracted size (`DEFAULT_MAX_TOTAL_BYTES`), **50,000** files (`DEFAULT_MAX_FILE_COUNT`), and **100.0×** compression ratio (`DEFAULT_MAX_COMPRESSION_RATIO`).
-- **No sample execution:** Starcy never executes target APK code.
-- **Safe subprocess execution:** Argument arrays only (no shell interpolation), `PathBuf` handling for Windows spaces/long paths, hard timeouts, and process-tree termination (including Windows child processes).
-- **Inert HTML reports & strict CSP:** All sample-derived strings are HTML-escaped, and reports carry the policy:
-  `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'`
-- **Loopback-only local server:** `starcy serve` binds exclusively to `127.0.0.1`, enforces a random per-session token, and performs strict `Origin` verification to prevent CSRF and DNS-rebinding attacks from arbitrary browser tabs.
-- **Deterministic output:** Findings are stably hashed and sorted so repeated scans on identical inputs and tool versions emit byte-identical JSON.
+- Rust code compiles with `#![forbid(unsafe_code)]`, `unwrap_used = "deny"`, and `expect_used = "deny"` outside tests.
+- Archive extraction blocks zip-slip paths and symlinks, with default caps of 512 MiB per entry, 2 GiB total extracted bytes, 50,000 files, and 100.0x compression ratio.
+- Target APK code is never executed.
+- External tools run via argument arrays (no shell interpolation) with hard timeouts and process-tree termination on Windows.
+- Sample-derived text in `report.html` is HTML-escaped under the CSP `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'`.
+- `starcy serve` binds to `127.0.0.1` only, checks a random per-session token, and validates `Origin`.
+- Findings have stable hashed IDs and sorted order, so identical inputs and tool versions produce byte-identical JSON.
