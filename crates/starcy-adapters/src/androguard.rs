@@ -256,6 +256,7 @@ pub fn androguard_health(
             fix_command: None,
             duration_ms,
             cache_hit,
+            stderr: None,
         },
         AndroguardResult::Unavailable { error, fix_command } => StageHealth {
             stage: "androguard".into(),
@@ -264,6 +265,7 @@ pub fn androguard_health(
             fix_command: fix_command.clone(),
             duration_ms,
             cache_hit,
+            stderr: None,
         },
         AndroguardResult::Error { error } => StageHealth {
             stage: "androguard".into(),
@@ -272,6 +274,7 @@ pub fn androguard_health(
             fix_command: None,
             duration_ms,
             cache_hit,
+            stderr: None,
         },
     }
 }

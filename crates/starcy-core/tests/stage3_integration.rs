@@ -28,6 +28,8 @@ fn empty_tool_manager(temp: &Path) -> ToolManager {
         extra_search_dirs: Vec::new(),
         include_android_sdk: false,
         include_path_env: false,
+        overrides: Default::default(),
+        path_env_override: None,
     };
     ToolManager::new(lock, disc)
 }

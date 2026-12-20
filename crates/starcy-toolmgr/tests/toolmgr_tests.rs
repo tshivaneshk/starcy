@@ -3,6 +3,7 @@ use starcy_toolmgr::{
     verify_sha256, DiscoveryConfig, DiscoverySource, InstallAction, ToolError, ToolManager,
     ToolStatus, ToolsLockfile,
 };
+use std::collections::BTreeMap;
 use std::fs;
 use tempfile::TempDir;
 
@@ -262,5 +263,122 @@ install_hint = "manual install unpinned_tool"
         mgr.install_local_verified("unpinned_tool", &incoming, Some(&"f".repeat(64))),
         Err(ToolError::ChecksumMismatch { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn discovery_finds_stub_on_path_without_tools_dir_and_respects_priority() -> TestResult {
+    let tmp = TempDir::new()?;
+    let path_dir = tmp.path().join("fake_path_bin");
+    fs::create_dir_all(&path_dir)?;
+
+    let (stub_name, stub_body) = if cfg!(windows) {
+        ("stubtool.cmd", "@echo off\r\necho stubtool 1.2.3\r\n")
+    } else {
+        ("stubtool", "#!/bin/sh\necho stubtool 1.2.3\n")
+    };
+    let path_stub = path_dir.join(stub_name);
+    fs::write(&path_stub, stub_body)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path_stub)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path_stub, perms)?;
+    }
+
+    // 1. No tools/ folder exists at all -> PATH resolves it.
+    let nonexistent_tools = tmp.path().join("does_not_exist_tools");
+    let mut cfg = DiscoveryConfig::with_tools_dir(&nonexistent_tools);
+    cfg.include_android_sdk = false;
+    cfg.include_path_env = true;
+    cfg.path_env_override = Some(std::env::join_paths([&path_dir])?);
+
+    let found = discover_tool("stubtool", &["stubtool".to_string()], &cfg)
+        .ok_or("expected stubtool to be discovered on PATH")?;
+    assert_eq!(found.source, DiscoverySource::PathEnv);
+    assert_eq!(found.path, path_stub);
+
+    // 2. LocalTools present, but PathEnv still beats LocalTools.
+    let local_tools = tmp.path().join("tools");
+    let local_bin_dir = local_tools.join("stubtool");
+    fs::create_dir_all(&local_bin_dir)?;
+    let local_stub = local_bin_dir.join(stub_name);
+    fs::write(&local_stub, stub_body)?;
+
+    cfg.tools_dir = local_tools.clone();
+    let found_path_over_local = discover_tool("stubtool", &["stubtool".to_string()], &cfg)
+        .ok_or("expected stubtool to be discovered")?;
+    assert_eq!(found_path_over_local.source, DiscoverySource::PathEnv);
+    assert_eq!(found_path_over_local.path, path_stub);
+
+    // 3. CliOverride beats PathEnv (and LocalTools).
+    let override_dir = tmp.path().join("cli_override");
+    fs::create_dir_all(&override_dir)?;
+    let override_stub = override_dir.join(stub_name);
+    fs::write(&override_stub, stub_body)?;
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("stubtool".to_string(), override_stub.clone());
+    cfg.overrides = overrides;
+
+    let found_override = discover_tool("stubtool", &["stubtool".to_string()], &cfg)
+        .ok_or("expected stubtool to be discovered via CliOverride")?;
+    assert_eq!(found_override.source, DiscoverySource::CliOverride);
+    assert_eq!(found_override.path, override_stub);
+
+    // 4. Doctor runs execution probe on discovered stub and marks it usable.
+    let toml = r#"
+schema_version = 1
+[tools.stubtool]
+kind = "binary"
+version = "1.2.3"
+pinned = false
+executables = ["stubtool", "st"]
+version_args = ["--version"]
+"#;
+    let lock = ToolsLockfile::from_toml_str(toml)?;
+    let mgr = ToolManager::new(lock, cfg);
+    let report = mgr.doctor_for_profile(None);
+    let tool = report
+        .tools
+        .iter()
+        .find(|t| t.id == "stubtool")
+        .ok_or("stubtool missing from doctor report")?;
+    assert_eq!(tool.status, ToolStatus::Found);
+    assert_eq!(tool.resolution_tier, Some(DiscoverySource::CliOverride));
+    assert_eq!(tool.aliases_checked, vec!["stubtool", "st"]);
+    assert!(tool.usable, "expected stubtool probe to succeed: {tool:?}");
+    assert!(
+        tool.probe_output
+            .as_deref()
+            .is_some_and(|s| s.contains("stubtool 1.2.3")),
+        "unexpected probe_output: {:?}",
+        tool.probe_output
+    );
+    Ok(())
+}
+
+#[test]
+fn lockfile_includes_rizin_ghidra_blutter_aliases() -> TestResult {
+    let lock = ToolsLockfile::default_lockfile()?;
+    assert_eq!(
+        lock.tools["rizin"].executables,
+        vec!["rizin", "rz", "rz-bin"]
+    );
+    assert_eq!(
+        lock.tools["ghidra"].executables,
+        vec![
+            "analyzeHeadless",
+            "analyzeHeadless.bat",
+            "ghidraRun",
+            "ghidraRun.bat"
+        ]
+    );
+    assert_eq!(
+        lock.tools["blutter"].executables,
+        vec!["blutter", "blutter.py"]
+    );
     Ok(())
 }

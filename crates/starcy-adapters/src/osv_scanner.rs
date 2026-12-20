@@ -435,7 +435,11 @@ impl ToolAdapter for OsvScannerAdapter {
             permits: 1,
         };
 
-        run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await
+        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
+        if raw.exit_code == Some(127) {
+            raw.stdout.clear();
+        }
+        Ok(raw)
     }
 
     fn normalize(&self, raw: RawOutput) -> Vec<Finding> {

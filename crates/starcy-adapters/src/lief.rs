@@ -176,6 +176,7 @@ pub fn lief_health(result: &LiefResult, duration_ms: u64, cache_hit: bool) -> St
             fix_command: None,
             duration_ms,
             cache_hit,
+            stderr: None,
         },
         LiefResult::Unavailable { error, fix_command } => StageHealth {
             stage: "lief".into(),
@@ -184,6 +185,7 @@ pub fn lief_health(result: &LiefResult, duration_ms: u64, cache_hit: bool) -> St
             fix_command: fix_command.clone(),
             duration_ms,
             cache_hit,
+            stderr: None,
         },
         LiefResult::Error { error, .. } => StageHealth {
             stage: "lief".into(),
@@ -192,6 +194,7 @@ pub fn lief_health(result: &LiefResult, duration_ms: u64, cache_hit: bool) -> St
             fix_command: None,
             duration_ms,
             cache_hit,
+            stderr: None,
         },
     }
 }

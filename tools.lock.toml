@@ -84,7 +84,7 @@ category = "secrets"
 version = "2.6.3"
 pinned = false
 executables = ["apkleaks"]
-version_args = ["-v"]
+version_args = ["-h"]
 requires = ["python>=3.10"]
 install_hint = "pip install apkleaks"
 
@@ -173,10 +173,10 @@ kind = "binary"
 category = "flutter"
 version = "0.0.0"
 pinned = false
-executables = ["blutter"]
+executables = ["blutter", "blutter.py"]
 version_args = ["--help"]
 requires = ["python>=3.10"]
-install_hint = "Build Blutter from source and place in tools/blutter/ (needed only for Flutter apps)"
+install_hint = "Build Blutter from source and pass --blutter-path or place in tools/blutter/ (needed only for Flutter apps)"
 
 [tools.hermes]
 display_name = "Hermes Disassembler (hbctool / hermes-dec)"
@@ -206,7 +206,7 @@ kind = "binary"
 category = "native"
 version = "11.2.1"
 pinned = false
-executables = ["analyzeHeadless", "ghidraRun"]
+executables = ["analyzeHeadless", "analyzeHeadless.bat", "ghidraRun", "ghidraRun.bat"]
 version_args = []
 requires = ["java>=17"]
 install_hint = "Install Ghidra and add support/ to PATH or place in tools/ghidra/"
@@ -217,7 +217,7 @@ kind = "binary"
 category = "native"
 version = "0.7.4"
 pinned = false
-executables = ["rizin"]
+executables = ["rizin", "rz", "rz-bin"]
 version_args = ["-v"]
 requires = []
 install_hint = "Install Rizin from official releases or scoop/choco into tools/rizin/"

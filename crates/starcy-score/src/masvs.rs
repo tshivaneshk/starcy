@@ -438,7 +438,7 @@ pub fn build_masvs_matrix(report: &Report) -> Vec<MasvsControlResult> {
         "MASVS-RESILIENCE-1",
         "RESILIENCE",
         "Device integrity and root detection",
-        None,
+        Some(Category::Resilience),
         "Runtime root/tamper detection effectiveness requires dynamic verification.",
     ));
     {

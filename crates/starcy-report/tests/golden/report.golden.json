@@ -1,5 +1,6 @@
 {
   "behavior_chains": [],
+  "cache_mode": "auto_clean",
   "call_graph": [],
   "endpoints": [],
   "findings": [
@@ -339,6 +340,7 @@
       }
     ],
     "grade": "D",
+    "low_confidence": false,
     "score": 64.0
   },
   "secrets": [],

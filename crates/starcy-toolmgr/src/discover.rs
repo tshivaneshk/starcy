@@ -1,21 +1,26 @@
-//! Cross-platform tool discovery across `tools/`, Android SDKs, and `PATH`.
+//! Cross-platform tool discovery across CLI overrides, `PATH`, Android SDKs, and bundled `tools/`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Where a discovered tool binary was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoverySource {
-    LocalTools,
-    ExtraDir,
-    AndroidSdk,
+    CliOverride,
     PathEnv,
+    AndroidSdk,
+    ExtraDir,
+    LocalTools,
 }
 
 /// Configuration for tool discovery search paths.
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
+    /// Explicit CLI/config overrides mapping `tool_id -> executable_or_dir_path`.
+    pub overrides: BTreeMap<String, PathBuf>,
     /// Local Starcy `tools/` directory (e.g. `<workspace>/tools`).
     pub tools_dir: PathBuf,
     /// Additional user-configured search directories.
@@ -24,15 +29,19 @@ pub struct DiscoveryConfig {
     pub include_android_sdk: bool,
     /// Whether to inspect the process `PATH` environment variable.
     pub include_path_env: bool,
+    /// Optional custom `PATH` value used instead of `std::env::var_os("PATH")` (useful for tests).
+    pub path_env_override: Option<OsString>,
 }
 
 impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
+            overrides: BTreeMap::new(),
             tools_dir: PathBuf::from("tools"),
             extra_search_dirs: Vec::new(),
             include_android_sdk: true,
             include_path_env: true,
+            path_env_override: None,
         }
     }
 }
@@ -44,6 +53,12 @@ impl DiscoveryConfig {
             tools_dir: tools_dir.into(),
             ..Default::default()
         }
+    }
+
+    /// Attaches explicit CLI/config tool path overrides.
+    pub fn with_overrides(mut self, overrides: BTreeMap<String, PathBuf>) -> Self {
+        self.overrides = overrides;
+        self
     }
 }
 
@@ -180,33 +195,59 @@ fn local_tools_dirs(tools_dir: &Path, tool_id: &str) -> Vec<PathBuf> {
     ]
 }
 
-/// Discovers a tool executable across local `tools/`, extra dirs, Android SDKs, and `PATH`.
+/// Discovers a tool executable in strict priority order:
+/// 1. Explicit CLI/config override (`config.overrides`)
+/// 2. System `PATH` (and Android SDK directories)
+/// 3. Extra configured search directories
+/// 4. Bundled `tools/<tool_id>/` (relative to `config.tools_dir` and next to `current_exe()`)
 pub fn discover_tool(
     tool_id: &str,
     executables: &[String],
     config: &DiscoveryConfig,
 ) -> Option<DiscoveredTool> {
+    // 1. Explicit CLI/config override.
+    if let Some(override_path) = config.overrides.get(tool_id) {
+        if override_path.is_file() {
+            return Some(DiscoveredTool {
+                path: override_path.clone(),
+                source: DiscoverySource::CliOverride,
+            });
+        }
+        if override_path.is_dir() && !executables.is_empty() {
+            for dir in [
+                override_path.clone(),
+                override_path.join("bin"),
+                override_path.join("support"),
+            ] {
+                if let Some(path) = find_in_dir(&dir, executables) {
+                    return Some(DiscoveredTool {
+                        path,
+                        source: DiscoverySource::CliOverride,
+                    });
+                }
+            }
+        }
+    }
+
     if executables.is_empty() {
         return None;
     }
 
-    // 1. Local tools/ directory.
-    for dir in local_tools_dirs(&config.tools_dir, tool_id) {
-        if let Some(path) = find_in_dir(&dir, executables) {
-            return Some(DiscoveredTool {
-                path,
-                source: DiscoverySource::LocalTools,
-            });
-        }
-    }
-
-    // 2. Extra configured directories.
-    for dir in &config.extra_search_dirs {
-        if let Some(path) = find_in_dir(dir, executables) {
-            return Some(DiscoveredTool {
-                path,
-                source: DiscoverySource::ExtraDir,
-            });
+    // 2. Process PATH (or test override).
+    if config.include_path_env {
+        let path_os = config
+            .path_env_override
+            .clone()
+            .or_else(|| std::env::var_os("PATH"));
+        if let Some(path_os) = path_os {
+            for dir in std::env::split_paths(&path_os) {
+                if let Some(path) = find_in_dir(&dir, executables) {
+                    return Some(DiscoveredTool {
+                        path,
+                        source: DiscoverySource::PathEnv,
+                    });
+                }
+            }
         }
     }
 
@@ -224,15 +265,37 @@ pub fn discover_tool(
         }
     }
 
-    // 4. Process PATH.
-    if config.include_path_env {
-        if let Some(path_os) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_os) {
-                if let Some(path) = find_in_dir(&dir, executables) {
-                    return Some(DiscoveredTool {
-                        path,
-                        source: DiscoverySource::PathEnv,
-                    });
+    // 4. Extra configured directories.
+    for dir in &config.extra_search_dirs {
+        if let Some(path) = find_in_dir(dir, executables) {
+            return Some(DiscoveredTool {
+                path,
+                source: DiscoverySource::ExtraDir,
+            });
+        }
+    }
+
+    // 5. Bundled tools/ directory (configured tools_dir, then next to current_exe()).
+    for dir in local_tools_dirs(&config.tools_dir, tool_id) {
+        if let Some(path) = find_in_dir(&dir, executables) {
+            return Some(DiscoveredTool {
+                path,
+                source: DiscoverySource::LocalTools,
+            });
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let bundled_tools_dir = exe_dir.join("tools");
+            if bundled_tools_dir != config.tools_dir && bundled_tools_dir.is_dir() {
+                for dir in local_tools_dirs(&bundled_tools_dir, tool_id) {
+                    if let Some(path) = find_in_dir(&dir, executables) {
+                        return Some(DiscoveredTool {
+                            path,
+                            source: DiscoverySource::LocalTools,
+                        });
+                    }
                 }
             }
         }

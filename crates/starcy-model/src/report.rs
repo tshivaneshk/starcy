@@ -4,8 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{
-    BehaviorChain, CallEdge, NativeLibInfo, NetworkEndpoint, SbomComponent, SecretFinding,
-    StageHealth, TaintPath,
+    BehaviorChain, CallEdge, CallGraphIndex, CallGraphMeta, NativeLibInfo, NetworkEndpoint,
+    SbomComponent, SecretFinding, StageHealth, TaintPath,
 };
 use crate::component::{AppMetadata, PackerDetection, SigningInfo};
 use crate::context::Hashes;
@@ -63,6 +63,15 @@ pub struct Report {
     /// Extracted call graph edges (optional / summarized).
     #[serde(default)]
     pub call_graph: Vec<CallEdge>,
+    /// Metadata describing call graph size and truncation, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_graph_meta: Option<CallGraphMeta>,
+    /// Security-categorized call graph index, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_graph_index: Option<CallGraphIndex>,
+    /// Cache lifecycle mode used during this scan.
+    #[serde(default)]
+    pub cache_mode: CacheMode,
     /// Risk score breakdown (0..=100).
     #[serde(default)]
     pub score: ScoreBreakdown,
@@ -76,6 +85,51 @@ pub struct Report {
 
 fn default_report_schema() -> String {
     "1.0".to_string()
+}
+
+/// Cache lifecycle mode used for the scan run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMode {
+    #[default]
+    AutoClean,
+    CleanCache,
+    KeepCache,
+}
+
+/// Summary of pipeline stage and OWASP MASVS assessment coverage.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CoverageSummary {
+    /// Number of stages that completed cleanly (`StageStatus::Ok`).
+    #[serde(default)]
+    pub stages_ok: usize,
+    /// Number of stages that ran in degraded mode (`StageStatus::Degraded`).
+    #[serde(default)]
+    pub stages_degraded: usize,
+    /// Number of stages that were skipped (`StageStatus::Skipped`).
+    #[serde(default)]
+    pub stages_skipped: usize,
+    /// Number of stages that failed (`StageStatus::Failed`).
+    #[serde(default)]
+    pub stages_failed: usize,
+    /// Percentage of stages that ran successfully or degraded (0.0..=100.0).
+    #[serde(default)]
+    pub stage_coverage_pct: f32,
+    /// Number of MASVS controls actively assessed (Pass/Fail/Warning).
+    #[serde(default)]
+    pub masvs_assessed: usize,
+    /// Total number of MASVS controls in the matrix.
+    #[serde(default)]
+    pub masvs_total: usize,
+    /// Percentage of MASVS controls assessed (0.0..=100.0).
+    #[serde(default)]
+    pub masvs_coverage_pct: f32,
+    /// True when coverage is too low to trust the posture score.
+    #[serde(default)]
+    pub low_confidence: bool,
+    /// Optional explanation for why the scan is marked low confidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_confidence_reason: Option<String>,
 }
 
 /// Compliance status for a single OWASP MASVS control.
@@ -118,6 +172,12 @@ pub struct ScoreBreakdown {
     /// Individual deductions applied to the starting score of 100.
     #[serde(default)]
     pub deductions: Vec<ScoreDeduction>,
+    /// Optional stage and MASVS coverage summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageSummary>,
+    /// True when scan coverage is too low to treat the score as high confidence.
+    #[serde(default)]
+    pub low_confidence: bool,
 }
 
 impl Default for ScoreBreakdown {
@@ -126,6 +186,8 @@ impl Default for ScoreBreakdown {
             score: 100.0,
             grade: "A".to_string(),
             deductions: Vec::new(),
+            coverage: None,
+            low_confidence: false,
         }
     }
 }

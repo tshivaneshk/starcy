@@ -290,6 +290,8 @@ async fn pipeline_stage45_deterministic_json_output() -> Result<(), Box<dyn std:
             extra_search_dirs: Vec::new(),
             include_android_sdk: false,
             include_path_env: false,
+            overrides: Default::default(),
+            path_env_override: None,
         },
     );
 

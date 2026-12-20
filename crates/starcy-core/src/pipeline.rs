@@ -2,13 +2,15 @@
 //! (checksec, YARA-X, secret/endpoint scanning, native rules, library
 //! fingerprinting, DEX metadata, SAST, sidecars, and SBOM) pipeline orchestrator.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use starcy_adapters::{
     analyze_capacitor_config, analyze_cordova_config_xml, androguard_health, degraded_health,
     has_hermes_magic, health_from_result, inspect_hermes_bundle, lief_health,
@@ -29,7 +31,7 @@ use starcy_correlate::correlate_and_enrich_reachability;
 use starcy_intel::{IntelCache, IntelClients, IntelEngine};
 use starcy_model::{
     compute_finding_id, sort_components, sort_findings, sort_stage_health, AppContext,
-    BehaviorChain, CallEdge, Category, Confidence, Evidence, ExportedComponent, Finding,
+    BehaviorChain, CacheMode, CallEdge, Category, Confidence, Evidence, ExportedComponent, Finding,
     MasvsStatus, NativeLibInfo, NetworkEndpoint, PackerDetection, Reachability, ReachabilityLevel,
     Remediation, Report, SbomComponent, ScoreBreakdown, SecretFinding, Severity, SigningInfo,
     StageHealth, StageStatus, Standards, TaintPath, Workdir,
@@ -48,6 +50,9 @@ use starcy_toolmgr::{check_python, ToolManager, MIN_PYTHON_MAJOR, MIN_PYTHON_MIN
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+use crate::call_graph::{
+    build_call_graph_summary, write_call_graph_artifacts, DEFAULT_MAX_CALL_GRAPH_EDGES,
+};
 use crate::config::StarcyConfig;
 use crate::error::CoreError;
 
@@ -96,6 +101,12 @@ pub struct ScanOptions {
     pub output_formats: Vec<String>,
     /// Optional pre-constructed `ToolManager` (useful for tests).
     pub tool_manager: Option<ToolManager>,
+    /// Cache lifecycle mode for per-app workdir management.
+    pub cache_mode: CacheMode,
+    /// Optional explicit tool path overrides (tool_id -> path).
+    pub tool_overrides: BTreeMap<String, PathBuf>,
+    /// Optional GitHub token for authenticated tool downloads.
+    pub github_token: Option<String>,
 }
 
 impl ScanOptions {
@@ -120,6 +131,9 @@ impl ScanOptions {
                 "cdx".to_string(),
             ],
             tool_manager: None,
+            cache_mode: CacheMode::AutoClean,
+            tool_overrides: BTreeMap::new(),
+            github_token: None,
         }
     }
 
@@ -266,7 +280,29 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
 
     let started_at = options.fixed_timestamp.unwrap_or_else(Utc::now);
-    let workdir = options.out_dir.join("work");
+    let work_root = options.out_dir.join("work");
+    let sha12 = compute_file_sha256_prefix(&options.input_path, 12)?;
+    let app_slug = sanitize_workdir_name(
+        options
+            .input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("app"),
+    );
+    let workdir = work_root.join(format!("{app_slug}-{sha12}"));
+    match options.cache_mode {
+        CacheMode::CleanCache => {
+            if work_root.exists() {
+                let _ = std::fs::remove_dir_all(&work_root);
+            }
+        }
+        CacheMode::AutoClean => {
+            if workdir.exists() {
+                let _ = std::fs::remove_dir_all(&workdir);
+            }
+        }
+        CacheMode::KeepCache => {}
+    }
     let extracted_dir = workdir.join("extracted");
     std::fs::create_dir_all(&workdir).map_err(|source| CoreError::Io {
         path: workdir.clone(),
@@ -297,6 +333,39 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             options.config.tools_dir.as_deref(),
         ),
     };
+
+    // Part A5: deep_preflight check when deep profile is active.
+    if options.is_deep() {
+        let deep_tools = ["flowdroid", "ghidra", "rizin", "jadx", "apktool"];
+        let mut usable = 0usize;
+        if let Ok(tm) = &tool_manager {
+            for id in deep_tools {
+                if options.tool_overrides.contains_key(id) || tm.locate(id).is_ok() {
+                    usable += 1;
+                }
+            }
+        }
+        let total = deep_tools.len();
+        eprintln!("--deep requested: {usable}/{total} deep-relevant tools usable");
+        let status = if usable == total {
+            StageStatus::Ok
+        } else {
+            StageStatus::Degraded
+        };
+        stage_health.push(StageHealth {
+            stage: "deep_preflight".to_string(),
+            status,
+            message: format!("{usable}/{total} deep-relevant tools usable"),
+            fix_command: if usable < total {
+                Some("starcy tools install --deep".to_string())
+            } else {
+                None
+            },
+            duration_ms: 0,
+            cache_hit: false,
+            stderr: None,
+        });
+    }
 
     // -----------------------------------------------------------------------
     // Stage 0: Intake (streaming hashes, format detection, safe extraction)
@@ -388,6 +457,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
                 fix_command: None,
                 duration_ms: 0,
                 cache_hit: false,
+                stderr: None,
             });
         }
 
@@ -473,6 +543,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
                 fix_command: None,
                 duration_ms: 0,
                 cache_hit: false,
+                stderr: None,
             });
         }
     }
@@ -888,6 +959,31 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| options.input_path.display().to_string());
 
+    let exported_for_cg: Vec<ExportedComponent> = ctx
+        .metadata
+        .components
+        .iter()
+        .filter(|c| c.exported)
+        .map(|c| ExportedComponent {
+            name: c.name.clone(),
+            kind: c.kind,
+            permission: c.permission.clone(),
+            actions: c
+                .intent_filters
+                .iter()
+                .flat_map(|f| f.actions.iter().cloned())
+                .collect(),
+            deep_links: c.deep_links.clone(),
+            risk_note: None,
+        })
+        .collect();
+    let cg_summary = build_call_graph_summary(
+        &call_graph,
+        &exported_for_cg,
+        &findings,
+        DEFAULT_MAX_CALL_GRAPH_EDGES,
+    );
+
     let mut report = Report {
         schema_version: "1.0".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -906,11 +1002,17 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         secrets,
         behavior_chains,
         taint_paths,
-        call_graph,
+        call_graph: cg_summary.edges,
+        call_graph_meta: Some(cg_summary.meta),
+        call_graph_index: Some(cg_summary.index),
+        cache_mode: options.cache_mode,
         score: ScoreBreakdown::default(),
         masvs: Vec::new(),
         dynamic_hints: None,
     };
+
+    // Part C5: strip local absolute paths before Stage 6/7.
+    sanitize_report_paths(&mut report, &extracted_dir, &options.input_path);
 
     // -----------------------------------------------------------------------
     // Stage 6: Score (priority sorting, 0-100 posture score, MASVS v2 matrix)
@@ -954,11 +1056,22 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     // -----------------------------------------------------------------------
     // Stage 7: Structured machine-readable outputs
     // -----------------------------------------------------------------------
-    let written_outputs = if options.write_report {
+    let mut written_outputs = if options.write_report {
         write_outputs(&report, &options.out_dir, &options.output_formats)?
     } else {
         Vec::new()
     };
+    if options.write_report {
+        if let Some(cg_index) = &report.call_graph_index {
+            let cg_files = write_call_graph_artifacts(
+                &report.call_graph,
+                cg_index,
+                &report.metadata.package_name,
+                &options.out_dir,
+            )?;
+            written_outputs.extend(cg_files);
+        }
+    }
     let report_path = written_outputs
         .iter()
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("report.json"))
@@ -979,6 +1092,93 @@ fn absolutize_path(path: &Path) -> PathBuf {
         cwd.join(path)
     } else {
         path.to_path_buf()
+    }
+}
+
+fn compute_file_sha256_prefix(path: &Path, hex_len: usize) -> Result<String, CoreError> {
+    let mut file = std::fs::File::open(path).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hex::encode(hasher.finalize());
+    Ok(digest.chars().take(hex_len).collect())
+}
+
+fn sanitize_workdir_name(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(|c| c == '.' || c == '_' || c == '-');
+    if trimmed.is_empty() {
+        "app".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn sanitize_single_path(raw: &str, extracted_norm: &str, input_norm: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    if !extracted_norm.is_empty() {
+        let prefix = extracted_norm.trim_end_matches('/');
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start_matches('/').to_string();
+        }
+    }
+    if !input_norm.is_empty() && s == input_norm {
+        if let Some(name) = input_norm.rsplit('/').next() {
+            s = name.to_string();
+        }
+    }
+    for marker in ["C:/Users/", "c:/Users/", "/Users/", "/home/"] {
+        if let Some(idx) = s.find(marker) {
+            let after = &s[idx + marker.len()..];
+            // Strip `<user>/` segment as well so no local username leaks.
+            s = match after.find('/') {
+                Some(slash) => after[slash + 1..].to_string(),
+                None => after.to_string(),
+            };
+        }
+    }
+    s.trim_start_matches('/').to_string()
+}
+
+/// Strips local absolute path prefixes from report evidence, occurrences, native libs, and packers.
+pub fn sanitize_report_paths(report: &mut Report, extracted_dir: &Path, input_path: &Path) {
+    let extracted_norm = extracted_dir.to_string_lossy().replace('\\', "/");
+    let input_norm = input_path.to_string_lossy().replace('\\', "/");
+
+    for finding in &mut report.findings {
+        for ev in &mut finding.evidence {
+            ev.file = sanitize_single_path(&ev.file, &extracted_norm, &input_norm);
+        }
+        for occ in &mut finding.occurrences {
+            occ.file = sanitize_single_path(&occ.file, &extracted_norm, &input_norm);
+        }
+    }
+    for lib in &mut report.native_libs {
+        lib.path = sanitize_single_path(&lib.path, &extracted_norm, &input_norm);
+    }
+    for packer in &mut report.packers {
+        packer.file = sanitize_single_path(&packer.file, &extracted_norm, &input_norm);
     }
 }
 
@@ -1413,6 +1613,7 @@ fn skipped_health(stage: &str, message: impl Into<String>) -> StageHealth {
         fix_command: None,
         duration_ms: 0,
         cache_hit: false,
+        stderr: None,
     }
 }
 
@@ -3857,4 +4058,37 @@ async fn run_ghidra_or_rizin_stage(
     }
 
     NativeDeepStageResult { health, findings }
+}
+
+#[cfg(test)]
+mod path_sanitization_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_single_path_strips_local_prefixes_and_normalizes_slashes() {
+        assert_eq!(
+            sanitize_single_path(
+                r"C:\Users\alice\scans\work\extracted\lib\arm64-v8a\libapp.so",
+                r"C:/Users/alice/scans/work/extracted",
+                r"C:/Users/alice/app.apk",
+            ),
+            "lib/arm64-v8a/libapp.so"
+        );
+        assert_eq!(
+            sanitize_single_path(
+                r"C:\Users\bob\Downloads\sample.apk",
+                "",
+                r"C:/Users/bob/Downloads/sample.apk",
+            ),
+            "sample.apk"
+        );
+        assert_eq!(
+            sanitize_single_path("/home/charlie/work/classes.dex", "", ""),
+            "work/classes.dex"
+        );
+        assert_eq!(
+            sanitize_single_path("/Users/dave/proj/AndroidManifest.xml", "", ""),
+            "proj/AndroidManifest.xml"
+        );
+    }
 }

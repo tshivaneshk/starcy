@@ -10,8 +10,8 @@ pub mod id;
 pub mod report;
 
 pub use analysis::{
-    BehaviorChain, CallEdge, ChecksecResult, NativeLibInfo, NetworkEndpoint, SbomComponent,
-    SecretFinding, StageHealth, StageStatus, TaintPath,
+    BehaviorChain, CallEdge, CallGraphIndex, CallGraphMeta, ChecksecResult, NativeLibInfo,
+    NetworkEndpoint, SbomComponent, SecretFinding, StageHealth, StageStatus, TaintPath,
 };
 pub use component::{
     AppMetadata, CertInfo, Component, ComponentKind, DeepLink, ExportedComponent, FrameworkKind,
@@ -29,5 +29,6 @@ pub use id::{
     sort_stage_health,
 };
 pub use report::{
-    DiffReport, MasvsControlResult, MasvsStatus, Report, ScoreBreakdown, ScoreDeduction,
+    CacheMode, CoverageSummary, DiffReport, MasvsControlResult, MasvsStatus, Report,
+    ScoreBreakdown, ScoreDeduction,
 };

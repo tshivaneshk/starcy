@@ -420,6 +420,7 @@ fn category_label(cat: Category) -> &'static str {
         Category::Components => "Components",
         Category::Native => "Native",
         Category::Malware => "Malware",
+        Category::Resilience => "Resilience",
         Category::Privacy => "Privacy",
         Category::SupplyChain => "Supply Chain",
         Category::CodeQuality => "Code Quality",
@@ -604,6 +605,34 @@ fn render_nav(out: &mut String, has_diff: bool) {
 fn render_executive_summary(out: &mut String, report: &Report) {
     out.push_str("<section id=\"sec-summary\" class=\"section\" aria-labelledby=\"h-summary\">\n");
     out.push_str("<h2 id=\"h-summary\" class=\"section-title\">Executive Summary</h2>\n");
+
+    if report.score.low_confidence {
+        out.push_str(
+            "<div class=\"card low-confidence-banner\" role=\"alert\" style=\"border-left:4px solid var(--sev-high, #f59e0b);margin-bottom:1rem;padding:0.85rem 1rem;\">\n",
+        );
+        out.push_str("<strong>Low-Confidence Score &mdash; Limited Analysis Coverage</strong>");
+        if let Some(cov) = &report.score.coverage {
+            let _ = writeln!(
+                out,
+                "<p class=\"small\" style=\"margin:0.35rem 0 0;\">Stage coverage: <strong>{:.1}%</strong> &middot; MASVS coverage: <strong>{:.1}%</strong> ({} / {} controls assessed).</p>",
+                cov.stage_coverage_pct,
+                cov.masvs_coverage_pct,
+                cov.masvs_assessed,
+                cov.masvs_total,
+            );
+            if let Some(reason) = &cov.low_confidence_reason {
+                let _ = writeln!(
+                    out,
+                    "<p class=\"muted small\" style=\"margin:0.25rem 0 0;\">{}</p>",
+                    escape_html(reason)
+                );
+            }
+        }
+        out.push_str(
+            "<p class=\"muted small\" style=\"margin:0.25rem 0 0;\">Because too few analysis stages or MASVS controls completed, the posture grade may be capped and should not be treated as a full security assurance result.</p>\n",
+        );
+        out.push_str("</div>\n");
+    }
 
     let mut counts = [0usize; 5];
     for f in &report.findings {
@@ -1745,7 +1774,52 @@ fn render_code_intel(out: &mut String, report: &Report) {
     }
     out.push_str("</div>\n");
 
-    out.push_str("<div class=\"card mt-2\"><h3 class=\"card-title\">Call Graph Edges</h3>");
+    out.push_str("<div class=\"card mt-2\"><h3 class=\"card-title\">Call Graph</h3>");
+    out.push_str(
+        "<p class=\"small\">Artifacts: <a href=\"call_graph.svg\">call_graph.svg</a> &middot; <a href=\"call_graph.dot\">call_graph.dot</a></p>",
+    );
+    if let Some(meta) = &report.call_graph_meta {
+        let _ = writeln!(
+            out,
+            "<p class=\"muted small\">Total edges: <strong>{}</strong> &middot; Emitted edges: <strong>{}</strong> &middot; Truncated: <strong>{}</strong> &middot; Strategy: <span class=\"mono\">{}</span></p>",
+            meta.total_edges,
+            meta.emitted_edges,
+            if meta.truncated { "yes" } else { "no" },
+            escape_html(&meta.truncation_strategy)
+        );
+    }
+    if let Some(index) = &report.call_graph_index {
+        out.push_str("<details class=\"breakdown-details\" style=\"margin:0.5rem 0;\"><summary>Sink category index</summary>");
+        if index.categories.is_empty() {
+            out.push_str("<p class=\"muted small\">No categorized sink edges recorded.</p>");
+        } else {
+            for (cat, edges) in &index.categories {
+                let _ = writeln!(
+                    out,
+                    "<details style=\"margin:0.25rem 0 0.25rem 0.75rem;\"><summary><span class=\"mono\">{}</span> ({})</summary><ul class=\"deduction-list\">",
+                    escape_html(cat),
+                    edges.len()
+                );
+                for edge in edges.iter().take(50) {
+                    let _ = writeln!(
+                        out,
+                        "<li class=\"mono small\">{} &rarr; {}</li>",
+                        escape_html(&edge.caller),
+                        escape_html(&edge.callee)
+                    );
+                }
+                if edges.len() > 50 {
+                    let _ = writeln!(
+                        out,
+                        "<li class=\"muted small\">&hellip; and {} more</li>",
+                        edges.len() - 50
+                    );
+                }
+                out.push_str("</ul></details>");
+            }
+        }
+        out.push_str("</details>");
+    }
     if report.call_graph.is_empty() {
         out.push_str("<p class=\"muted\">No call graph edges extracted.</p>");
     } else {

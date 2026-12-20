@@ -36,6 +36,16 @@ const TOOL_PREFIXES: &[&str] = &[
     "osv.",
     "nvd.",
     "ghsa.",
+    "checksec.",
+    "checksec_",
+    "lief.",
+    "lief_",
+    "manifest.",
+    "manifest_",
+    "android-manifest-",
+    "android_manifest_",
+    "apkid.",
+    "apkid_",
 ];
 
 /// Deduplicates findings across multiple tools.
@@ -150,11 +160,69 @@ pub(crate) fn recompute_id(finding: &Finding, normalized_key: &str) -> String {
     compute_finding_id(&rule, &file, line_range, normalized_key)
 }
 
+/// Returns the canonical weakness family for well-known cross-tool binary and
+/// manifest checks so findings from different tools (e.g. `checksec` vs `lief`,
+/// `manifest.*` vs `android-manifest-*`) always correlate on the same key.
+fn canonical_weakness_family(finding: &Finding) -> Option<&'static str> {
+    let raw_rule = finding.rule_id.trim().to_ascii_lowercase();
+    if raw_rule.is_empty() {
+        return None;
+    }
+
+    let tokens: Vec<&str> = raw_rule
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let underscored = tokens.join("_");
+
+    if tokens.contains(&"relro") {
+        return Some("weakness:no_relro");
+    }
+    if tokens.contains(&"canary") {
+        return Some("weakness:no_canary");
+    }
+    if tokens.contains(&"pie") {
+        return Some("weakness:no_pie");
+    }
+    if tokens.contains(&"nx") {
+        return Some("weakness:no_nx");
+    }
+    if tokens.contains(&"fortify") {
+        return Some("weakness:no_fortify");
+    }
+    if tokens.contains(&"debuggable") {
+        return Some("weakness:debuggable");
+    }
+    if underscored.contains("allow_backup") || underscored.contains("allowbackup") {
+        return Some("weakness:allow_backup");
+    }
+    if underscored.contains("cleartext") {
+        return Some("weakness:cleartext_traffic");
+    }
+    if tokens.contains(&"exported")
+        && (tokens.contains(&"component")
+            || tokens.contains(&"activity")
+            || tokens.contains(&"service")
+            || tokens.contains(&"receiver")
+            || tokens.contains(&"provider")
+            || tokens.contains(&"manifest"))
+    {
+        return Some("weakness:exported_component");
+    }
+
+    None
+}
+
 /// Returns the normalized correlation rule family for a finding.
 ///
-/// Prefers sorted, deduplicated CWE identifiers when available so different
+/// Prefers canonical cross-tool weakness families for well-known binary/manifest
+/// checks, then sorted, deduplicated CWE identifiers when available so different
 /// tools reporting the same weakness class correlate together.
 pub(crate) fn rule_family(finding: &Finding) -> String {
+    if let Some(canonical) = canonical_weakness_family(finding) {
+        return canonical.to_string();
+    }
+
     let mut cwes: BTreeSet<String> = finding
         .standards
         .cwe
@@ -187,12 +255,25 @@ pub(crate) fn rule_family(finding: &Finding) -> String {
 }
 
 /// Normalizes a file path to lowercase forward slashes without a leading `./`.
+///
+/// For native shared libraries (`.so`), also normalizes any longer path prefix
+/// down to the canonical `lib/<abi>/<name>.so` suffix so tools reporting
+/// unpacked absolute/relative paths cluster on the exact same binary.
 pub(crate) fn normalize_file_path(path: &str) -> String {
     let mut norm = path.trim().replace('\\', "/");
     while let Some(stripped) = norm.strip_prefix("./") {
         norm = stripped.to_string();
     }
-    norm.to_ascii_lowercase()
+    let lower = norm.to_ascii_lowercase();
+    if lower.ends_with(".so") {
+        if let Some(idx) = lower.rfind("/lib/") {
+            let suffix = &lower[idx + 1..];
+            if suffix.matches('/').count() == 2 {
+                return suffix.to_string();
+            }
+        }
+    }
+    lower
 }
 
 fn primary_normalized_file(finding: &Finding) -> String {
@@ -243,7 +324,7 @@ fn locations_match(a: &Finding, b: &Finding) -> bool {
             rb.start <= a_end && rb.end >= a_start
         }
         (None, None) => sym_a == sym_b,
-        _ => false,
+        _ => canonical_weakness_family(a).is_some() && (sym_a.is_none() || sym_b.is_none()),
     }
 }
 
@@ -485,4 +566,149 @@ fn dedup_and_sort_evidence(mut items: Vec<Evidence>) -> Vec<Evidence> {
             && a.symbol == b.symbol
     });
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starcy_model::{Category, Remediation, Severity};
+
+    fn make_binary_finding(
+        rule_id: &str,
+        title: &str,
+        severity: Severity,
+        confidence: Confidence,
+        tool: &str,
+        file: &str,
+        cwe: &[&str],
+    ) -> Finding {
+        Finding {
+            id: String::new(),
+            rule_id: rule_id.to_string(),
+            title: title.to_string(),
+            category: Category::Crypto,
+            severity,
+            confidence,
+            summary: format!("{title} reported by {tool}"),
+            impact: "Reduced binary hardening.".to_string(),
+            evidence: vec![Evidence {
+                file: file.to_string(),
+                line_range: None,
+                snippet: format!("{tool}: {title}"),
+                tool: tool.to_string(),
+                jadx_link: None,
+                symbol: None,
+            }],
+            remediation: Remediation::default(),
+            standards: Standards {
+                cwe: cwe.iter().map(|s| (*s).to_string()).collect(),
+                ..Standards::default()
+            },
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec![tool.to_string()],
+            tags: Vec::new(),
+            occurrences: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn checksec_and_lief_merge_relro_and_canary_on_same_binary() {
+        let checksec_relro = make_binary_finding(
+            "checksec.no-relro",
+            "No RELRO protection",
+            Severity::Medium,
+            Confidence::Medium,
+            "checksec",
+            "./lib/arm64-v8a/libapp.so",
+            &["CWE-693"],
+        );
+        let lief_relro = make_binary_finding(
+            "lief.no-relro",
+            "Missing RELRO",
+            Severity::High,
+            Confidence::Low,
+            "lief",
+            r"C:\tmp\unpacked\lib\arm64-v8a\libapp.so",
+            &[],
+        );
+        let checksec_canary = make_binary_finding(
+            "checksec.no-canary",
+            "No stack canary",
+            Severity::Medium,
+            Confidence::Medium,
+            "checksec",
+            "lib/arm64-v8a/libapp.so",
+            &["CWE-693"],
+        );
+        let lief_canary = make_binary_finding(
+            "lief.stack_canary",
+            "Missing stack canary",
+            Severity::Low,
+            Confidence::Low,
+            "lief",
+            "/tmp/apk/lib/arm64-v8a/libapp.so",
+            &["CWE-121"],
+        );
+
+        let merged = deduplicate_findings(vec![
+            checksec_relro,
+            lief_relro,
+            checksec_canary,
+            lief_canary,
+        ]);
+
+        assert_eq!(merged.len(), 2);
+
+        let relro = merged
+            .iter()
+            .find(|f| rule_family(f) == "weakness:no_relro");
+        assert!(relro.is_some());
+        if let Some(relro) = relro {
+            assert_eq!(relro.sources, vec!["checksec", "lief"]);
+            assert_eq!(relro.severity, Severity::High);
+            assert_eq!(relro.confidence, Confidence::High);
+            assert_eq!(relro.evidence.len(), 2);
+        }
+
+        let canary = merged
+            .iter()
+            .find(|f| rule_family(f) == "weakness:no_canary");
+        assert!(canary.is_some());
+        if let Some(canary) = canary {
+            assert_eq!(canary.sources, vec!["checksec", "lief"]);
+            assert_eq!(canary.severity, Severity::Medium);
+            assert_eq!(canary.confidence, Confidence::High);
+            assert_eq!(canary.evidence.len(), 2);
+        }
+    }
+
+    #[test]
+    fn manifest_rules_merge_across_tools() {
+        let m1 = make_binary_finding(
+            "manifest.debuggable",
+            "Application is debuggable",
+            Severity::High,
+            Confidence::Medium,
+            "manifest",
+            "AndroidManifest.xml",
+            &["CWE-489"],
+        );
+        let mut m2 = make_binary_finding(
+            "android-manifest-debuggable",
+            "android:debuggable=true",
+            Severity::Medium,
+            Confidence::Medium,
+            "semgrep",
+            "./AndroidManifest.xml",
+            &[],
+        );
+        m2.evidence[0].line_range = Some(LineRange::single(12));
+
+        let merged = deduplicate_findings(vec![m1, m2]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].sources, vec!["manifest", "semgrep"]);
+        assert_eq!(merged[0].severity, Severity::High);
+        assert_eq!(merged[0].confidence, Confidence::High);
+    }
 }

@@ -87,13 +87,18 @@ fn sample_report(
         behavior_chains: Vec::new(),
         taint_paths: Vec::new(),
         call_graph: Vec::new(),
+        call_graph_meta: Default::default(),
+        call_graph_index: Default::default(),
         score: ScoreBreakdown {
             score,
             grade: grade.to_string(),
             deductions: Vec::new(),
+            coverage: None,
+            low_confidence: false,
         },
         masvs: Vec::new(),
         dynamic_hints: None,
+        cache_mode: Default::default(),
     }
 }
 

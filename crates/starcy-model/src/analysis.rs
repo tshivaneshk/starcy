@@ -1,5 +1,7 @@
 //! Pipeline stage health, SBOM, native binary, network, secret, behavior, and graph types.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Health status of a pipeline stage or tool adapter run.
@@ -31,6 +33,9 @@ pub struct StageHealth {
     /// Whether the result was served from cache.
     #[serde(default)]
     pub cache_hit: bool,
+    /// Optional stderr tail captured from a degraded or failed tool invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
 }
 
 /// Software Bill of Materials component entry (CycloneDX / Syft).
@@ -200,4 +205,29 @@ pub struct CallEdge {
     pub caller: String,
     /// Callee method descriptor.
     pub callee: String,
+}
+
+/// Metadata describing call graph extraction and any truncation applied.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CallGraphMeta {
+    /// Total number of call edges discovered before truncation.
+    #[serde(default)]
+    pub total_edges: usize,
+    /// Number of call edges emitted in the report.
+    #[serde(default)]
+    pub emitted_edges: usize,
+    /// Whether the call graph was truncated.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Strategy used to truncate the call graph (e.g., `security_priority`).
+    #[serde(default)]
+    pub truncation_strategy: String,
+}
+
+/// Security-categorized index of call graph edges.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CallGraphIndex {
+    /// Map from security category name to relevant call edges.
+    #[serde(default)]
+    pub categories: BTreeMap<String, Vec<CallEdge>>,
 }

@@ -169,6 +169,7 @@ fn sample_report() -> Result<Report, &'static str> {
             fix_command: None,
             duration_ms: 120,
             cache_hit: false,
+            stderr: None,
         }],
         native_libs: vec![NativeLibInfo {
             path: "lib/arm64-v8a/libcrypto.so".to_string(),
@@ -234,6 +235,9 @@ fn sample_report() -> Result<Report, &'static str> {
             caller: "DeepLinkActivity.onCreate".to_string(),
             callee: "ApiClient.fetch".to_string(),
         }],
+        call_graph_meta: None,
+        call_graph_index: None,
+        cache_mode: starcy_model::CacheMode::AutoClean,
         score: ScoreBreakdown {
             score: 72.0,
             grade: "C".to_string(),
@@ -242,6 +246,8 @@ fn sample_report() -> Result<Report, &'static str> {
                 reason: "Cleartext HTTP endpoint".to_string(),
                 points: 28.0,
             }],
+            coverage: None,
+            low_confidence: false,
         },
         masvs: vec![MasvsControlResult {
             control_id: "MASVS-NETWORK-1".to_string(),

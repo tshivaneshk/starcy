@@ -97,15 +97,21 @@ pub fn normalize_apkid(detections: &[PackerDetection], tool_id: &str) -> Vec<Fin
             ),
             "anti_vm" => (
                 "android.binary.anti_vm_detected",
-                Category::Malware,
+                Category::Resilience,
                 Severity::Info,
                 "APKiD detected anti-VM checks",
             ),
             "anti_debug" => (
                 "android.binary.anti_debug_detected",
-                Category::Malware,
+                Category::Resilience,
                 Severity::Info,
                 "APKiD detected anti-debug checks",
+            ),
+            "anti_disassembly" => (
+                "android.binary.anti_disassembly_detected",
+                Category::Resilience,
+                Severity::Info,
+                "APKiD detected anti-disassembly checks",
             ),
             _ => continue,
         };
@@ -161,6 +167,7 @@ fn impact_for_kind(kind: &str) -> &'static str {
         "obfuscator" => "Code obfuscation increases reverse-engineering effort and can hide sensitive control flows.",
         "anti_vm" => "Anti-VM checks detect emulators or sandboxes and may alter runtime behavior during dynamic analysis.",
         "anti_debug" => "Anti-debug checks detect attached debuggers and may exit or alter behavior under inspection.",
+        "anti_disassembly" => "Anti-disassembly techniques hinder static disassembly and reverse engineering.",
         _ => "Binary fingerprinting indicator observed.",
     }
 }
@@ -309,12 +316,12 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.rule_id == "android.binary.obfuscator_detected"));
-        assert!(findings
-            .iter()
-            .any(|f| f.rule_id == "android.binary.anti_vm_detected"));
-        assert!(findings
-            .iter()
-            .any(|f| f.rule_id == "android.binary.anti_debug_detected"));
+        assert!(findings.iter().any(|f| {
+            f.rule_id == "android.binary.anti_vm_detected" && f.category == Category::Resilience
+        }));
+        assert!(findings.iter().any(|f| {
+            f.rule_id == "android.binary.anti_debug_detected" && f.category == Category::Resilience
+        }));
         assert!(!findings.iter().any(|f| f.title.contains("r8")));
         Ok(())
     }

@@ -43,6 +43,9 @@ struct RawQuarkPayload {
     error: Option<String>,
     #[serde(default)]
     fix: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    total_score: Option<f64>,
     #[serde(default, alias = "crimes")]
     crime_results: Vec<RawCrimeEntry>,
 }
@@ -54,7 +57,7 @@ struct RawCrimeEntry {
     #[serde(default)]
     confidence: String,
     #[serde(default, alias = "weight")]
-    score: Option<u32>,
+    score: Option<f64>,
     #[serde(default)]
     permissions: Vec<String>,
     #[serde(default, alias = "native_api")]
@@ -151,7 +154,7 @@ pub fn parse_quark(json_output: &str) -> Result<QuarkResult, AdapterError> {
             Some(BehaviorChain {
                 crime,
                 confidence: entry.confidence.trim().to_string(),
-                score: entry.score,
+                score: entry.score.map(|s| s.round().max(0.0) as u32),
                 permissions,
                 api_calls,
                 locations,
@@ -177,6 +180,7 @@ pub fn quark_health(result: &QuarkResult, duration_ms: u64, cache_hit: bool) -> 
             fix_command: None,
             duration_ms,
             cache_hit,
+            stderr: None,
         },
         QuarkResult::Unavailable { error, fix_command } => StageHealth {
             stage: "quark".into(),
@@ -185,6 +189,7 @@ pub fn quark_health(result: &QuarkResult, duration_ms: u64, cache_hit: bool) -> 
             fix_command: fix_command.clone(),
             duration_ms,
             cache_hit,
+            stderr: None,
         },
         QuarkResult::Error { error } => StageHealth {
             stage: "quark".into(),
@@ -193,6 +198,7 @@ pub fn quark_health(result: &QuarkResult, duration_ms: u64, cache_hit: bool) -> 
             fix_command: None,
             duration_ms,
             cache_hit,
+            stderr: None,
         },
     }
 }
@@ -444,6 +450,42 @@ mod tests {
             Some("pip install quark-engine")
         );
         assert!(normalize_quark(&parsed, "quark").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_fractional_total_score_and_crime_scores() -> Result<(), AdapterError> {
+        let payload = r#"{
+  "status": "ok",
+  "total_score": 10.7,
+  "crime_results": [
+    {
+      "crime": "Dynamic code loading",
+      "confidence": "80%",
+      "score": 3.4,
+      "permissions": ["android.permission.INTERNET"],
+      "api_calls": ["DexClassLoader.loadClass"],
+      "locations": ["Lcom/example/Loader;->run()V"]
+    },
+    {
+      "crime": "Check debugger status",
+      "confidence": "60%",
+      "weight": 2.7,
+      "permissions": [],
+      "api_calls": [],
+      "locations": []
+    }
+  ]
+}"#;
+        let parsed = parse_quark(payload)?;
+        let QuarkResult::Ok(chains) = &parsed else {
+            panic!("expected Ok behavior chains");
+        };
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].crime, "Check debugger status");
+        assert_eq!(chains[0].score, Some(3));
+        assert_eq!(chains[1].crime, "Dynamic code loading");
+        assert_eq!(chains[1].score, Some(3));
         Ok(())
     }
 }

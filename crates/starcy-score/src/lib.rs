@@ -6,8 +6,9 @@ pub mod scoring;
 
 pub use masvs::build_masvs_matrix;
 pub use scoring::{
-    compute_posture_score, confidence_factor, exploit_intel_factor, finding_priority, letter_grade,
-    reachability_factor, severity_weight, sort_findings,
+    apply_coverage, compute_coverage, compute_posture_score, confidence_factor,
+    exploit_intel_factor, finding_priority, letter_grade, reachability_factor, severity_weight,
+    sort_findings,
 };
 use starcy_model::Report;
 
@@ -15,22 +16,26 @@ use starcy_model::Report;
 /// and populates the honest OWASP MASVS v2 compliance matrix on `report`.
 pub fn score_and_assess(report: &mut Report) {
     scoring::sort_findings(&mut report.findings);
-    report.score = scoring::compute_posture_score(
+    report.masvs = masvs::build_masvs_matrix(report);
+    let mut score = scoring::compute_posture_score(
         &report.findings,
         &report.signing,
         &report.metadata,
         &report.native_libs,
     );
-    report.masvs = masvs::build_masvs_matrix(report);
+    let coverage = scoring::compute_coverage(&report.stage_health, &report.masvs);
+    scoring::apply_coverage(&mut score, coverage);
+    report.score = score;
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
     use starcy_model::{
-        AppMetadata, Category, CertInfo, ChecksecResult, Component, ComponentKind, Confidence,
-        CveRef, Finding, Hashes, MasvsStatus, NativeLibInfo, Reachability, ReachabilityLevel,
-        Remediation, Report, Severity, SigningInfo, Standards,
+        AppMetadata, CacheMode, Category, CertInfo, ChecksecResult, Component, ComponentKind,
+        Confidence, CveRef, Finding, Hashes, MasvsControlResult, MasvsStatus, NativeLibInfo,
+        Reachability, ReachabilityLevel, Remediation, Report, Severity, SigningInfo, StageHealth,
+        StageStatus, Standards,
     };
 
     use super::*;
@@ -105,6 +110,9 @@ mod tests {
             behavior_chains: Vec::new(),
             taint_paths: Vec::new(),
             call_graph: Vec::new(),
+            call_graph_meta: None,
+            call_graph_index: None,
+            cache_mode: CacheMode::default(),
             score: Default::default(),
             masvs: Vec::new(),
             dynamic_hints: None,
@@ -379,5 +387,119 @@ mod tests {
             by_id("MASVS-RESILIENCE-4").map(|c| c.status),
             Some(MasvsStatus::NotTested)
         );
+    }
+
+    fn make_stage(name: &str, status: StageStatus) -> StageHealth {
+        StageHealth {
+            stage: name.to_string(),
+            status,
+            message: String::new(),
+            fix_command: None,
+            duration_ms: 10,
+            cache_hit: false,
+            stderr: None,
+        }
+    }
+
+    fn make_masvs(id: &str, status: MasvsStatus) -> MasvsControlResult {
+        MasvsControlResult {
+            control_id: id.to_string(),
+            category: "TEST".to_string(),
+            title: id.to_string(),
+            status,
+            finding_ids: Vec::new(),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn low_coverage_caps_ab_grade_at_c_and_sets_low_confidence() {
+        // 1 ok, 3 degraded, 2 skipped => 25.0% stage coverage (< 50%), 2/10 MASVS (20% < 40%)
+        let stages = vec![
+            make_stage("s1", StageStatus::Ok),
+            make_stage("s2", StageStatus::Degraded),
+            make_stage("s3", StageStatus::Degraded),
+            make_stage("s4", StageStatus::Degraded),
+            make_stage("s5", StageStatus::Skipped),
+            make_stage("s6", StageStatus::Skipped),
+        ];
+        let mut masvs = Vec::new();
+        for i in 0..2 {
+            masvs.push(make_masvs(&format!("M-{i}"), MasvsStatus::Pass));
+        }
+        for i in 2..10 {
+            masvs.push(make_masvs(&format!("M-{i}"), MasvsStatus::NotTested));
+        }
+
+        let cov = compute_coverage(&stages, &masvs);
+        assert_eq!(cov.stages_ok, 1);
+        assert_eq!(cov.stages_degraded, 3);
+        assert_eq!(cov.stages_skipped, 2);
+        assert_eq!(cov.stages_failed, 0);
+        assert!((cov.stage_coverage_pct - 25.0).abs() < 1e-4);
+        assert_eq!(cov.masvs_assessed, 2);
+        assert_eq!(cov.masvs_total, 10);
+        assert!((cov.masvs_coverage_pct - 20.0).abs() < 1e-4);
+        assert!(cov.low_confidence);
+        assert!(cov.low_confidence_reason.is_some());
+
+        // Grade A (100.0) should be capped at C.
+        let mut score_a =
+            compute_posture_score(&[], &SigningInfo::default(), &AppMetadata::default(), &[]);
+        assert_eq!(score_a.grade, "A");
+        apply_coverage(&mut score_a, cov.clone());
+        assert_eq!(score_a.grade, "C");
+        assert!(score_a.low_confidence);
+        assert_eq!(score_a.coverage, Some(cov.clone()));
+
+        // Grade B (85.0) should also be capped at C.
+        let mut score_b = compute_posture_score(
+            &[],
+            &SigningInfo::default(),
+            &AppMetadata {
+                debuggable: true,
+                ..AppMetadata::default()
+            },
+            &[],
+        );
+        assert_eq!(score_b.grade, "B");
+        apply_coverage(&mut score_b, cov);
+        assert_eq!(score_b.grade, "C");
+        assert!(score_b.low_confidence);
+    }
+
+    #[test]
+    fn high_coverage_leaves_ab_grade_uncapped() {
+        // 3 ok, 1 degraded, 4 skipped => 75.0% stage coverage (>= 50%), 5/10 MASVS (50% >= 40%)
+        let stages = vec![
+            make_stage("s1", StageStatus::Ok),
+            make_stage("s2", StageStatus::Ok),
+            make_stage("s3", StageStatus::Ok),
+            make_stage("s4", StageStatus::Degraded),
+            make_stage("s5", StageStatus::Skipped),
+            make_stage("s6", StageStatus::Skipped),
+            make_stage("s7", StageStatus::Skipped),
+            make_stage("s8", StageStatus::Skipped),
+        ];
+        let mut masvs = Vec::new();
+        for i in 0..5 {
+            masvs.push(make_masvs(&format!("M-{i}"), MasvsStatus::Pass));
+        }
+        for i in 5..10 {
+            masvs.push(make_masvs(&format!("M-{i}"), MasvsStatus::NotTested));
+        }
+
+        let cov = compute_coverage(&stages, &masvs);
+        assert!((cov.stage_coverage_pct - 75.0).abs() < 1e-4);
+        assert!((cov.masvs_coverage_pct - 50.0).abs() < 1e-4);
+        assert!(!cov.low_confidence);
+        assert!(cov.low_confidence_reason.is_none());
+
+        let mut score_a =
+            compute_posture_score(&[], &SigningInfo::default(), &AppMetadata::default(), &[]);
+        apply_coverage(&mut score_a, cov);
+        assert_eq!(score_a.grade, "A");
+        assert!(!score_a.low_confidence);
+        assert!(score_a.coverage.is_some());
     }
 }

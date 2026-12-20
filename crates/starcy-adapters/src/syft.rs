@@ -237,12 +237,20 @@ impl ToolAdapter for SyftAdapter {
     async fn run(&self, ctx: &AppContext, out: &Workdir) -> Result<RawOutput, AdapterError> {
         std::fs::create_dir_all(&out.root)?;
         let target = Self::scan_target(ctx);
+        let source_arg = if target.is_dir() {
+            let mut s = OsString::from("dir:");
+            s.push(target.as_os_str());
+            s
+        } else {
+            target.as_os_str().to_os_string()
+        };
         let req = RunRequest {
             tool_id: self.id().into(),
             executable: self.executable.clone(),
             args: vec![
-                target.as_os_str().to_os_string(),
-                OsString::from("--output"),
+                OsString::from("scan"),
+                source_arg,
+                OsString::from("-o"),
                 OsString::from("cyclonedx-json"),
             ],
             cwd: Some(out.root.clone()),

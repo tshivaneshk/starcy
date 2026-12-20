@@ -39,8 +39,16 @@ impl IntelEngine {
 
     /// Opens the default SQLite cache (`~/.starcy/intel.db`) and default HTTP clients.
     pub fn open_default() -> Result<Self, IntelError> {
+        Self::open_default_with_github_token(None)
+    }
+
+    /// Opens the default SQLite cache (`~/.starcy/intel.db`) and default HTTP clients
+    /// with an optional explicit GitHub token (falling back to `GITHUB_TOKEN` env var).
+    pub fn open_default_with_github_token(
+        github_token: Option<String>,
+    ) -> Result<Self, IntelError> {
         let cache = IntelCache::open_default()?;
-        let clients = IntelClients::from_env()?;
+        let clients = IntelClients::from_env_with_github_token(github_token)?;
         Ok(Self::new(cache, clients))
     }
 
@@ -101,9 +109,14 @@ impl IntelEngine {
         let mut results: HashMap<String, Vec<CveRef>> = HashMap::new();
         let mut degraded_reasons: Vec<String> = Vec::new();
         let mut cache_hits = 0usize;
-        let mut uncached: Vec<SbomComponent> = Vec::new();
+        let mut uncached: Vec<(usize, SbomComponent)> = Vec::new();
+        let attempted_components = sbom.len();
+        let mut osv_ok = vec![false; sbom.len()];
+        let mut ghsa_rate_limited = 0usize;
+        let mut ghsa_other_errors = 0usize;
+        let mut first_upstream_error: Option<String> = None;
 
-        for comp in sbom {
+        for (idx, comp) in sbom.iter().enumerate() {
             let key = component_cache_key(comp);
             let allow_stale = offline;
             let check_cache = offline || !refresh;
@@ -114,6 +127,7 @@ impl IntelEngine {
                 {
                     Ok(Some((refs, _ts))) => {
                         cache_hits += 1;
+                        osv_ok[idx] = true;
                         results.insert(key, refs);
                         continue;
                     }
@@ -124,34 +138,42 @@ impl IntelEngine {
                 }
             }
             if !offline {
-                uncached.push(comp.clone());
+                uncached.push((idx, comp.clone()));
             }
         }
 
         if !offline && !uncached.is_empty() {
-            match self.clients.query_osv_batch(&uncached).await {
+            let uncached_comps: Vec<SbomComponent> =
+                uncached.iter().map(|(_, c)| c.clone()).collect();
+            match self.clients.query_osv_batch(&uncached_comps).await {
                 Ok(batch) => {
                     let fetched_at = Utc::now();
-                    for (key, refs) in batch {
+                    for ((idx, _), (key, refs)) in uncached.iter().zip(batch) {
                         if let Err(err) = self
                             .cache
                             .store_component_query("osv", &key, &refs, fetched_at)
                         {
                             degraded_reasons.push(format!("cache write error for {key}: {err}"));
                         }
+                        osv_ok[*idx] = true;
                         results.insert(key, refs);
                     }
                 }
                 Err(err) => {
                     warn!(error = %err, "OSV batch query failed; degrading intel stage");
-                    degraded_reasons.push(format!("OSV unavailable: {err}"));
+                    let err_str = format!("OSV unavailable: {err}");
+                    if first_upstream_error.is_none() {
+                        first_upstream_error = Some(err_str.clone());
+                    }
+                    degraded_reasons.push(err_str);
                     // Fall back to stale cache entries when upstream fails.
-                    for comp in &uncached {
+                    for (idx, comp) in &uncached {
                         let key = component_cache_key(comp);
                         if let Ok(Some((refs, _))) =
                             self.cache.get_component_query("osv", &key, now, true)
                         {
                             cache_hits += 1;
+                            osv_ok[*idx] = true;
                             results.insert(key, refs);
                         }
                     }
@@ -160,20 +182,26 @@ impl IntelEngine {
         }
 
         // Supplemental GHSA lookup when OSV returns no advisories for a component.
-        for comp in sbom {
+        let mut succeeded_components = 0usize;
+        for (idx, comp) in sbom.iter().enumerate() {
             let key = component_cache_key(comp);
             let osv_has_advisories = results.get(&key).is_some_and(|refs| !refs.is_empty());
             if osv_has_advisories {
+                if osv_ok[idx] {
+                    succeeded_components += 1;
+                }
                 continue;
             }
 
             let check_cache = offline || !refresh;
             let mut ghsa_refs: Option<Vec<CveRef>> = None;
+            let mut ghsa_ok = false;
             if check_cache {
                 match self.cache.get_component_query("ghsa", &key, now, offline) {
                     Ok(Some((refs, _ts))) => {
                         cache_hits += 1;
                         ghsa_refs = Some(refs);
+                        ghsa_ok = true;
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -195,18 +223,37 @@ impl IntelEngine {
                                 .push(format!("GHSA cache write error for {key}: {err}"));
                         }
                         ghsa_refs = Some(refs);
+                        ghsa_ok = true;
                     }
                     Err(err) => {
                         warn!(component = %key, error = %err, "GHSA lookup failed; degrading intel stage");
-                        degraded_reasons.push(format!("GHSA unavailable for {key}: {err}"));
+                        if matches!(
+                            &err,
+                            IntelError::UpstreamStatus {
+                                status: 403 | 429,
+                                ..
+                            }
+                        ) {
+                            ghsa_rate_limited += 1;
+                        } else {
+                            ghsa_other_errors += 1;
+                        }
+                        if first_upstream_error.is_none() {
+                            first_upstream_error = Some(format!("GHSA unavailable: {err}"));
+                        }
                         if let Ok(Some((refs, _))) =
                             self.cache.get_component_query("ghsa", &key, now, true)
                         {
                             cache_hits += 1;
                             ghsa_refs = Some(refs);
+                            ghsa_ok = true;
                         }
                     }
                 }
+            }
+
+            if osv_ok[idx] && (offline || ghsa_ok) {
+                succeeded_components += 1;
             }
 
             if let Some(refs) = ghsa_refs {
@@ -221,15 +268,40 @@ impl IntelEngine {
             }
         }
 
+        if ghsa_rate_limited > 0 {
+            degraded_reasons.push(format!(
+                "GHSA HTTP 403 rate-limited for {ghsa_rate_limited} component(s); set GITHUB_TOKEN or --github-token"
+            ));
+        }
+        if ghsa_other_errors > 0 {
+            degraded_reasons.push(format!(
+                "GHSA lookup failed for {ghsa_other_errors} component(s)"
+            ));
+        }
+
         let duration_ms = started.elapsed().as_millis() as u64;
         let all_from_cache = offline || (uncached.is_empty() && cache_hits > 0);
-        let status = if !degraded_reasons.is_empty() {
+        let below_enrichment_threshold = !offline
+            && attempted_components > 0
+            && (succeeded_components as f64 / attempted_components as f64) < 0.5;
+        let status = if below_enrichment_threshold || !degraded_reasons.is_empty() {
             StageStatus::Degraded
         } else {
             StageStatus::Ok
         };
         let message = if offline {
             format_offline_message(&self.cache, results.len())
+        } else if below_enrichment_threshold {
+            let reason = if ghsa_rate_limited > 0 {
+                "GHSA HTTP 403 rate-limited; set GITHUB_TOKEN or --github-token".to_string()
+            } else if let Some(err) = first_upstream_error {
+                err
+            } else if !degraded_reasons.is_empty() {
+                degraded_reasons.join("; ")
+            } else {
+                "upstream enrichment failed".to_string()
+            };
+            format!("enriched {succeeded_components}/{attempted_components} components ({reason})")
         } else if !degraded_reasons.is_empty() {
             degraded_reasons.join("; ")
         } else {
@@ -248,6 +320,7 @@ impl IntelEngine {
             fix_command: None,
             duration_ms,
             cache_hit: all_from_cache,
+            stderr: None,
         };
         (results, health)
     }
@@ -458,6 +531,7 @@ impl IntelEngine {
             },
             duration_ms,
             cache_hit: cache_hit_any,
+            stderr: None,
         }
     }
 }

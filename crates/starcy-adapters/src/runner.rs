@@ -218,10 +218,15 @@ pub async fn run_command(
         cmd.current_dir(cwd);
     }
 
+    let argv: Vec<String> = req
+        .args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     debug!(
         tool = %req.tool_id,
         executable = %req.executable.display(),
-        arg_count = req.args.len(),
+        argv = ?argv,
         timeout_ms = req.timeout.as_millis() as u64,
         "spawning tool subprocess"
     );
@@ -346,6 +351,24 @@ async fn kill_process_tree(pid: Option<u32>) {
     }
 }
 
+/// Truncates captured stderr cleanly to at most `max_bytes` UTF-8 bytes.
+///
+/// Returns `None` when `s` is empty or whitespace-only.
+pub fn truncate_stderr(s: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_string());
+    }
+    let mut start = trimmed.len().saturating_sub(max_bytes);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(trimmed[start..].to_string())
+}
+
 /// Builds a [`StageHealth`] record indicating successful completion.
 pub fn ok_health(
     stage: impl Into<String>,
@@ -360,6 +383,7 @@ pub fn ok_health(
         fix_command: None,
         duration_ms,
         cache_hit,
+        stderr: None,
     }
 }
 
@@ -370,6 +394,17 @@ pub fn degraded_health(
     fix_command: Option<String>,
     duration_ms: u64,
 ) -> StageHealth {
+    degraded_health_with_stderr(stage, message, fix_command, duration_ms, None)
+}
+
+/// Builds a visible [`StageHealth`] record for graceful degradation with optional stderr.
+pub fn degraded_health_with_stderr(
+    stage: impl Into<String>,
+    message: impl Into<String>,
+    fix_command: Option<String>,
+    duration_ms: u64,
+    stderr: Option<String>,
+) -> StageHealth {
     StageHealth {
         stage: stage.into(),
         status: StageStatus::Degraded,
@@ -377,6 +412,7 @@ pub fn degraded_health(
         fix_command,
         duration_ms,
         cache_hit: false,
+        stderr,
     }
 }
 
@@ -388,23 +424,33 @@ pub fn health_from_result(
     default_fix_command: Option<&str>,
 ) -> StageHealth {
     match result {
-        Ok(raw) => {
-            if raw.exit_code == Some(0) || raw.exit_code.is_none() {
-                ok_health(
-                    stage,
-                    format!("{} completed", raw.tool_id),
-                    raw.duration_ms,
-                    raw.cache_hit,
-                )
-            } else {
-                degraded_health(
-                    stage,
-                    format!("{} exited with code {:?}", raw.tool_id, raw.exit_code),
-                    default_fix_command.map(str::to_string),
-                    raw.duration_ms,
-                )
-            }
-        }
+        Ok(raw) => match (raw.tool_id.as_str(), raw.exit_code) {
+            ("osv-scanner", Some(127)) => ok_health(
+                stage,
+                "no supported lockfiles/packages found",
+                raw.duration_ms,
+                raw.cache_hit,
+            ),
+            ("osv-scanner", Some(0 | 1)) | ("gitleaks", Some(0 | 1)) => ok_health(
+                stage,
+                format!("{} completed", raw.tool_id),
+                raw.duration_ms,
+                raw.cache_hit,
+            ),
+            (_, Some(0) | None) => ok_health(
+                stage,
+                format!("{} completed", raw.tool_id),
+                raw.duration_ms,
+                raw.cache_hit,
+            ),
+            _ => degraded_health_with_stderr(
+                stage,
+                format!("{} exited with code {:?}", raw.tool_id, raw.exit_code),
+                default_fix_command.map(str::to_string),
+                raw.duration_ms,
+                truncate_stderr(&raw.stderr, 2048),
+            ),
+        },
         Err(AdapterError::ToolNotFound { fix_command, .. }) => degraded_health(
             stage,
             format!("{stage} is unavailable"),

@@ -19,8 +19,18 @@ use crate::adapter::AdapterError;
 /// Default maximum size per scanned text file (2 MiB).
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Default maximum size per scanned native `.so` binary (128 MiB).
+pub const DEFAULT_MAX_SO_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Default maximum number of files scanned per directory walk.
 pub const DEFAULT_MAX_FILES: usize = 20_000;
+
+/// Minimum length for extracted printable binary strings.
+const DEFAULT_MIN_BINARY_STRING_LEN: usize = 6;
+
+/// Upper bounds to prevent huge `.so` files from exhausting memory.
+const MAX_EXTRACTED_STRINGS: usize = 200_000;
+const MAX_EXTRACTED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Combined output produced by the native secret and endpoint scanner.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -250,9 +260,132 @@ fn is_candidate_text_extension(path: &Path) -> bool {
     )
 }
 
+fn is_so_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
+}
+
 fn is_probably_binary(bytes: &[u8]) -> bool {
     let sample = bytes.get(..512).unwrap_or(bytes);
     sample.contains(&0)
+}
+
+/// Extracts printable ASCII (`0x20..=0x7E`) and UTF-16LE printable ASCII runs
+/// from raw binary bytes, capped to avoid exhausting memory on large `.so` files.
+pub fn extract_binary_strings(bytes: &[u8], min_len: usize) -> Vec<String> {
+    let min_len = min_len.max(1);
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+
+    let push_run = |run: &mut Vec<u8>, out: &mut Vec<String>, total: &mut usize| -> bool {
+        if run.len() >= min_len {
+            if out.len() >= MAX_EXTRACTED_STRINGS
+                || total.saturating_add(run.len()) > MAX_EXTRACTED_BYTES
+            {
+                run.clear();
+                return false;
+            }
+            if let Ok(s) = std::str::from_utf8(run) {
+                *total = total.saturating_add(s.len());
+                out.push(s.to_string());
+            }
+        }
+        run.clear();
+        true
+    };
+
+    // Pass 1: printable ASCII runs.
+    let mut run = Vec::new();
+    for &b in bytes {
+        if (0x20..=0x7E).contains(&b) {
+            run.push(b);
+        } else if !run.is_empty() && !push_run(&mut run, &mut out, &mut total_bytes) {
+            return out;
+        }
+    }
+    if !run.is_empty() && !push_run(&mut run, &mut out, &mut total_bytes) {
+        return out;
+    }
+
+    // Pass 2: UTF-16LE printable ASCII runs ([0x20..=0x7E, 0x00]).
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        let hi = bytes[i + 1];
+        if (0x20..=0x7E).contains(&b) && hi == 0x00 {
+            run.push(b);
+            i += 2;
+        } else {
+            if !run.is_empty() && !push_run(&mut run, &mut out, &mut total_bytes) {
+                return out;
+            }
+            i += 1;
+        }
+    }
+    if !run.is_empty() {
+        let _ = push_run(&mut run, &mut out, &mut total_bytes);
+    }
+
+    out
+}
+
+/// Scans raw native `.so` bytes for secrets (masked) and network endpoints by
+/// applying the existing regexes to extracted ASCII and UTF-16LE strings.
+pub fn scan_native_so_bytes(
+    path: &str,
+    bytes: &[u8],
+) -> (Vec<SecretFinding>, Vec<NetworkEndpoint>) {
+    let strings = extract_binary_strings(bytes, DEFAULT_MIN_BINARY_STRING_LEN);
+    let mut secrets = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut seen_secrets = BTreeSet::new();
+    let mut seen_endpoints = BTreeSet::new();
+    let rules = secret_rules();
+    let url_re = url_regex();
+    let source = "native_strings";
+
+    for s in &strings {
+        for rule in rules {
+            for caps in rule.pattern.captures_iter(s) {
+                let Some(m) = caps.get(rule.value_group) else {
+                    continue;
+                };
+                let raw_value = m.as_str();
+                if rule.rule_id == "hardcoded-credential" && is_placeholder_credential(raw_value) {
+                    continue;
+                }
+                let masked = mask_secret(raw_value);
+                let dedup_key = (rule.rule_id, masked.clone());
+                if !seen_secrets.insert(dedup_key) {
+                    continue;
+                }
+                secrets.push(SecretFinding {
+                    rule_id: rule.rule_id.to_string(),
+                    description: rule.description.to_string(),
+                    redacted_match: masked,
+                    file: path.to_string(),
+                    line: None,
+                    source: source.to_string(),
+                    entropy_x100: Some(shannon_entropy_x100(raw_value)),
+                });
+            }
+        }
+
+        if let Some(re) = url_re {
+            for caps in re.captures_iter(s) {
+                if let Some(m) = caps.get(1) {
+                    if let Some(ep) = parse_endpoint_url(m.as_str(), path, None, source) {
+                        if seen_endpoints.insert(ep.url.clone()) {
+                            endpoints.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (secrets, endpoints)
 }
 
 fn is_placeholder_credential(value: &str) -> bool {
@@ -350,6 +483,27 @@ pub fn scan_directory(
             }
             if path.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            if is_so_extension(&path) {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > DEFAULT_MAX_SO_BYTES {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                scanned += 1;
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let (so_secrets, so_endpoints) = scan_native_so_bytes(&rel, &bytes);
+                combined.secrets.extend(so_secrets);
+                combined.endpoints.extend(so_endpoints);
                 continue;
             }
             if !is_candidate_text_extension(&path) {
@@ -626,5 +780,35 @@ mod tests {
         assert_eq!(res.endpoints.len(), 1);
         assert_eq!(res.endpoints[0].file, "config.properties");
         Ok(())
+    }
+
+    #[test]
+    fn scans_native_so_ascii_and_utf16le_endpoints() {
+        let mut so_bytes = vec![0x7f, b'E', b'L', b'F', 0x00, 0x01, 0x02, 0x00];
+        // ASCII endpoints
+        so_bytes.extend_from_slice(b"https://api.themoviedb.org/3/movie");
+        so_bytes.extend_from_slice(&[0x00, 0x00, 0xFF]);
+        so_bytes.extend_from_slice(b"https://api.github.com/repos");
+        so_bytes.extend_from_slice(&[0x00, 0x00]);
+        // UTF-16LE endpoint
+        for ch in "https://example.vercel.app/api".bytes() {
+            so_bytes.push(ch);
+            so_bytes.push(0x00);
+        }
+        so_bytes.extend_from_slice(&[0x00, 0x00]);
+
+        let (_secrets, endpoints) = scan_native_so_bytes("lib/arm64-v8a/libapp.so", &so_bytes);
+        assert!(
+            endpoints
+                .iter()
+                .any(|e| e.url == "https://api.themoviedb.org/3/movie"
+                    && e.source == "native_strings")
+        );
+        assert!(endpoints
+            .iter()
+            .any(|e| e.url == "https://api.github.com/repos" && e.source == "native_strings"));
+        assert!(endpoints
+            .iter()
+            .any(|e| e.url == "https://example.vercel.app/api" && e.source == "native_strings"));
     }
 }

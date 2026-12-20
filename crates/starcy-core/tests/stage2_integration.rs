@@ -182,6 +182,8 @@ fn empty_tool_manager(empty_tools_dir: &Path) -> Result<ToolManager, Box<dyn std
         extra_search_dirs: Vec::new(),
         include_android_sdk: false,
         include_path_env: false,
+        overrides: Default::default(),
+        path_env_override: None,
     };
     Ok(ToolManager::new(lockfile, config))
 }

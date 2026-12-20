@@ -1,9 +1,15 @@
 //! Pipeline orchestrator, configuration loader, and Stage 0–1 runner for Starcy.
 
+pub mod call_graph;
 pub mod config;
 pub mod diff;
 pub mod error;
 pub mod pipeline;
+
+pub use call_graph::{
+    build_call_graph_summary, render_call_graph_dot, write_call_graph_artifacts, CallGraphSummary,
+    DEFAULT_MAX_CALL_GRAPH_EDGES, TRUNCATION_STRATEGY_SECURITY_PRIORITY,
+};
 
 pub use config::{IntakeConfig, StarcyConfig, DEFAULT_TOOL_TIMEOUT_SECS};
 pub use diff::{

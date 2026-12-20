@@ -4,8 +4,9 @@
 //! so that every score and deduction can be audited without hidden magic numbers.
 
 use starcy_model::{
-    AppMetadata, CveRef, Finding, NativeLibInfo, ReachabilityLevel, ScoreBreakdown, ScoreDeduction,
-    Severity, SigningInfo,
+    AppMetadata, CoverageSummary, CveRef, Finding, MasvsControlResult, MasvsStatus, NativeLibInfo,
+    ReachabilityLevel, ScoreBreakdown, ScoreDeduction, Severity, SigningInfo, StageHealth,
+    StageStatus,
 };
 
 // ---------------------------------------------------------------------------
@@ -74,6 +75,11 @@ pub const GRADE_B_MIN: f32 = 75.0;
 pub const GRADE_C_MIN: f32 = 60.0;
 /// Minimum score required for grade `D`.
 pub const GRADE_D_MIN: f32 = 40.0;
+
+/// Minimum applicable stage `ok` percentage before the scan is marked low confidence.
+pub const STAGE_COVERAGE_LOW_THRESHOLD: f32 = 50.0;
+/// Minimum assessed MASVS control percentage before the scan is marked low confidence.
+pub const MASVS_COVERAGE_LOW_THRESHOLD: f32 = 40.0;
 
 /// Points deducted per reachable `Critical` finding.
 pub const DEDUCTION_CRITICAL_REACHABLE: f32 = 9.0;
@@ -520,5 +526,95 @@ pub fn compute_posture_score(
         score: clamped,
         grade,
         deductions,
+        coverage: None,
+        low_confidence: false,
     }
+}
+
+/// Computes stage and MASVS coverage metrics and determines whether the scan
+/// has low confidence.
+pub fn compute_coverage(
+    stage_health: &[StageHealth],
+    masvs: &[MasvsControlResult],
+) -> CoverageSummary {
+    let mut stages_ok = 0usize;
+    let mut stages_degraded = 0usize;
+    let mut stages_skipped = 0usize;
+    let mut stages_failed = 0usize;
+
+    for s in stage_health {
+        match s.status {
+            StageStatus::Ok => stages_ok += 1,
+            StageStatus::Degraded => stages_degraded += 1,
+            StageStatus::Skipped => stages_skipped += 1,
+            StageStatus::Failed => stages_failed += 1,
+        }
+    }
+
+    let applicable_stages = stages_ok + stages_degraded + stages_failed;
+    let stage_coverage_pct = if applicable_stages == 0 {
+        0.0
+    } else {
+        (((stages_ok as f32 / applicable_stages as f32) * 100.0) * 10.0).round() / 10.0
+    };
+
+    let masvs_total = masvs.len();
+    let masvs_assessed = masvs
+        .iter()
+        .filter(|m| {
+            !matches!(
+                m.status,
+                MasvsStatus::NotTested | MasvsStatus::NotApplicable
+            )
+        })
+        .count();
+    let masvs_coverage_pct = if masvs_total == 0 {
+        0.0
+    } else {
+        (((masvs_assessed as f32 / masvs_total as f32) * 100.0) * 10.0).round() / 10.0
+    };
+
+    let low_stage = stage_coverage_pct < STAGE_COVERAGE_LOW_THRESHOLD;
+    let low_masvs = masvs_coverage_pct < MASVS_COVERAGE_LOW_THRESHOLD;
+    let low_confidence = low_stage || low_masvs;
+
+    let low_confidence_reason = match (low_stage, low_masvs) {
+        (true, true) => Some(format!(
+            "Low stage coverage ({stage_coverage_pct:.1}% ok) and low MASVS coverage ({masvs_assessed}/{masvs_total}, {masvs_coverage_pct:.1}%)"
+        )),
+        (true, false) => Some(format!(
+            "Low stage coverage ({stage_coverage_pct:.1}% ok; {stages_ok}/{applicable_stages} applicable stages succeeded)"
+        )),
+        (false, true) => Some(format!(
+            "Low MASVS coverage ({masvs_assessed}/{masvs_total} controls assessed, {masvs_coverage_pct:.1}%)"
+        )),
+        (false, false) => None,
+    };
+
+    CoverageSummary {
+        stages_ok,
+        stages_degraded,
+        stages_skipped,
+        stages_failed,
+        stage_coverage_pct,
+        masvs_assessed,
+        masvs_total,
+        masvs_coverage_pct,
+        low_confidence,
+        low_confidence_reason,
+    }
+}
+
+/// Attaches `coverage` to `score`, propagates `low_confidence`, and caps
+/// `A`/`B` letter grades at `C` when `coverage.low_confidence` is true.
+pub fn apply_coverage(score: &mut ScoreBreakdown, coverage: CoverageSummary) {
+    if coverage.low_confidence {
+        score.low_confidence = true;
+        if matches!(score.grade.as_str(), "A" | "B") {
+            score.grade = "C".to_string();
+        }
+    } else {
+        score.low_confidence = false;
+    }
+    score.coverage = Some(coverage);
 }

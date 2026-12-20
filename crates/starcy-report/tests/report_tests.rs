@@ -319,6 +319,7 @@ fn sample_report(reversed: bool) -> Report {
             fix_command: None,
             duration_ms: 12,
             cache_hit: false,
+            stderr: None,
         }],
         native_libs,
         sbom,
@@ -327,6 +328,9 @@ fn sample_report(reversed: bool) -> Report {
         behavior_chains: Vec::new(),
         taint_paths: Vec::new(),
         call_graph: Vec::new(),
+        call_graph_meta: None,
+        call_graph_index: None,
+        cache_mode: starcy_model::CacheMode::AutoClean,
         score: ScoreBreakdown {
             score: 64.0,
             grade: "D".to_string(),
@@ -335,6 +339,8 @@ fn sample_report(reversed: bool) -> Report {
                 reason: "critical webview bridge".to_string(),
                 points: 20.0,
             }],
+            coverage: None,
+            low_confidence: false,
         },
         masvs: vec![MasvsControlResult {
             control_id: "MASVS-CRYPTO-1".to_string(),

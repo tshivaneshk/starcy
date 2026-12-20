@@ -60,6 +60,7 @@ pub enum Category {
     Components,
     Native,
     Malware,
+    Resilience,
     Privacy,
     SupplyChain,
     CodeQuality,

@@ -493,3 +493,79 @@ async fn network_failure_degrades_gracefully() {
     assert_eq!(health.stage, "stage5.intel");
     assert_eq!(health.status, StageStatus::Degraded);
 }
+
+#[tokio::test]
+async fn ghsa_http_403_rate_limit_degrades_with_reason() {
+    let app = Router::new()
+        .route(
+            "/kev.json",
+            get(|| async { Json(json!({ "vulnerabilities": [] })) }),
+        )
+        .route(
+            "/v1/querybatch",
+            post(|| async {
+                Json(json!({
+                    "results": [
+                        { "vulns": [] },
+                        { "vulns": [] },
+                        { "vulns": [] },
+                        { "vulns": [] }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/advisories",
+            get(|| async { (StatusCode::FORBIDDEN, "API rate limit exceeded").into_response() }),
+        );
+
+    let base = spawn_mock_server(app).await;
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("intel.db");
+    let mut endpoints = make_endpoints(&base);
+    endpoints.github_token = None;
+    endpoints.max_retries = 0;
+    let engine = IntelEngine::with_cache_and_endpoints(&db_path, endpoints).expect("build engine");
+
+    let mut sbom = vec![
+        sample_component("com.example:lib-a", "1.0.0"),
+        sample_component("com.example:lib-b", "1.0.0"),
+        sample_component("com.example:lib-c", "1.0.0"),
+        sample_component("com.example:lib-d", "1.0.0"),
+    ];
+    let mut findings = Vec::new();
+
+    let health = engine
+        .enrich_sbom_and_findings(&mut sbom, &mut findings, false, false)
+        .await;
+    assert_eq!(health.stage, "stage5.intel");
+    assert_eq!(health.status, StageStatus::Degraded);
+    assert!(
+        health.message.contains("enriched 0/4 components"),
+        "unexpected message: {}",
+        health.message
+    );
+    assert!(
+        health.message.contains("GHSA HTTP 403 rate-limited"),
+        "unexpected message: {}",
+        health.message
+    );
+    assert!(
+        health.message.contains("GITHUB_TOKEN"),
+        "unexpected message: {}",
+        health.message
+    );
+}
+
+#[test]
+fn explicit_github_token_overrides_or_falls_back() {
+    let base = IntelEndpoints {
+        github_token: Some("env-token".to_string()),
+        ..IntelEndpoints::default()
+    };
+    let kept = base.clone().with_github_token(None);
+    assert_eq!(kept.github_token.as_deref(), Some("env-token"));
+
+    let overridden = base.with_github_token(Some("cli-token".to_string()));
+    assert_eq!(overridden.github_token.as_deref(), Some("cli-token"));
+}

@@ -1,16 +1,17 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{TimeZone, Utc};
 use starcy_model::{
     compute_finding_id, finding_id_from_primary, sort_components, sort_cves, sort_findings,
-    sort_stage_health, AppContext, AppMetadata, BehaviorChain, CallEdge, Category, CertInfo,
-    ChecksecResult, CodeLocationHint, CodeSnippetFix, Component, ComponentKind, Confidence, CveRef,
-    DeepLink, DiffReport, DynamicHints, Evidence, ExportedComponent, FileInventoryEntry, Finding,
-    FrameworkKind, Hashes, InputFormat, IntentFilter, LineRange, MasvsControlResult, MasvsStatus,
-    NativeLibInfo, NetworkEndpoint, PackerDetection, PermissionDecl, RawOutput, Reachability,
-    ReachabilityLevel, Remediation, Report, Requirement, SbomComponent, ScoreBreakdown,
-    ScoreDeduction, SecretFinding, Severity, SigningInfo, StageHealth, StageStatus, Standards,
-    TaintPath, WebViewBridgeHint, Workdir,
+    sort_stage_health, AppContext, AppMetadata, BehaviorChain, CacheMode, CallEdge, CallGraphIndex,
+    CallGraphMeta, Category, CertInfo, ChecksecResult, CodeLocationHint, CodeSnippetFix, Component,
+    ComponentKind, Confidence, CoverageSummary, CveRef, DeepLink, DiffReport, DynamicHints,
+    Evidence, ExportedComponent, FileInventoryEntry, Finding, FrameworkKind, Hashes, InputFormat,
+    IntentFilter, LineRange, MasvsControlResult, MasvsStatus, NativeLibInfo, NetworkEndpoint,
+    PackerDetection, PermissionDecl, RawOutput, Reachability, ReachabilityLevel, Remediation,
+    Report, Requirement, SbomComponent, ScoreBreakdown, ScoreDeduction, SecretFinding, Severity,
+    SigningInfo, StageHealth, StageStatus, Standards, TaintPath, WebViewBridgeHint, Workdir,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -271,6 +272,7 @@ fn deterministic_sort_orders_findings_cves_components_and_stages() {
             fix_command: Some("starcy tools install apkid".to_string()),
             duration_ms: 12,
             cache_hit: false,
+            stderr: Some("apkid not found".to_string()),
         },
         StageHealth {
             stage: "stage0.intake".to_string(),
@@ -279,6 +281,7 @@ fn deterministic_sort_orders_findings_cves_components_and_stages() {
             fix_command: None,
             duration_ms: 5,
             cache_hit: false,
+            stderr: None,
         },
     ];
     sort_stage_health(&mut health);
@@ -432,6 +435,7 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             fix_command: None,
             duration_ms: 10,
             cache_hit: false,
+            stderr: None,
         }],
         native_libs: vec![NativeLibInfo {
             path: "lib/arm64-v8a/libapp.so".to_string(),
@@ -497,6 +501,22 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             caller: "Lcom/example/MainActivity;->onCreate()V".to_string(),
             callee: "Lcom/example/Crypto;->encrypt()V".to_string(),
         }],
+        call_graph_meta: Some(CallGraphMeta {
+            total_edges: 10,
+            emitted_edges: 1,
+            truncated: true,
+            truncation_strategy: "security_priority".to_string(),
+        }),
+        call_graph_index: Some(CallGraphIndex {
+            categories: BTreeMap::from([(
+                "crypto".to_string(),
+                vec![CallEdge {
+                    caller: "Lcom/example/MainActivity;->onCreate()V".to_string(),
+                    callee: "Lcom/example/Crypto;->encrypt()V".to_string(),
+                }],
+            )]),
+        }),
+        cache_mode: CacheMode::AutoClean,
         score: ScoreBreakdown {
             score: 82.5,
             grade: "B".to_string(),
@@ -505,6 +525,19 @@ fn report_and_context_serde_roundtrip() -> TestResult {
                 reason: "Weak cipher mode".to_string(),
                 points: 17.5,
             }],
+            coverage: Some(CoverageSummary {
+                stages_ok: 1,
+                stages_degraded: 0,
+                stages_skipped: 0,
+                stages_failed: 0,
+                stage_coverage_pct: 100.0,
+                masvs_assessed: 1,
+                masvs_total: 1,
+                masvs_coverage_pct: 100.0,
+                low_confidence: false,
+                low_confidence_reason: None,
+            }),
+            low_confidence: false,
         },
         masvs: vec![MasvsControlResult {
             control_id: "MASVS-CRYPTO-1".to_string(),
@@ -591,6 +624,20 @@ fn report_and_context_serde_roundtrip() -> TestResult {
     ];
     let reqs_roundtrip: Vec<Requirement> = serde_json::from_str(&serde_json::to_string(&reqs)?)?;
     assert_eq!(reqs, reqs_roundtrip);
+
+    assert_eq!(
+        serde_json::to_string(&Category::Resilience)?,
+        "\"resilience\""
+    );
+    assert_eq!(CacheMode::default(), CacheMode::AutoClean);
+    assert_eq!(
+        serde_json::to_string(&CacheMode::CleanCache)?,
+        "\"clean_cache\""
+    );
+    assert_eq!(
+        serde_json::to_string(&CacheMode::KeepCache)?,
+        "\"keep_cache\""
+    );
 
     Ok(())
 }

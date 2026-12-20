@@ -14,7 +14,7 @@ use starcy_core::{
     StarcyConfig,
 };
 use starcy_intel::{FeedStatus, IntelCache, IntelClients, IntelEngine};
-use starcy_model::{Severity, StageStatus};
+use starcy_model::{CacheMode, Severity, StageStatus};
 use starcy_native::{test_rules_fixtures, RulesEngine};
 use starcy_serve::{open_in_jadx, register_starcy_protocol, serve_scan_dir, StarcyUri};
 use starcy_toolmgr::{InstallAction, ToolManager, ToolStatus};
@@ -49,6 +49,8 @@ enum Commands {
     Rules(RulesArgs),
     /// Register the starcy:// protocol handler for deep links.
     RegisterProtocol,
+    /// Check Java, Python, and external tools for a scan profile.
+    Doctor(DoctorArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -132,6 +134,21 @@ struct ScanArgs {
     /// Suppress non-error stdout and progress output (for CI).
     #[arg(short, long)]
     quiet: bool,
+    /// Delete extracted workspace cache after scan finishes.
+    #[arg(long, conflicts_with = "keep_cache")]
+    clean_cache: bool,
+    /// Keep extracted workspace cache after scan finishes.
+    #[arg(long, conflicts_with = "clean_cache")]
+    keep_cache: bool,
+    /// Override a tool executable path (repeatable: --tool-path NAME=PATH).
+    #[arg(long = "tool-path", value_name = "NAME=PATH")]
+    tool_paths: Vec<String>,
+    /// Override path to the Blutter tool executable.
+    #[arg(long = "blutter-path", value_name = "PATH")]
+    blutter_path: Option<PathBuf>,
+    /// GitHub token for authenticated API requests (e.g. GHSA/release lookups).
+    #[arg(long = "github-token", env = "GITHUB_TOKEN")]
+    github_token: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -169,6 +186,22 @@ struct DiffArgs {
     /// Optional path to write the diff JSON output.
     #[arg(short, long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Optional path to tools.lock.toml.
+    #[arg(long)]
+    lockfile: Option<PathBuf>,
+    /// Optional local tools/ directory.
+    #[arg(long)]
+    tools_dir: Option<PathBuf>,
+    /// Scan profile to validate required tools against.
+    #[arg(long, value_enum, default_value_t = ProfileArg::Standard)]
+    profile: ProfileArg,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -289,6 +322,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Intel(args) => run_intel(args).await,
         Commands::Rules(args) => run_rules(args),
         Commands::RegisterProtocol => run_register_protocol(),
+        Commands::Doctor(args) => {
+            let profile_name = match args.profile {
+                ProfileArg::Quick => "quick",
+                ProfileArg::Standard => "standard",
+                ProfileArg::Deep => "deep",
+            };
+            run_doctor(
+                args.lockfile.as_deref(),
+                args.tools_dir.as_deref(),
+                Some(profile_name),
+                args.json,
+            )
+        }
     }
 }
 
@@ -318,6 +364,30 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     options.config = config;
     options.offline = args.offline;
     options.refresh_intel = args.refresh_intel;
+    options.cache_mode = if args.clean_cache {
+        CacheMode::CleanCache
+    } else if args.keep_cache {
+        CacheMode::KeepCache
+    } else {
+        CacheMode::AutoClean
+    };
+    for raw in args.tool_paths {
+        let Some((name, path)) = raw.split_once('=') else {
+            anyhow::bail!("invalid --tool-path '{raw}' (expected NAME=PATH)");
+        };
+        let key = name.trim().to_ascii_lowercase();
+        let val = path.trim();
+        if key.is_empty() || val.is_empty() {
+            anyhow::bail!("invalid --tool-path '{raw}' (expected non-empty NAME=PATH)");
+        }
+        options.tool_overrides.insert(key, PathBuf::from(val));
+    }
+    if let Some(blutter) = args.blutter_path {
+        options
+            .tool_overrides
+            .insert("blutter".to_string(), blutter);
+    }
+    options.github_token = args.github_token;
     let mut normalized_formats = Vec::new();
     for raw in &args.format {
         let fmt = raw.trim().to_ascii_lowercase();
@@ -556,59 +626,12 @@ fn run_tools(args: ToolsArgs) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        ToolsAction::Doctor => {
-            let doctor = tm.doctor();
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&doctor)?);
-            } else {
-                println!("Runtimes:");
-                for rt in &doctor.runtimes {
-                    let state = if rt.satisfied { "OK" } else { "MISSING" };
-                    let ver = rt.version.as_deref().unwrap_or("-");
-                    let loc = rt
-                        .path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "-".to_string());
-                    println!(
-                        "  [{state:>7}] {} ({}, requires {}) {}",
-                        rt.name, ver, rt.required, loc
-                    );
-                    if !rt.satisfied {
-                        if let Some(ref fix) = rt.fix_command {
-                            println!("            fix: {fix}");
-                        }
-                    }
-                }
-                println!(
-                    "\nTools ({}/{} found):",
-                    doctor.summary.found, doctor.summary.total_tools
-                );
-                for tool in &doctor.tools {
-                    let state = match tool.status {
-                        ToolStatus::Found => "OK",
-                        ToolStatus::Missing => "MISSING",
-                        ToolStatus::VerificationFailed => "BAD_HASH",
-                    };
-                    let loc = tool
-                        .path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "-".to_string());
-                    println!("  [{state:>8}] {:<14} {}", tool.id, loc);
-                    if tool.status != ToolStatus::Found {
-                        if let Some(ref fix) = tool.fix_command {
-                            println!("             fix: {fix}");
-                        }
-                    }
-                }
-            }
-            if doctor.is_healthy() {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                Ok(ExitCode::from(1))
-            }
-        }
+        ToolsAction::Doctor => run_doctor(
+            args.lockfile.as_deref(),
+            args.tools_dir.as_deref(),
+            None,
+            args.json,
+        ),
         ToolsAction::Install { tools } => {
             let report = tm.install(&tools);
             if args.json {
@@ -649,6 +672,91 @@ fn run_tools(args: ToolsArgs) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn run_doctor(
+    lockfile: Option<&std::path::Path>,
+    tools_dir: Option<&std::path::Path>,
+    profile: Option<&str>,
+    json: bool,
+) -> Result<ExitCode> {
+    let tm = ToolManager::load(lockfile, tools_dir).context("failed to initialize ToolManager")?;
+    let doctor = match profile {
+        Some(p) => tm.doctor_for_profile(Some(p)),
+        None => tm.doctor(),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&doctor)?);
+    } else {
+        println!("Runtimes:");
+        for rt in &doctor.runtimes {
+            let state = if rt.satisfied { "OK" } else { "MISSING" };
+            let ver = rt.version.as_deref().unwrap_or("-");
+            let loc = rt
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "  [{state:>7}] {} ({}, requires {}) {}",
+                rt.name, ver, rt.required, loc
+            );
+            if !rt.satisfied {
+                if let Some(ref fix) = rt.fix_command {
+                    println!("            fix: {fix}");
+                }
+            }
+        }
+        println!(
+            "\nTools ({}/{} found, {} usable):",
+            doctor.summary.found, doctor.summary.total_tools, doctor.summary.usable
+        );
+        for tool in &doctor.tools {
+            let state = match tool.status {
+                ToolStatus::Found if tool.usable => "OK",
+                ToolStatus::Found => "UNUSABLE",
+                ToolStatus::Missing => "MISSING",
+                ToolStatus::VerificationFailed => "BAD_HASH",
+            };
+            let loc = tool
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let tier = tool
+                .resolution_tier
+                .map(|t| format!("{t:?}"))
+                .unwrap_or_else(|| "-".to_string());
+            let aliases = if tool.aliases_checked.is_empty() {
+                "-".to_string()
+            } else {
+                tool.aliases_checked.join(",")
+            };
+            let runnable = if tool.usable { "yes" } else { "no" };
+            println!(
+                "  [{state:>8}] {:<14} path={} tier={} runnable={} aliases=[{}]",
+                tool.id, loc, tier, runnable, aliases
+            );
+            if !tool.usable {
+                if let Some(ref probe) = tool.probe_output {
+                    println!("             probe: {probe}");
+                }
+                if let Some(ref fix) = tool.fix_command {
+                    println!("             fix: {fix}");
+                }
+            }
+        }
+    }
+    let ok = if doctor.profile.is_some() {
+        doctor.is_healthy_for_profile()
+    } else {
+        doctor.is_healthy()
+    };
+    if ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
     }
 }
 

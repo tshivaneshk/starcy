@@ -65,6 +65,17 @@ pub struct IntelClients {
     endpoints: IntelEndpoints,
 }
 
+impl IntelEndpoints {
+    /// Overrides `github_token` when a non-empty token is provided; otherwise keeps the
+    /// existing value (such as `GITHUB_TOKEN` from the environment).
+    pub fn with_github_token(mut self, github_token: Option<String>) -> Self {
+        if let Some(token) = github_token.filter(|s| !s.trim().is_empty()) {
+            self.github_token = Some(token);
+        }
+        self
+    }
+}
+
 impl IntelClients {
     /// Builds clients from the provided endpoint configuration.
     pub fn new(endpoints: IntelEndpoints) -> Result<Self, IntelError> {
@@ -77,7 +88,18 @@ impl IntelClients {
 
     /// Builds clients using default public endpoints and environment API keys.
     pub fn from_env() -> Result<Self, IntelError> {
-        Self::new(IntelEndpoints::default())
+        Self::from_env_with_github_token(None)
+    }
+
+    /// Builds clients using default public endpoints, optional explicit GitHub token
+    /// (falling back to `GITHUB_TOKEN` env var when `None`), and environment API keys.
+    pub fn from_env_with_github_token(github_token: Option<String>) -> Result<Self, IntelError> {
+        Self::new(IntelEndpoints::default().with_github_token(github_token))
+    }
+
+    /// Returns the configured GitHub token, if any.
+    pub fn github_token(&self) -> Option<&str> {
+        self.endpoints.github_token.as_deref()
     }
 
     /// Fetches a single OSV.dev vulnerability record by ID after validating the path segment.
