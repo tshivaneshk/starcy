@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use starcy_core::{run_stage0_stage1, ScanOptions, ScanProfile, StarcyConfig};
+use starcy_intel::{FeedStatus, IntelCache, IntelClients, IntelEngine};
 use starcy_model::{Severity, StageStatus};
 use starcy_native::{test_rules_fixtures, RulesEngine};
 use starcy_toolmgr::{InstallAction, ToolManager, ToolStatus};
@@ -108,7 +109,7 @@ struct ScanArgs {
     /// Disable network access (used by Stage 5 intel in later milestones).
     #[arg(long)]
     offline: bool,
-    /// Force refresh of vulnerability intelligence cache (later milestone).
+    /// Force refresh of vulnerability intelligence cache.
     #[arg(long)]
     refresh_intel: bool,
     /// Enable deep analysis profile (shorthand for --profile deep).
@@ -185,9 +186,26 @@ enum ToolsAction {
 
 #[derive(Debug, Args)]
 struct IntelArgs {
-    /// Subcommand action (e.g., update, status).
-    #[arg(default_value = "status")]
-    action: String,
+    /// Optional path to the SQLite intelligence cache DB (defaults to `~/.starcy/intel.db`).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: IntelAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum IntelAction {
+    /// Show cache DB path, feed timestamps, entry counts, and TTL status.
+    Status,
+    /// Fetch and update vulnerability intelligence feeds (CISA KEV).
+    Update {
+        /// Force refresh even when cached feeds are still within TTL.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -264,13 +282,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Intel(args) => {
-            println!(
-                "TODO(M5): `starcy intel {}` is not yet implemented.",
-                args.action
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Intel(args) => run_intel(args).await,
         Commands::Rules(args) => run_rules(args),
         Commands::RegisterProtocol => {
             println!(
@@ -306,11 +318,9 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     options.threads_override = args.threads;
     options.config = config;
     options.offline = args.offline;
+    options.refresh_intel = args.refresh_intel;
     options.write_report = true;
 
-    if args.refresh_intel {
-        tracing::info!("--refresh-intel acknowledged (active starting M5)");
-    }
     if let Some(ref baseline) = args.baseline {
         tracing::info!(
             baseline = %baseline.display(),
@@ -625,4 +635,78 @@ fn run_rules(args: RulesArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+async fn run_intel(args: IntelArgs) -> Result<ExitCode> {
+    let engine = match args.db.as_deref() {
+        Some(path) => {
+            let cache = IntelCache::open(path)
+                .with_context(|| format!("failed to open intel cache {}", path.display()))?;
+            let clients =
+                IntelClients::from_env().context("failed to initialize intel HTTP clients")?;
+            IntelEngine::new(cache, clients)
+        }
+        None => IntelEngine::open_default().context("failed to open default intel engine")?,
+    };
+
+    match args.action {
+        IntelAction::Status => {
+            let status = engine
+                .status()
+                .context("failed to read intel cache status")?;
+            if args.json {
+                let json = serde_json::to_string_pretty(&status)
+                    .context("failed to serialize intel status")?;
+                println!("{json}");
+            } else {
+                println!("Intel Cache DB : {}", status.db_path);
+                println!("Total entries  : {}", status.total_entries);
+                print_feed_status(&status.kev);
+                print_feed_status(&status.epss);
+                print_feed_status(&status.osv);
+                print_feed_status(&status.nvd);
+                print_feed_status(&status.ghsa);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        IntelAction::Update { force } => {
+            let summary = engine
+                .update_feeds(force)
+                .await
+                .context("failed to update vulnerability intelligence feeds")?;
+            if args.json {
+                let json = serde_json::to_string_pretty(&summary)
+                    .context("failed to serialize intel update summary")?;
+                println!("{json}");
+            } else {
+                let action = if summary.kev_updated {
+                    "updated"
+                } else {
+                    "up-to-date"
+                };
+                println!(
+                    "Intel Cache DB : {}\nKEV feed       : {} ({} entries)",
+                    summary.status.db_path, action, summary.kev_entries
+                );
+                print_feed_status(&summary.status.kev);
+                print_feed_status(&summary.status.epss);
+                print_feed_status(&summary.status.osv);
+                print_feed_status(&summary.status.nvd);
+                print_feed_status(&summary.status.ghsa);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_feed_status(feed: &FeedStatus) {
+    let last_updated = feed
+        .last_updated
+        .map(|ts| ts.to_rfc3339())
+        .unwrap_or_else(|| "never".to_string());
+    let ttl_state = if feed.fresh { "fresh" } else { "stale/expired" };
+    println!(
+        "  - {:<5}: {:>6} entries | updated: {} | ttl: {}s ({})",
+        feed.name, feed.entry_count, last_updated, feed.ttl_secs, ttl_state
+    );
 }

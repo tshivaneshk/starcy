@@ -22,12 +22,14 @@ use starcy_adapters::{
     QuarkResult, SemgrepAdapter, SyftAdapter, ToolAdapter, DEFAULT_MAX_FILES,
     DEFAULT_MAX_FILE_BYTES,
 };
+use starcy_correlate::correlate_and_enrich_reachability;
+use starcy_intel::{IntelCache, IntelClients, IntelEngine};
 use starcy_model::{
     compute_finding_id, sort_components, sort_findings, sort_stage_health, AppContext,
-    BehaviorChain, CallEdge, Category, Confidence, Evidence, Finding, NativeLibInfo,
-    NetworkEndpoint, PackerDetection, Reachability, Remediation, Report, SbomComponent,
-    ScoreBreakdown, SecretFinding, Severity, SigningInfo, StageHealth, StageStatus, Standards,
-    Workdir,
+    BehaviorChain, CallEdge, Category, Confidence, Evidence, ExportedComponent, Finding,
+    NativeLibInfo, NetworkEndpoint, PackerDetection, Reachability, ReachabilityLevel, Remediation,
+    Report, SbomComponent, ScoreBreakdown, SecretFinding, Severity, SigningInfo, StageHealth,
+    StageStatus, Standards, Workdir,
 };
 use starcy_native::{
     analyze_elf_file, compute_unused_permissions, detect_abis, detect_frameworks, detect_packers,
@@ -74,8 +76,10 @@ pub struct ScanOptions {
     pub threads_override: Option<usize>,
     /// Loaded configuration (`starcy.toml` or defaults).
     pub config: StarcyConfig,
-    /// Offline mode (disables network intel in later stages).
+    /// Offline mode (disables network intel in Stage 5 and uses SQLite cache only).
     pub offline: bool,
+    /// Force refresh of vulnerability intelligence cache in Stage 5.
+    pub refresh_intel: bool,
     /// Optional fixed timestamp for deterministic report generation (e.g., golden tests).
     pub fixed_timestamp: Option<DateTime<Utc>>,
     /// Whether to write `<out_dir>/report.json` automatically.
@@ -96,6 +100,7 @@ impl ScanOptions {
             threads_override: None,
             config: StarcyConfig::default(),
             offline: false,
+            refresh_intel: false,
             fixed_timestamp: None,
             write_report: true,
             tool_manager: None,
@@ -570,16 +575,121 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
 
     // -----------------------------------------------------------------------
-    // Canonical deterministic ordering
+    // Canonicalize intermediate collections before Stage 4 / Stage 5
     // -----------------------------------------------------------------------
     canonicalize_metadata(&mut ctx.metadata);
     canonicalize_packers(&mut packers);
     canonicalize_native_libs(&mut native_libs);
-    let sbom = merge_components(sbom);
+    let mut sbom = merge_components(sbom);
     canonicalize_secrets(&mut secrets);
     canonicalize_endpoints(&mut endpoints);
     canonicalize_behavior_chains(&mut behavior_chains);
     canonicalize_call_graph(&mut call_graph);
+
+    // -----------------------------------------------------------------------
+    // Stage 4: Correlate (cross-tool dedup, occurrence collapse, reachability)
+    // -----------------------------------------------------------------------
+    if options.stage_enabled(&["stage4", "4", "correlate"]) {
+        let t4 = Instant::now();
+        let pre_count = findings.len();
+        let exported_components: Vec<ExportedComponent> = ctx
+            .metadata
+            .components
+            .iter()
+            .filter(|c| c.exported)
+            .map(|c| ExportedComponent {
+                name: c.name.clone(),
+                kind: c.kind,
+                permission: c.permission.clone(),
+                actions: c
+                    .intent_filters
+                    .iter()
+                    .flat_map(|f| f.actions.iter().cloned())
+                    .collect(),
+                deep_links: c.deep_links.clone(),
+                risk_note: None,
+            })
+            .collect();
+
+        findings =
+            correlate_and_enrich_reachability(findings, &sbom, &exported_components, &call_graph);
+
+        let (mut reachable, mut potentially_reachable, mut unreachable, mut unknown) =
+            (0usize, 0usize, 0usize, 0usize);
+        for f in &findings {
+            match f.reachability.level {
+                ReachabilityLevel::Reachable => reachable += 1,
+                ReachabilityLevel::PotentiallyReachable => potentially_reachable += 1,
+                ReachabilityLevel::Unreachable => unreachable += 1,
+                ReachabilityLevel::Unknown => unknown += 1,
+            }
+        }
+        let stage4_ms = if deterministic {
+            0
+        } else {
+            t4.elapsed().as_millis() as u64
+        };
+        stage_health.push(ok_health(
+            "stage4.correlate",
+            format!(
+                "correlated {pre_count} -> {} finding(s) (reachable={reachable}, potentially_reachable={potentially_reachable}, unreachable={unreachable}, unknown={unknown})",
+                findings.len()
+            ),
+            stage4_ms,
+            false,
+        ));
+    } else {
+        stage_health.push(skipped_health(
+            "stage4.correlate",
+            "excluded by --only filter",
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 5: Intel (cached/live OSV, KEV, EPSS enrichment)
+    // -----------------------------------------------------------------------
+    if options.stage_enabled(&["stage5", "5", "intel"]) {
+        let t5 = Instant::now();
+        let engine_res = match options.config.intel_db_path.as_deref() {
+            Some(db_path) => IntelCache::open(db_path).and_then(|cache| {
+                IntelClients::from_env().map(|clients| IntelEngine::new(cache, clients))
+            }),
+            None => IntelEngine::open_default(),
+        };
+        match engine_res {
+            Ok(engine) => {
+                let health = engine
+                    .enrich_sbom_and_findings(
+                        &mut sbom,
+                        &mut findings,
+                        options.offline,
+                        options.refresh_intel,
+                    )
+                    .await;
+                stage_health.push(normalize_duration(health, deterministic));
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to initialize intel engine; degrading stage 5");
+                let stage5_ms = if deterministic {
+                    0
+                } else {
+                    t5.elapsed().as_millis() as u64
+                };
+                stage_health.push(degraded_health(
+                    "stage5.intel",
+                    format!("intel engine unavailable: {err}"),
+                    Some("starcy intel status".to_string()),
+                    stage5_ms,
+                ));
+            }
+        }
+    } else {
+        stage_health.push(skipped_health("stage5.intel", "excluded by --only filter"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Canonical deterministic ordering
+    // -----------------------------------------------------------------------
     sort_findings(&mut findings);
     sort_stage_health(&mut stage_health);
 

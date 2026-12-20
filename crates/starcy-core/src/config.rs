@@ -40,6 +40,9 @@ pub struct StarcyConfig {
     /// Optional directory containing Python sidecar worker scripts.
     /// Defaults to `sidecars/python` relative to the current working directory.
     pub sidecars_dir: Option<PathBuf>,
+    /// Optional path to the local SQLite vulnerability intelligence cache.
+    /// Defaults to `~/.starcy/intel.db`.
+    pub intel_db_path: Option<PathBuf>,
     /// Hard safety limits for Stage 0 archive extraction.
     pub intake: IntakeConfig,
 }
@@ -60,6 +63,7 @@ impl Default for StarcyConfig {
             starcy_rules_dir: None,
             semgrep_rules_dir: None,
             sidecars_dir: None,
+            intel_db_path: None,
             intake: IntakeConfig::default(),
         }
     }

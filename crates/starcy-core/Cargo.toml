@@ -12,6 +12,8 @@ starcy-model.workspace = true
 starcy-toolmgr.workspace = true
 starcy-native.workspace = true
 starcy-adapters.workspace = true
+starcy-correlate.workspace = true
+starcy-intel.workspace = true
 
 chrono.workspace = true
 hex.workspace = true

@@ -83,11 +83,16 @@ async fn stage01_deterministic_findings_and_graceful_degradation(
     let out2 = tmp.path().join("run2");
     let tm = empty_tool_manager(&empty_tools)?;
 
+    let intel_db = tmp.path().join("intel.db");
     let mut opts1 = ScanOptions::new(apk_path.clone(), out1.clone());
+    opts1.config.intel_db_path = Some(intel_db.clone());
+    opts1.offline = true;
     opts1.fixed_timestamp = Some(fixed_ts);
     opts1.tool_manager = Some(tm.clone());
 
     let mut opts2 = ScanOptions::new(apk_path.clone(), out2.clone());
+    opts2.config.intel_db_path = Some(intel_db);
+    opts2.offline = true;
     opts2.fixed_timestamp = Some(fixed_ts);
     opts2.tool_manager = Some(tm);
 
