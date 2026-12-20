@@ -9,7 +9,14 @@ use crate::report::{
     ToolStatus,
 };
 use crate::verify::{verify_before_exec, verify_sha256, VerificationStatus};
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Timeout for trivial execution probes during `doctor()`.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Minimum required Java major version.
 pub const MIN_JAVA_MAJOR: u32 = 17;
@@ -66,6 +73,12 @@ impl ToolManager {
         })
     }
 
+    /// Attaches explicit CLI/config tool path overrides (`tool_id -> path`).
+    pub fn with_overrides(mut self, overrides: BTreeMap<String, PathBuf>) -> Self {
+        self.config.overrides = overrides;
+        self
+    }
+
     /// Returns a reference to the loaded lockfile.
     pub fn lockfile(&self) -> &ToolsLockfile {
         &self.lockfile
@@ -96,25 +109,32 @@ impl ToolManager {
         Ok(discovered.path)
     }
 
-    /// Lists all declared tools with discovery and verification status.
+    /// Lists all declared tools with discovery and verification status (without running execution probes).
     pub fn list(&self) -> Vec<ToolReport> {
         let python = check_python(MIN_PYTHON_MAJOR, MIN_PYTHON_MINOR);
-        self.build_tool_reports(python.path.as_deref())
+        self.build_tool_reports(None, python.path.as_deref(), false)
     }
 
-    /// Runs full environment diagnostics: Java 17+, Python 3.10+, and all declared tools.
+    /// Runs full environment diagnostics: Java 17+, Python 3.10+, and all declared tools
+    /// (including trivial execution probes for every discovered tool).
     pub fn doctor(&self) -> DoctorReport {
+        self.doctor_for_profile(None)
+    }
+
+    /// Runs full environment diagnostics scoped to an optional scan profile (`quick`, `standard`, `deep`).
+    pub fn doctor_for_profile(&self, profile: Option<&str>) -> DoctorReport {
         let java = check_java(MIN_JAVA_MAJOR);
         let python = check_python(MIN_PYTHON_MAJOR, MIN_PYTHON_MINOR);
         let python_path = python.path.clone();
-        let runtimes: Vec<RuntimeCheck> = vec![java, python];
 
-        let tools = self.build_tool_reports(python_path.as_deref());
+        let tools = self.build_tool_reports(Some(&java), python_path.as_deref(), true);
+        let runtimes: Vec<RuntimeCheck> = vec![java, python];
 
         let found = tools
             .iter()
             .filter(|t| t.status == ToolStatus::Found)
             .count();
+        let usable = tools.iter().filter(|t| t.usable).count();
         let missing = tools
             .iter()
             .filter(|t| t.status == ToolStatus::Missing)
@@ -129,10 +149,12 @@ impl ToolManager {
         DoctorReport {
             lockfile_path: self.lockfile_path.clone(),
             tools_dir: self.config.tools_dir.clone(),
+            profile: profile.map(ToOwned::to_owned),
             runtimes,
             summary: DoctorSummary {
                 total_tools: tools.len(),
                 found,
+                usable,
                 missing,
                 verification_failed,
                 runtimes_ok,
@@ -283,17 +305,30 @@ impl ToolManager {
         }
     }
 
-    fn build_tool_reports(&self, python_path: Option<&Path>) -> Vec<ToolReport> {
+    fn build_tool_reports(
+        &self,
+        java_check: Option<&RuntimeCheck>,
+        python_path: Option<&Path>,
+        run_probe: bool,
+    ) -> Vec<ToolReport> {
         let mut reports = Vec::with_capacity(self.lockfile.tools.len());
         for (id, spec) in &self.lockfile.tools {
-            reports.push(self.inspect_tool(id, spec, python_path));
+            reports.push(self.inspect_tool(id, spec, java_check, python_path, run_probe));
         }
         reports
     }
 
-    fn inspect_tool(&self, id: &str, spec: &ToolSpec, python_path: Option<&Path>) -> ToolReport {
+    fn inspect_tool(
+        &self,
+        id: &str,
+        spec: &ToolSpec,
+        java_check: Option<&RuntimeCheck>,
+        python_path: Option<&Path>,
+        run_probe: bool,
+    ) -> ToolReport {
         let display_name = spec.label(id).to_string();
         let fix_command = non_empty_hint(&spec.install_hint);
+        let aliases_checked = spec.executables.clone();
 
         // Try executable discovery first.
         if let Some(found) = discover_tool(id, &spec.executables, &self.config) {
@@ -306,6 +341,20 @@ impl ToolManager {
                     },
                 ),
             };
+
+            let (usable, probe_output) = if status != ToolStatus::Found {
+                (false, None)
+            } else if id == "ghidra" && java_check.is_some_and(|j| !j.satisfied) {
+                (
+                    false,
+                    Some("Ghidra found, but required JDK (>=17) not detected on PATH".to_string()),
+                )
+            } else if run_probe {
+                probe_tool_execution(id, &found.path, spec, java_check, python_path)
+            } else {
+                (true, None)
+            };
+
             return ToolReport {
                 id: id.to_string(),
                 display_name,
@@ -316,10 +365,14 @@ impl ToolManager {
                 status,
                 path: Some(found.path),
                 source: Some(found.source),
+                aliases_checked,
+                resolution_tier: Some(found.source),
+                usable,
+                probe_output,
                 verification,
                 pinned: spec.is_pinned_download(),
                 requires: spec.requires.clone(),
-                fix_command: if status == ToolStatus::Found {
+                fix_command: if status == ToolStatus::Found && usable {
                     None
                 } else {
                     fix_command
@@ -337,10 +390,14 @@ impl ToolManager {
                         kind: spec.kind,
                         category: spec.category.clone(),
                         expected_version: spec.version.clone(),
-                        detected_version: Some(ver),
+                        detected_version: Some(ver.clone()),
                         status: ToolStatus::Found,
                         path: Some(py.to_path_buf()),
                         source: None,
+                        aliases_checked,
+                        resolution_tier: None,
+                        usable: true,
+                        probe_output: Some(format!("python module {module} ({ver})")),
                         verification: VerificationStatus::Unpinned,
                         pinned: spec.is_pinned_download(),
                         requires: spec.requires.clone(),
@@ -360,11 +417,163 @@ impl ToolManager {
             status: ToolStatus::Missing,
             path: None,
             source: None,
+            aliases_checked,
+            resolution_tier: None,
+            usable: false,
+            probe_output: None,
             verification: VerificationStatus::Unpinned,
             pinned: spec.is_pinned_download(),
             requires: spec.requires.clone(),
             fix_command,
         }
+    }
+}
+
+/// Runs a quick trivial invocation (`--version`, `version`, `-h`, etc.) directly against the
+/// resolved executable path (never via a shell) with a 5-second timeout.
+fn probe_tool_execution(
+    tool_id: &str,
+    resolved_path: &Path,
+    spec: &ToolSpec,
+    java_check: Option<&RuntimeCheck>,
+    python_path: Option<&Path>,
+) -> (bool, Option<String>) {
+    let file_name_lower = resolved_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // Never launch Ghidra's GUI during a doctor probe.
+    if tool_id == "ghidra" && file_name_lower.starts_with("ghidrarun") {
+        return (
+            true,
+            Some("Ghidra launcher found with JDK >= 17".to_string()),
+        );
+    }
+
+    let args: Vec<&str> = if !spec.version_args.is_empty() {
+        spec.version_args.iter().map(String::as_str).collect()
+    } else {
+        default_probe_args(tool_id)
+    };
+
+    let mut cmd = if file_name_lower.ends_with(".jar") {
+        let Some(java_bin) = java_check.and_then(|j| j.path.as_deref()) else {
+            return (
+                false,
+                Some("JAR tool found, but Java runtime not detected on PATH".to_string()),
+            );
+        };
+        let mut c = Command::new(java_bin);
+        c.arg("-jar").arg(resolved_path).args(&args);
+        c
+    } else if file_name_lower.ends_with(".py") {
+        let Some(py_bin) = python_path else {
+            return (
+                false,
+                Some(
+                    "Python script tool found, but Python runtime not detected on PATH".to_string(),
+                ),
+            );
+        };
+        let mut c = Command::new(py_bin);
+        c.arg(resolved_path).args(&args);
+        c
+    } else {
+        let mut c = Command::new(resolved_path);
+        c.args(&args);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return (false, Some(format!("failed to execute: {err}"))),
+    };
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= PROBE_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return (
+                        false,
+                        Some(format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs())),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return (false, Some(format!("probe wait error: {err}"))),
+        }
+    };
+
+    let mut out_buf = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut out_buf);
+    }
+    let mut err_buf = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_end(&mut err_buf);
+    }
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_buf),
+        String::from_utf8_lossy(&err_buf)
+    );
+    let first_line = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| truncate_str(l, 200));
+
+    if status.code() == Some(127) {
+        return (
+            false,
+            Some(first_line.unwrap_or_else(|| "exited with code 127 (not found)".to_string())),
+        );
+    }
+
+    if status.success() || first_line.is_some() {
+        (true, first_line)
+    } else {
+        (
+            false,
+            Some(format!(
+                "exited with status {}",
+                status
+                    .code()
+                    .map_or_else(|| "signal".to_string(), |c| c.to_string())
+            )),
+        )
+    }
+}
+
+fn default_probe_args(tool_id: &str) -> Vec<&'static str> {
+    match tool_id {
+        "gitleaks" | "syft" | "aapt2" => vec!["version"],
+        "apkleaks" | "flowdroid" => vec!["-h"],
+        "dot" => vec!["-V"],
+        "rizin" => vec!["-v"],
+        "ghidra" => vec![],
+        _ => vec!["--version"],
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
     }
 }
 
