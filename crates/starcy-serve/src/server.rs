@@ -331,10 +331,211 @@ async fn handle_open_jadx(
     }
 }
 
+fn is_viewable_source_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "java"
+                | "kt"
+                | "kts"
+                | "xml"
+                | "smali"
+                | "json"
+                | "txt"
+                | "properties"
+                | "yaml"
+                | "yml"
+                | "gradle"
+                | "js"
+                | "css"
+                | "html"
+                | "md"
+        )
+    )
+}
+
+fn collect_source_tree(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            collect_source_tree(root, &path, out, limit);
+        } else if path.is_file() && is_viewable_source_file(&path) {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                out.push(norm);
+            }
+        }
+    }
+}
+
+async fn handle_tree(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authorize_request(&state, &headers) {
+        return resp;
+    }
+    let jadx_dir = state.scan_dir.join("jadx");
+    let root = if jadx_dir.is_dir() {
+        jadx_dir
+    } else {
+        let apktool_dir = state.scan_dir.join("apktool");
+        if apktool_dir.is_dir() {
+            apktool_dir
+        } else {
+            return Json(serde_json::json!({ "root": "none", "files": [] })).into_response();
+        }
+    };
+    let root_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("jadx")
+        .to_string();
+    let mut files = Vec::new();
+    collect_source_tree(&root, &root, &mut files, 5000);
+    files.sort();
+    Json(serde_json::json!({ "root": root_name, "files": files })).into_response()
+}
+
+async fn handle_browse(State(state): State<AppState>) -> Response {
+    let token = &state.session_token;
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="starcy-session" content="{token}">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'">
+<title>Starcy Source Browser</title>
+<style>
+  :root {{ --bg:#0B0F14; --surface:#121821; --border:#243041; --text:#E6EDF3; --muted:#8B98A9; --accent:#5B8CFF; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; font-family:Inter,system-ui,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }}
+  header {{ display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--surface); border-bottom:1px solid var(--border); }}
+  header a {{ color:var(--accent); text-decoration:none; font-size:13px; }}
+  header h1 {{ margin:0; font-size:15px; font-weight:600; }}
+  #status {{ margin-left:auto; font-size:12px; color:var(--muted); }}
+  main {{ flex:1; display:flex; min-height:0; }}
+  aside {{ width:320px; min-width:220px; border-right:1px solid var(--border); background:var(--surface); display:flex; flex-direction:column; }}
+  #filter {{ margin:10px; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px; }}
+  #file-list {{ flex:1; overflow:auto; list-style:none; margin:0; padding:0 0 12px 0; }}
+  #file-list li button {{ width:100%; text-align:left; background:none; border:0; color:var(--text); padding:6px 12px; font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  #file-list li button:hover, #file-list li button.active {{ background:#18212D; color:var(--accent); }}
+  section {{ flex:1; display:flex; flex-direction:column; min-width:0; }}
+  #file-header {{ padding:8px 14px; border-bottom:1px solid var(--border); font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12px; color:var(--muted); background:var(--surface); }}
+  #code-view {{ flex:1; overflow:auto; padding:12px; font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12.5px; line-height:1.5; }}
+  .line {{ display:flex; gap:14px; white-space:pre; }}
+  .lno {{ min-width:44px; text-align:right; color:var(--muted); user-select:none; }}
+</style>
+</head>
+<body>
+<header>
+  <a href="/">&larr; Report</a>
+  <h1>Starcy Source Browser</h1>
+  <span id="status">Loading file tree...</span>
+</header>
+<main>
+  <aside>
+    <input id="filter" type="search" placeholder="Filter classes or files..." aria-label="Filter files">
+    <ul id="file-list"></ul>
+  </aside>
+  <section>
+    <div id="file-header">Select a file from the left panel.</div>
+    <div id="code-view"></div>
+  </section>
+</main>
+<script>
+(function() {{
+  const meta = document.querySelector('meta[name="starcy-session"]');
+  const token = meta ? meta.getAttribute('content') : '';
+  const headers = {{ 'X-Starcy-Token': token }};
+  const statusEl = document.getElementById('status');
+  const filterEl = document.getElementById('filter');
+  const listEl = document.getElementById('file-list');
+  const headerEl = document.getElementById('file-header');
+  const viewEl = document.getElementById('code-view');
+  let allFiles = [];
+
+  function clear(el) {{ while (el.firstChild) el.removeChild(el.firstChild); }}
+
+  function renderList() {{
+    const q = (filterEl.value || '').toLowerCase();
+    clear(listEl);
+    const shown = allFiles.filter(f => !q || f.toLowerCase().indexOf(q) !== -1).slice(0, 1000);
+    shown.forEach(file => {{
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = file;
+      btn.title = file;
+      btn.addEventListener('click', () => loadFile(file, btn));
+      li.appendChild(btn);
+      listEl.appendChild(li);
+    }});
+    statusEl.textContent = shown.length + ' / ' + allFiles.length + ' files';
+  }}
+
+  function loadFile(file, btn) {{
+    listEl.querySelectorAll('button.active').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    headerEl.textContent = 'Loading ' + file + '...';
+    clear(viewEl);
+    fetch('/api/source?path=' + encodeURIComponent(file), {{ headers }})
+      .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(data => {{
+        headerEl.textContent = file;
+        const lines = (data.content || '').split(/\r?\n/);
+        lines.forEach((line, idx) => {{
+          const row = document.createElement('div');
+          row.className = 'line';
+          const no = document.createElement('span');
+          no.className = 'lno';
+          no.textContent = String(idx + 1);
+          const code = document.createElement('span');
+          code.textContent = line;
+          row.appendChild(no);
+          row.appendChild(code);
+          viewEl.appendChild(row);
+        }});
+      }})
+      .catch(err => {{ headerEl.textContent = 'Could not load ' + file + ': ' + err.message; }});
+  }}
+
+  filterEl.addEventListener('input', renderList);
+  fetch('/api/tree', {{ headers }})
+    .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+    .then(data => {{
+      allFiles = data.files || [];
+      renderList();
+      if (!allFiles.length) {{
+        headerEl.textContent = 'No decompiled source files found under jadx/ or apktool/.';
+      }}
+    }})
+    .catch(err => {{ statusEl.textContent = 'Error: ' + err.message; }});
+}})();
+</script>
+</body>
+</html>"#
+    );
+    Html(html).into_response()
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(handle_index))
+        .route("/browse", get(handle_browse))
         .route("/api/health", get(handle_health))
+        .route("/api/tree", get(handle_tree))
         .route("/api/source", get(handle_source))
         .route("/api/open-jadx", post(handle_open_jadx))
         .with_state(state)
