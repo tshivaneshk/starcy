@@ -1,0 +1,27 @@
+# Starcy Python dependencies (Python 3.10+)
+# Install with:
+#   python -m pip install -r requirements.txt
+#   freshquark
+#
+# After installing, verify everything with:
+#   starcy.exe doctor
+#
+# Non-Python tools are NOT committed to this repo (tools/ is gitignored).
+# Install them separately as needed:
+#   winget install Gitleaks.Gitleaks Graphviz.Graphviz Anchore.Syft Google.OSVScanner Rizin.Rizin
+#   Android SDK Build-Tools (aapt2, apksigner): Android Studio SDK Manager, set ANDROID_HOME
+#   JADX CLI: https://github.com/skylot/jadx/releases -> tools/jadx/
+#   Apktool:  https://apktool.org -> tools/apktool/
+#   baksmali: https://github.com/google/smali/releases -> tools/baksmali/
+#   dex2jar:  https://github.com/pxb1988/dex2jar/releases -> tools/dex2jar/
+#   FlowDroid (deep mode): https://github.com/secure-software-engineering/FlowDroid/releases -> tools/flowdroid/flowdroid.jar
+#   Ghidra (deep mode):    https://github.com/NationalSecurityAgency/ghidra/releases -> add support/ to PATH
+#   Blutter (Flutter):     https://github.com/worawit/blutter -> tools/blutter/ (or pass --blutter-path)
+
+androguard
+apkid
+apkleaks
+hermes-dec
+lief
+quark-engine
+semgrep
