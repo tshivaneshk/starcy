@@ -8,7 +8,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
-use starcy_core::{run_stage0_stage1, ScanOptions, ScanProfile, StarcyConfig};
+use starcy_core::{
+    compute_diff, compute_diff_details, load_report_from_scan_dir, render_html_with_diff,
+    run_stage0_stage1, write_diff_details_json, write_diff_json, ScanOptions, ScanProfile,
+    StarcyConfig,
+};
 use starcy_intel::{FeedStatus, IntelCache, IntelClients, IntelEngine};
 use starcy_model::{Severity, StageStatus};
 use starcy_native::{test_rules_fixtures, RulesEngine};
@@ -159,6 +163,12 @@ struct DiffArgs {
     old_dir: PathBuf,
     /// Current scan directory.
     new_dir: PathBuf,
+    /// Emit machine-readable deterministic JSON output.
+    #[arg(long)]
+    json: bool,
+    /// Optional path to write the diff JSON output.
+    #[arg(short, long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -275,14 +285,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Tools(args) => run_tools(args),
         Commands::Serve(args) => run_serve(args).await,
         Commands::Open(args) => run_open(args),
-        Commands::Diff(args) => {
-            println!(
-                "TODO(M6): `starcy diff {} {}` is not yet implemented.",
-                args.old_dir.display(),
-                args.new_dir.display()
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Diff(args) => run_diff(args),
         Commands::Intel(args) => run_intel(args).await,
         Commands::Rules(args) => run_rules(args),
         Commands::RegisterProtocol => run_register_protocol(),
@@ -335,12 +338,18 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     options.output_formats = normalized_formats;
     options.write_report = true;
 
-    if let Some(ref baseline) = args.baseline {
-        tracing::info!(
-            baseline = %baseline.display(),
-            "--baseline acknowledged (diff active starting M6)"
-        );
-    }
+    let baseline_report = match args.baseline.as_deref() {
+        Some(baseline_dir) => {
+            let loaded = load_report_from_scan_dir(baseline_dir).with_context(|| {
+                format!(
+                    "failed to load baseline report from {}",
+                    baseline_dir.join("report.json").display()
+                )
+            })?;
+            Some(loaded)
+        }
+        None => None,
+    };
 
     let spinner = if args.quiet {
         ProgressBar::hidden()
@@ -359,6 +368,27 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     spinner.finish_with_message("Scan complete");
 
     let report = &output.report;
+    let mut written_outputs = output.written_outputs.clone();
+    let mut diff_summary = None;
+    if let Some(ref baseline) = baseline_report {
+        let diff = compute_diff(baseline, report);
+        let diff_path = args.out.join("diff.json");
+        write_diff_json(&diff, &diff_path)
+            .with_context(|| format!("failed to write {}", diff_path.display()))?;
+        written_outputs.push(diff_path);
+
+        if options.output_formats.iter().any(|f| f == "html") {
+            let html = render_html_with_diff(report, Some(&diff))
+                .context("failed to render HTML report with diff view")?;
+            let html_path = args.out.join("report.html");
+            std::fs::write(&html_path, html)
+                .with_context(|| format!("failed to write {}", html_path.display()))?;
+            if !written_outputs.contains(&html_path) {
+                written_outputs.push(html_path);
+            }
+        }
+        diff_summary = Some(diff);
+    }
     if !args.quiet {
         println!(
             "Input:    {} ({} bytes)",
@@ -403,7 +433,17 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
                 }
             }
         }
-        for path in &output.written_outputs {
+        if let Some(ref diff) = diff_summary {
+            let delta = diff.current_score - diff.baseline_score;
+            let sign = if delta >= 0.0 { "+" } else { "" };
+            println!(
+                "Diff:     new={} fixed={} unchanged={} (score delta: {sign}{delta:.1})",
+                diff.new_findings.len(),
+                diff.fixed_findings.len(),
+                diff.unchanged_findings.len()
+            );
+        }
+        for path in &written_outputs {
             println!("Output:   {}", path.display());
         }
     }
@@ -413,6 +453,74 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
         if report.findings.iter().any(|f| f.severity >= min_sev) {
             eprintln!("scan exceeded --fail-on threshold ({threshold:?})");
             return Ok(ExitCode::from(2));
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_diff(args: DiffArgs) -> Result<ExitCode> {
+    let old_report = load_report_from_scan_dir(&args.old_dir).with_context(|| {
+        format!(
+            "failed to load baseline report from {}",
+            args.old_dir.join("report.json").display()
+        )
+    })?;
+    let new_report = load_report_from_scan_dir(&args.new_dir).with_context(|| {
+        format!(
+            "failed to load current report from {}",
+            args.new_dir.join("report.json").display()
+        )
+    })?;
+
+    let details = compute_diff_details(&old_report, &new_report);
+
+    if let Some(ref out_path) = args.out {
+        write_diff_details_json(&details, out_path)
+            .with_context(|| format!("failed to write diff output to {}", out_path.display()))?;
+    }
+
+    if args.json {
+        let json =
+            serde_json::to_string_pretty(&details).context("failed to serialize diff report")?;
+        println!("{json}");
+    } else {
+        let sign = if details.score_delta >= 0.0 { "+" } else { "" };
+        println!(
+            "Baseline: {} (score {:.1})",
+            details.diff.baseline_sha256, details.diff.baseline_score
+        );
+        println!(
+            "Current:  {} (score {:.1})",
+            details.diff.current_sha256, details.diff.current_score
+        );
+        println!("Score delta: {sign}{:.1}", details.score_delta);
+        println!(
+            "Findings: new={} fixed={} unchanged={}",
+            details.diff.new_findings.len(),
+            details.diff.fixed_findings.len(),
+            details.diff.unchanged_findings.len()
+        );
+        if !details.added_components.is_empty()
+            || !details.removed_components.is_empty()
+            || !details.changed_components.is_empty()
+        {
+            println!(
+                "Components: added={} removed={} changed={}",
+                details.added_components.len(),
+                details.removed_components.len(),
+                details.changed_components.len()
+            );
+        }
+        if !details.added_cves.is_empty() || !details.removed_cves.is_empty() {
+            println!(
+                "CVEs: added={} removed={}",
+                details.added_cves.len(),
+                details.removed_cves.len()
+            );
+        }
+        if let Some(ref out_path) = args.out {
+            println!("Output:   {}", out_path.display());
         }
     }
 

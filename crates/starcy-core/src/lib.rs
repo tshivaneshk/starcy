@@ -1,11 +1,17 @@
 //! Pipeline orchestrator, configuration loader, and Stage 0–1 runner for Starcy.
 
 pub mod config;
+pub mod diff;
 pub mod error;
 pub mod pipeline;
 
 pub use config::{IntakeConfig, StarcyConfig, DEFAULT_TOOL_TIMEOUT_SECS};
+pub use diff::{
+    compute_diff, compute_diff_details, load_report_from_scan_dir, score_delta,
+    write_diff_details_json, write_diff_json, ComponentDelta, ComponentVersionChange, DiffDetails,
+};
 pub use error::CoreError;
 pub use pipeline::{
     run_stage0_stage1, write_outputs, write_report_json, ScanOptions, ScanProfile, Stage01Output,
 };
+pub use starcy_report::render_html_with_diff;

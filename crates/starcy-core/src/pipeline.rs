@@ -10,16 +10,19 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use starcy_adapters::{
-    androguard_health, degraded_health, health_from_result, lief_health, lief_to_native_lib_info,
-    normalize_androguard, normalize_apkleaks, normalize_apktool, normalize_gitleaks,
-    normalize_jadx, normalize_lief, normalize_native_secrets, normalize_osv_scanner,
-    normalize_quark, normalize_semgrep, ok_health, parse_androguard, parse_apkid, parse_apkleaks,
-    parse_apksigner, parse_apktool_output, parse_badging, parse_gitleaks, parse_jadx_output,
-    parse_lief, parse_osv_scanner, parse_quark, parse_semgrep, parse_syft_cyclonedx, quark_health,
-    scan_directory, Aapt2Adapter, AndroguardAdapter, AndroguardResult, ApkidAdapter,
-    ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter, BaksmaliAdapter, Dex2JarAdapter, DiskCache,
-    GitleaksAdapter, JadxAdapter, LiefAdapter, LiefResult, OsvScannerAdapter, QuarkAdapter,
-    QuarkResult, SemgrepAdapter, SyftAdapter, ToolAdapter, DEFAULT_MAX_FILES,
+    analyze_capacitor_config, analyze_cordova_config_xml, androguard_health, degraded_health,
+    has_hermes_magic, health_from_result, inspect_hermes_bundle, lief_health,
+    lief_to_native_lib_info, normalize_androguard, normalize_apkleaks, normalize_apktool,
+    normalize_gitleaks, normalize_hermes, normalize_jadx, normalize_lief, normalize_native_secrets,
+    normalize_osv_scanner, normalize_quark, normalize_semgrep, ok_health, parse_androguard,
+    parse_apkid, parse_apkleaks, parse_apksigner, parse_apktool_output, parse_badging,
+    parse_flowdroid_output, parse_gitleaks, parse_jadx_output, parse_lief, parse_osv_scanner,
+    parse_quark, parse_semgrep, parse_syft_cyclonedx, quark_health, scan_directory, Aapt2Adapter,
+    AndroguardAdapter, AndroguardResult, ApkidAdapter, ApkleaksAdapter, ApksignerAdapter,
+    ApktoolAdapter, BaksmaliAdapter, BlutterAdapter, Dex2JarAdapter, DiskCache, FlowdroidAdapter,
+    GhidraAdapter, GitleaksAdapter, HermesAdapter, HermesSummary, JadxAdapter, LiefAdapter,
+    LiefResult, OsvScannerAdapter, QuarkAdapter, QuarkResult, RizinAdapter, SemgrepAdapter,
+    SyftAdapter, ToolAdapter, UnityAdapter, DEEP_SEMAPHORE_WEIGHT, DEFAULT_MAX_FILES,
     DEFAULT_MAX_FILE_BYTES,
 };
 use starcy_correlate::correlate_and_enrich_reachability;
@@ -29,7 +32,7 @@ use starcy_model::{
     BehaviorChain, CallEdge, Category, Confidence, Evidence, ExportedComponent, Finding,
     MasvsStatus, NativeLibInfo, NetworkEndpoint, PackerDetection, Reachability, ReachabilityLevel,
     Remediation, Report, SbomComponent, ScoreBreakdown, SecretFinding, Severity, SigningInfo,
-    StageHealth, StageStatus, Standards, Workdir,
+    StageHealth, StageStatus, Standards, TaintPath, Workdir,
 };
 use starcy_native::{
     analyze_elf_file, compute_unused_permissions, detect_abis, detect_frameworks, detect_packers,
@@ -135,6 +138,14 @@ impl ScanOptions {
 
     fn is_tool_skipped(&self, tool_id: &str) -> bool {
         self.skip_tools.contains(&tool_id.to_ascii_lowercase())
+    }
+
+    fn is_quick(&self) -> bool {
+        self.profile == ScanProfile::Quick
+    }
+
+    fn is_deep(&self) -> bool {
+        self.profile == ScanProfile::Deep
     }
 }
 
@@ -271,6 +282,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let mut secrets: Vec<SecretFinding> = Vec::new();
     let mut endpoints: Vec<NetworkEndpoint> = Vec::new();
     let mut behavior_chains: Vec<BehaviorChain> = Vec::new();
+    let mut taint_paths: Vec<TaintPath> = Vec::new();
     let mut call_graph: Vec<CallEdge> = Vec::new();
 
     let semaphore = Arc::new(Semaphore::new(options.effective_threads()));
@@ -668,6 +680,88 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
 
     // -----------------------------------------------------------------------
+    // Stage 3c: Conditional framework & hybrid config adapters
+    //           (blutter, hermes + pure-Rust fallback, unity, Cordova/Capacitor)
+    // -----------------------------------------------------------------------
+    let run_stage3c = options.stage_enabled(&[
+        "stage3c",
+        "stage3",
+        "3",
+        "3c",
+        "framework",
+        "frameworks",
+        "analyze",
+    ]);
+    if run_stage3c {
+        let tm_opt = tool_manager.as_ref().ok();
+        let (blutter_res, hermes_res, unity_res, hybrid_res) = tokio::join!(
+            run_blutter_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_hermes_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_unity_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_hybrid_config_stage(&ctx, options),
+        );
+
+        stage_health.push(normalize_duration(blutter_res.health, deterministic));
+        findings.extend(blutter_res.findings);
+
+        stage_health.push(normalize_duration(hermes_res.health, deterministic));
+        findings.extend(hermes_res.findings);
+        endpoints.extend(hermes_res.endpoints);
+        secrets.extend(hermes_res.secrets);
+
+        stage_health.push(normalize_duration(unity_res.health, deterministic));
+        findings.extend(unity_res.findings);
+
+        stage_health.push(normalize_duration(hybrid_res.health, deterministic));
+        findings.extend(hybrid_res.findings);
+    } else {
+        for stage in ["blutter", "hermes", "unity", "hybrid.config"] {
+            stage_health.push(skipped_health(stage, "excluded by --only filter"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 3d: Deep-mode analyzers (flowdroid, ghidra -> rizin fallback)
+    // -----------------------------------------------------------------------
+    let run_stage3d = options.stage_enabled(&["stage3d", "3d", "deep", "stage3", "3", "analyze"]);
+    if !options.is_deep() {
+        for stage in ["flowdroid", "ghidra", "rizin"] {
+            stage_health.push(skipped_health(
+                stage,
+                "skipped in quick/standard profile (enable --deep / --profile deep)",
+            ));
+        }
+    } else if !run_stage3d {
+        for stage in ["flowdroid", "ghidra", "rizin"] {
+            stage_health.push(skipped_health(stage, "excluded by --only filter"));
+        }
+    } else {
+        let tm_opt = tool_manager.as_ref().ok();
+        let flagged_libs = select_flagged_native_libs(&native_libs, &findings, &ctx);
+        let (flowdroid_res, native_deep_res) = tokio::join!(
+            run_flowdroid_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_ghidra_or_rizin_stage(
+                tm_opt,
+                &ctx,
+                &flagged_libs,
+                options,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+            ),
+        );
+
+        stage_health.push(normalize_duration(flowdroid_res.health, deterministic));
+        taint_paths.extend(flowdroid_res.taint_paths);
+        findings.extend(flowdroid_res.findings);
+
+        for h in native_deep_res.health {
+            stage_health.push(normalize_duration(h, deterministic));
+        }
+        findings.extend(native_deep_res.findings);
+    }
+
+    // -----------------------------------------------------------------------
     // Canonicalize intermediate collections before Stage 4 / Stage 5
     // -----------------------------------------------------------------------
     canonicalize_metadata(&mut ctx.metadata);
@@ -677,6 +771,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     canonicalize_secrets(&mut secrets);
     canonicalize_endpoints(&mut endpoints);
     canonicalize_behavior_chains(&mut behavior_chains);
+    canonicalize_taint_paths(&mut taint_paths);
     canonicalize_call_graph(&mut call_graph);
 
     // -----------------------------------------------------------------------
@@ -810,7 +905,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         endpoints,
         secrets,
         behavior_chains,
-        taint_paths: Vec::new(),
+        taint_paths,
         call_graph,
         score: ScoreBreakdown::default(),
         masvs: Vec::new(),
@@ -1349,6 +1444,13 @@ async fn run_jadx_stage(
     timeout: std::time::Duration,
 ) -> JadxStageResult {
     const ID: &str = "jadx";
+    if options.is_quick() {
+        return JadxStageResult {
+            health: vec![skipped_health(ID, "skipped in quick profile")],
+            output_dir: None,
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return JadxStageResult {
             health: vec![skipped_health(ID, "skipped via --skip flag")],
@@ -1475,6 +1577,13 @@ async fn run_apktool_stage(
     timeout: std::time::Duration,
 ) -> ApktoolStageResult {
     const ID: &str = "apktool";
+    if options.is_quick() {
+        return ApktoolStageResult {
+            health: vec![skipped_health(ID, "skipped in quick profile")],
+            output_dir: None,
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return ApktoolStageResult {
             health: vec![skipped_health(ID, "skipped via --skip flag")],
@@ -2362,6 +2471,12 @@ async fn run_semgrep_stage(
     timeout: std::time::Duration,
 ) -> SemgrepStageResult {
     const ID: &str = "semgrep";
+    if options.is_quick() {
+        return SemgrepStageResult {
+            health: skipped_health(ID, "skipped in quick profile"),
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return SemgrepStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -2642,6 +2757,14 @@ async fn run_androguard_stage(
     timeout: std::time::Duration,
 ) -> AndroguardStageResult {
     const ID: &str = "androguard";
+    if options.is_quick() {
+        return AndroguardStageResult {
+            health: skipped_health(ID, "skipped in quick profile"),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return AndroguardStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -2900,6 +3023,13 @@ async fn run_quark_stage(
     timeout: std::time::Duration,
 ) -> QuarkStageResult {
     const ID: &str = "quark";
+    if options.is_quick() {
+        return QuarkStageResult {
+            health: skipped_health(ID, "skipped in quick profile"),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return QuarkStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -3001,4 +3131,730 @@ async fn run_quark_stage(
             behavior_chains: Vec::new(),
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3c helpers: conditional framework adapters (blutter, hermes, unity)
+//                   and Cordova/Capacitor config checks
+// ---------------------------------------------------------------------------
+
+const MAX_HYBRID_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_HERMES_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct FrameworkStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+}
+
+struct HermesStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+    endpoints: Vec<NetworkEndpoint>,
+    secrets: Vec<SecretFinding>,
+}
+
+fn canonicalize_taint_paths(paths: &mut Vec<TaintPath>) {
+    paths.sort_by(|a, b| {
+        (
+            a.source.as_str(),
+            a.sink.as_str(),
+            a.source_location.as_deref().unwrap_or(""),
+            a.sink_location.as_deref().unwrap_or(""),
+        )
+            .cmp(&(
+                b.source.as_str(),
+                b.sink.as_str(),
+                b.source_location.as_deref().unwrap_or(""),
+                b.sink_location.as_deref().unwrap_or(""),
+            ))
+    });
+    paths.dedup();
+}
+
+async fn run_blutter_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> FrameworkStageResult {
+    const ID: &str = "blutter";
+    let adapter = BlutterAdapter::new(Arc::clone(semaphore), cache.cloned());
+    if !adapter.applies(ctx) {
+        return FrameworkStageResult {
+            health: skipped_health(ID, "not applicable (no Flutter/libapp.so detected)"),
+            findings: Vec::new(),
+        };
+    }
+    if options.is_tool_skipped(ID) {
+        return FrameworkStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return FrameworkStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    };
+
+    let binary = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "blutter unavailable; degrading");
+            return FrameworkStageResult {
+                health: degraded_health(
+                    ID,
+                    format!("Flutter/libapp.so detected but blutter unavailable: {err}"),
+                    install_hint(tm, ID),
+                    0,
+                ),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let adapter = adapter.with_binary(binary).with_timeout(timeout);
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => {
+            let findings = adapter.normalize(raw);
+            FrameworkStageResult { health, findings }
+        }
+        Err(_) => FrameworkStageResult {
+            health,
+            findings: Vec::new(),
+        },
+    }
+}
+
+fn find_hermes_candidate_paths(ctx: &AppContext) -> Vec<(String, PathBuf)> {
+    let Some(extracted) = ctx.extracted_dir.as_deref() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for entry in &ctx.inventory {
+        let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+        let matches = lower.ends_with(".hbc")
+            || lower.ends_with("index.android.bundle")
+            || (lower.starts_with("assets/") && lower.ends_with(".bundle"));
+        if !matches {
+            continue;
+        }
+        let full = extracted.join(&entry.path);
+        if full.is_file() {
+            candidates.push((entry.path.clone(), full));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates
+}
+
+async fn run_hermes_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> HermesStageResult {
+    const ID: &str = "hermes";
+    let base_adapter = HermesAdapter::new(Arc::clone(semaphore), cache.cloned());
+    if !base_adapter.applies(ctx) {
+        return HermesStageResult {
+            health: skipped_health(
+                ID,
+                "not applicable (no React Native Hermes bundle detected)",
+            ),
+            findings: Vec::new(),
+            endpoints: Vec::new(),
+            secrets: Vec::new(),
+        };
+    }
+    if options.is_tool_skipped(ID) {
+        return HermesStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+            endpoints: Vec::new(),
+            secrets: Vec::new(),
+        };
+    }
+
+    let t0 = Instant::now();
+    let mut findings = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut secrets = Vec::new();
+    let mut inspected_bundles = 0usize;
+    let mut detected_versions: Vec<u32> = Vec::new();
+
+    // Pure-Rust fallback always runs on detected Hermes bundles.
+    for (_rel, path) in find_hermes_candidate_paths(ctx) {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_HERMES_BUNDLE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if !has_hermes_magic(&bytes) {
+            continue;
+        }
+        let info = inspect_hermes_bundle(&bytes);
+        if info.is_hermes {
+            inspected_bundles += 1;
+            if let Some(v) = info.bytecode_version {
+                detected_versions.push(v);
+            }
+            let summary = HermesSummary {
+                bytecode_version: info.bytecode_version,
+                function_count: info.function_count,
+                function_hints: Vec::new(),
+                endpoints: info.endpoints.clone(),
+                secrets: info.secrets.clone(),
+            };
+            findings.extend(normalize_hermes(&summary));
+            endpoints.extend(info.endpoints);
+            secrets.extend(info.secrets);
+        }
+    }
+
+    let mut external_note: Option<String> = None;
+    if let Some(tm) = tm {
+        let located = tm
+            .locate("hbc-decompiler")
+            .or_else(|_| tm.locate("hermes-dec"))
+            .or_else(|_| tm.locate(ID));
+        if let Ok(binary) = located {
+            let adapter = base_adapter.with_binary(binary).with_timeout(timeout);
+            let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+            let _ = std::fs::create_dir_all(&tool_wd.root);
+            match adapter.run(ctx, &tool_wd).await {
+                Ok(raw) => {
+                    let ext_findings = adapter.normalize(raw);
+                    findings.extend(ext_findings);
+                    external_note = Some("external decompiler completed".to_string());
+                }
+                Err(err) => {
+                    debug!(tool = ID, error = %err, "hermes external decompiler failed; keeping pure-Rust results");
+                    external_note = Some(format!("external decompiler failed: {err}"));
+                }
+            }
+        }
+    }
+
+    let ms = t0.elapsed().as_millis() as u64;
+    let health = if inspected_bundles > 0 {
+        let ver_note = detected_versions
+            .first()
+            .map(|v| format!(" (bytecode v{v})"))
+            .unwrap_or_default();
+        let ext = external_note
+            .map(|n| format!("; {n}"))
+            .unwrap_or_else(|| "; pure-Rust inspector".to_string());
+        ok_health(
+            ID,
+            format!("inspected {inspected_bundles} Hermes bundle(s){ver_note}{ext}"),
+            ms,
+            false,
+        )
+    } else if let Some(note) = external_note {
+        if note.starts_with("external decompiler failed:") {
+            degraded_health(
+                ID,
+                note,
+                tm.and_then(|t| install_hint(t, "hermes"))
+                    .or_else(|| Some("starcy tools install hermes".to_string())),
+                ms,
+            )
+        } else {
+            ok_health(ID, note, ms, false)
+        }
+    } else {
+        degraded_health(
+            ID,
+            "Hermes indicator detected but no valid Hermes bytecode bundle was readable and no decompiler is installed",
+            tm.and_then(|t| install_hint(t, "hermes"))
+                .or_else(|| Some("starcy tools install hermes".to_string())),
+            ms,
+        )
+    };
+
+    HermesStageResult {
+        health,
+        findings,
+        endpoints,
+        secrets,
+    }
+}
+
+async fn run_unity_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> FrameworkStageResult {
+    const ID: &str = "unity";
+    let adapter = UnityAdapter::new(Arc::clone(semaphore), cache.cloned());
+    if !adapter.applies(ctx) {
+        return FrameworkStageResult {
+            health: skipped_health(
+                ID,
+                "not applicable (no Unity IL2CPP/Mono artifacts detected)",
+            ),
+            findings: Vec::new(),
+        };
+    }
+    if options.is_tool_skipped(ID) {
+        return FrameworkStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return FrameworkStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some("starcy tools install il2cppdumper".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    };
+
+    let binary = match tm.locate("il2cppdumper").or_else(|_| tm.locate(ID)) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "unity/il2cppdumper unavailable; degrading");
+            return FrameworkStageResult {
+                health: degraded_health(
+                    ID,
+                    format!("Unity artifacts detected but il2cppdumper unavailable: {err}"),
+                    install_hint(tm, "il2cppdumper"),
+                    0,
+                ),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let adapter = adapter.with_binary(binary).with_timeout(timeout);
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, "il2cppdumper");
+    let health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => {
+            let findings = adapter.normalize(raw);
+            FrameworkStageResult { health, findings }
+        }
+        Err(_) => FrameworkStageResult {
+            health,
+            findings: Vec::new(),
+        },
+    }
+}
+
+async fn run_hybrid_config_stage(ctx: &AppContext, options: &ScanOptions) -> FrameworkStageResult {
+    const ID: &str = "hybrid.config";
+    if options.is_tool_skipped(ID) {
+        return FrameworkStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(extracted) = ctx.extracted_dir.as_deref() else {
+        return FrameworkStageResult {
+            health: skipped_health(ID, "no extracted directory available"),
+            findings: Vec::new(),
+        };
+    };
+
+    let t0 = Instant::now();
+    let mut analyzed = 0usize;
+    let mut findings = Vec::new();
+
+    for entry in &ctx.inventory {
+        let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+        let is_capacitor =
+            lower == "capacitor.config.json" || lower.ends_with("/capacitor.config.json");
+        let is_cordova = lower == "config.xml" || lower.ends_with("/config.xml");
+        if !is_capacitor && !is_cordova {
+            continue;
+        }
+        let full = extracted.join(&entry.path);
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
+        if meta.len() > MAX_HYBRID_CONFIG_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        analyzed += 1;
+        if is_capacitor {
+            findings.extend(analyze_capacitor_config(&text, &entry.path));
+        } else if is_cordova {
+            findings.extend(analyze_cordova_config_xml(&text, &entry.path));
+        }
+    }
+
+    let ms = t0.elapsed().as_millis() as u64;
+    if analyzed == 0 {
+        FrameworkStageResult {
+            health: skipped_health(
+                ID,
+                "not applicable (no capacitor.config.json or config.xml found)",
+            ),
+            findings: Vec::new(),
+        }
+    } else {
+        FrameworkStageResult {
+            health: ok_health(
+                ID,
+                format!(
+                    "analyzed {analyzed} hybrid config file(s), {} finding(s)",
+                    findings.len()
+                ),
+                ms,
+                false,
+            ),
+            findings,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3d helpers: deep-mode adapters (flowdroid, ghidra -> rizin fallback)
+// ---------------------------------------------------------------------------
+
+struct FlowdroidStageResult {
+    health: StageHealth,
+    taint_paths: Vec<TaintPath>,
+    findings: Vec<Finding>,
+}
+
+struct NativeDeepStageResult {
+    health: Vec<StageHealth>,
+    findings: Vec<Finding>,
+}
+
+fn select_flagged_native_libs(
+    native_libs: &[NativeLibInfo],
+    findings: &[Finding],
+    ctx: &AppContext,
+) -> Vec<String> {
+    let mut flagged = BTreeSet::new();
+    let parsed_paths: BTreeSet<&str> = native_libs.iter().map(|l| l.path.as_str()).collect();
+    for lib in native_libs {
+        let missing_hardening = match &lib.checksec {
+            Some(c) => {
+                c.relro.eq_ignore_ascii_case("none")
+                    || !c.nx
+                    || !c.pie
+                    || !c.stack_canary
+                    || c.textrel
+                    || c.rpath
+            }
+            None => true,
+        };
+        if missing_hardening {
+            flagged.insert(lib.path.clone());
+        }
+    }
+
+    // Also flag .so files in inventory that checksec could not parse (e.g. packed/obfuscated/stub ELF).
+    for entry in &ctx.inventory {
+        if entry.path.to_ascii_lowercase().ends_with(".so")
+            && !parsed_paths.contains(entry.path.as_str())
+        {
+            flagged.insert(entry.path.clone());
+        }
+    }
+
+    for f in findings {
+        let rule_lower = f.rule_id.to_ascii_lowercase();
+        let suspicious = rule_lower.contains("checksec")
+            || rule_lower.contains("native")
+            || rule_lower.contains("exec")
+            || rule_lower.contains("crypto")
+            || rule_lower.contains("suspicious")
+            || f.tags.iter().any(|t| {
+                let tl = t.to_ascii_lowercase();
+                tl == "native" || tl == "checksec" || tl == "suspicious"
+            });
+        if !suspicious {
+            continue;
+        }
+        for ev in &f.evidence {
+            if ev.file.to_ascii_lowercase().ends_with(".so") {
+                flagged.insert(ev.file.clone());
+            }
+        }
+    }
+
+    flagged.into_iter().collect()
+}
+
+fn deep_adapter_semaphore(semaphore: &Arc<Semaphore>, effective_threads: usize) -> Arc<Semaphore> {
+    if effective_threads >= DEEP_SEMAPHORE_WEIGHT as usize {
+        Arc::clone(semaphore)
+    } else {
+        Arc::new(Semaphore::new(DEEP_SEMAPHORE_WEIGHT as usize))
+    }
+}
+
+async fn run_flowdroid_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> FlowdroidStageResult {
+    const ID: &str = "flowdroid";
+    if options.is_tool_skipped(ID) {
+        return FlowdroidStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            taint_paths: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+    if !FlowdroidAdapter::applies_deep(ctx, options.is_deep()) {
+        return FlowdroidStageResult {
+            health: skipped_health(ID, "not applicable for input format"),
+            taint_paths: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return FlowdroidStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            taint_paths: Vec::new(),
+            findings: Vec::new(),
+        };
+    };
+
+    let jar_path = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "flowdroid unavailable; degrading");
+            return FlowdroidStageResult {
+                health: degraded_health(ID, err.to_string(), install_hint(tm, ID), 0),
+                taint_paths: Vec::new(),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let effective_threads = options.effective_threads();
+    let _single_permit = if effective_threads < DEEP_SEMAPHORE_WEIGHT as usize {
+        semaphore.acquire().await.ok()
+    } else {
+        None
+    };
+    let sem = deep_adapter_semaphore(semaphore, effective_threads);
+
+    let adapter = FlowdroidAdapter::deep(sem, cache.cloned())
+        .with_jar_path(jar_path)
+        .with_timeout(timeout);
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => {
+            let mut payload = String::new();
+            for path in &raw.output_files {
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    if !content.trim().is_empty() {
+                        payload = content;
+                        break;
+                    }
+                }
+            }
+            if payload.is_empty() {
+                payload = raw.stdout.clone();
+            }
+            let taint_paths = parse_flowdroid_output(&payload).unwrap_or_default();
+            let findings = adapter.normalize(raw);
+            FlowdroidStageResult {
+                health,
+                taint_paths,
+                findings,
+            }
+        }
+        Err(_) => FlowdroidStageResult {
+            health,
+            taint_paths: Vec::new(),
+            findings: Vec::new(),
+        },
+    }
+}
+
+async fn run_ghidra_or_rizin_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    flagged_libs: &[String],
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> NativeDeepStageResult {
+    const GHIDRA_ID: &str = "ghidra";
+    const RIZIN_ID: &str = "rizin";
+
+    if flagged_libs.is_empty() {
+        return NativeDeepStageResult {
+            health: vec![
+                skipped_health(
+                    GHIDRA_ID,
+                    "no flagged .so libraries requiring deep native analysis",
+                ),
+                skipped_health(RIZIN_ID, "not needed (no flagged .so libraries)"),
+            ],
+            findings: Vec::new(),
+        };
+    }
+
+    let mut health = Vec::new();
+    let mut findings = Vec::new();
+    let mut ghidra_succeeded = false;
+
+    let effective_threads = options.effective_threads();
+    let _single_permit = if effective_threads < DEEP_SEMAPHORE_WEIGHT as usize {
+        semaphore.acquire().await.ok()
+    } else {
+        None
+    };
+    let sem = deep_adapter_semaphore(semaphore, effective_threads);
+
+    if options.is_tool_skipped(GHIDRA_ID) {
+        health.push(skipped_health(GHIDRA_ID, "skipped via --skip flag"));
+    } else if !GhidraAdapter::applies_deep(ctx, options.is_deep(), flagged_libs) {
+        health.push(skipped_health(
+            GHIDRA_ID,
+            "not applicable (no target .so libraries)",
+        ));
+    } else if let Some(tm) = tm {
+        match tm.locate(GHIDRA_ID) {
+            Ok(binary) => {
+                let adapter = GhidraAdapter::deep(Arc::clone(&sem), cache.cloned())
+                    .with_binary(binary)
+                    .with_flagged_libs(flagged_libs.to_vec())
+                    .with_timeout(timeout);
+                let tool_wd = Workdir::new(ctx.workdir.join(GHIDRA_ID), GHIDRA_ID);
+                let _ = std::fs::create_dir_all(&tool_wd.root);
+                let res = adapter.run(ctx, &tool_wd).await;
+                let hint = install_hint(tm, GHIDRA_ID);
+                match res {
+                    Ok(raw) if raw.exit_code == Some(0) => {
+                        ghidra_succeeded = true;
+                        let h = health_from_result(GHIDRA_ID, &Ok(raw.clone()), hint.as_deref());
+                        health.push(h);
+                        findings.extend(adapter.normalize(raw));
+                    }
+                    Ok(raw) => {
+                        health.push(health_from_result(GHIDRA_ID, &Ok(raw), hint.as_deref()));
+                    }
+                    Err(err) => {
+                        health.push(degraded_health(
+                            GHIDRA_ID,
+                            format!("ghidra failed ({err}); falling back to rizin"),
+                            hint,
+                            0,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                health.push(degraded_health(
+                    GHIDRA_ID,
+                    format!("ghidra unavailable ({err}); falling back to rizin"),
+                    install_hint(tm, GHIDRA_ID),
+                    0,
+                ));
+            }
+        }
+    } else {
+        health.push(degraded_health(
+            GHIDRA_ID,
+            "tool manager unavailable; falling back to rizin",
+            Some(format!("starcy tools install {GHIDRA_ID}")),
+            0,
+        ));
+    }
+
+    if ghidra_succeeded {
+        health.push(skipped_health(RIZIN_ID, "not needed (ghidra succeeded)"));
+    } else if options.is_tool_skipped(RIZIN_ID) {
+        health.push(skipped_health(RIZIN_ID, "skipped via --skip flag"));
+    } else if !RizinAdapter::applies_deep(ctx, options.is_deep(), flagged_libs) {
+        health.push(skipped_health(
+            RIZIN_ID,
+            "not applicable (no target .so libraries)",
+        ));
+    } else if let Some(tm) = tm {
+        match tm.locate("rz-bin").or_else(|_| tm.locate(RIZIN_ID)) {
+            Ok(binary) => {
+                let adapter = RizinAdapter::deep(sem, cache.cloned())
+                    .with_binary(binary)
+                    .with_flagged_libs(flagged_libs.to_vec())
+                    .with_timeout(timeout);
+                let tool_wd = Workdir::new(ctx.workdir.join(RIZIN_ID), RIZIN_ID);
+                let _ = std::fs::create_dir_all(&tool_wd.root);
+                let res = adapter.run(ctx, &tool_wd).await;
+                let hint = install_hint(tm, RIZIN_ID);
+                health.push(health_from_result(RIZIN_ID, &res, hint.as_deref()));
+                if let Ok(raw) = res {
+                    findings.extend(adapter.normalize(raw));
+                }
+            }
+            Err(err) => {
+                health.push(degraded_health(
+                    RIZIN_ID,
+                    format!("rizin fallback unavailable: {err}"),
+                    install_hint(tm, RIZIN_ID),
+                    0,
+                ));
+            }
+        }
+    } else {
+        health.push(degraded_health(
+            RIZIN_ID,
+            "tool manager unavailable for rizin fallback",
+            Some(format!("starcy tools install {RIZIN_ID}")),
+            0,
+        ));
+    }
+
+    NativeDeepStageResult { health, findings }
 }

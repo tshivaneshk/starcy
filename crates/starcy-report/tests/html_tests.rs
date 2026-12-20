@@ -299,7 +299,7 @@ fn report_is_offline_self_contained_with_strict_csp() -> Result<(), Box<dyn std:
     let html = render_html(&sample_report()?)?;
 
     assert!(html.contains(
-        "http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:\""
+        "http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'\""
     ));
 
     // Ensure zero external script, link, or @import references.
