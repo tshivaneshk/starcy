@@ -1,5 +1,509 @@
-﻿//! CLI entrypoint for Starcy.
+//! CLI entrypoint for Starcy.
 
-fn main() -> anyhow::Result<()> {
-    Ok(())
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressStyle};
+use starcy_core::{run_stage0_stage1, ScanOptions, ScanProfile, StarcyConfig};
+use starcy_model::{Severity, StageStatus};
+use starcy_toolmgr::{InstallAction, ToolManager, ToolStatus};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "starcy",
+    version,
+    about = "Android static security analysis engine (Stages 0-1 active)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Scan an Android artifact (.apk, .aab, .xapk, .apks, .dex, .jar).
+    Scan(ScanArgs),
+    /// Start local read-only report viewer server (127.0.0.1 only).
+    Serve(ServeArgs),
+    /// Open a generated scan report in the browser.
+    Open(OpenArgs),
+    /// Diff two scan report directories.
+    Diff(DiffArgs),
+    /// Manage external analysis tools and runtime prerequisites.
+    Tools(ToolsArgs),
+    /// Manage live vulnerability intelligence cache (OSV/NVD/KEV/EPSS).
+    Intel(IntelArgs),
+    /// Validate or list detection rules.
+    Rules(RulesArgs),
+    /// Register the jadx:// protocol handler for deep links.
+    RegisterProtocol,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    Quick,
+    Standard,
+    Deep,
+}
+
+impl From<ProfileArg> for ScanProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Quick => Self::Quick,
+            ProfileArg::Standard => Self::Standard,
+            ProfileArg::Deep => Self::Deep,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FailOnArg {
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl From<FailOnArg> for Severity {
+    fn from(value: FailOnArg) -> Self {
+        match value {
+            FailOnArg::Critical => Self::Critical,
+            FailOnArg::High => Self::High,
+            FailOnArg::Medium => Self::Medium,
+            FailOnArg::Low => Self::Low,
+            FailOnArg::Info => Self::Info,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct ScanArgs {
+    /// Input artifact path (.apk, .aab, .xapk, .apks, .dex, .jar).
+    file: PathBuf,
+    /// Output directory for report.json and extracted workspace.
+    #[arg(short, long, default_value = "starcy-out")]
+    out: PathBuf,
+    /// Analysis profile.
+    #[arg(long, value_enum, default_value_t = ProfileArg::Standard)]
+    profile: ProfileArg,
+    /// Comma-separated stage allow-list (e.g., stage0,stage1).
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+    /// Comma-separated tool IDs to skip (e.g., apkid,apksigner).
+    #[arg(long, value_delimiter = ',')]
+    skip: Vec<String>,
+    /// Maximum concurrent tool executions.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Optional path to starcy.toml configuration file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Disable network access (used by Stage 5 intel in later milestones).
+    #[arg(long)]
+    offline: bool,
+    /// Force refresh of vulnerability intelligence cache (later milestone).
+    #[arg(long)]
+    refresh_intel: bool,
+    /// Enable deep analysis profile (shorthand for --profile deep).
+    #[arg(long)]
+    deep: bool,
+    /// Optional baseline scan directory for diffing (later milestone).
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// Comma-separated output formats (json active in M1; html/sarif/cdx/pdf later).
+    #[arg(long, value_delimiter = ',', default_value = "json")]
+    format: Vec<String>,
+    /// Exit non-zero if any finding meets or exceeds this severity.
+    #[arg(long, value_enum)]
+    fail_on: Option<FailOnArg>,
+}
+
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Scan output directory to serve.
+    #[arg(default_value = "starcy-out")]
+    dir: PathBuf,
+    /// Loopback port.
+    #[arg(long, default_value_t = 8787)]
+    port: u16,
+}
+
+#[derive(Debug, Args)]
+struct OpenArgs {
+    /// Scan output directory or report path.
+    #[arg(default_value = "starcy-out")]
+    target: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct DiffArgs {
+    /// Baseline scan directory.
+    old_dir: PathBuf,
+    /// Current scan directory.
+    new_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct ToolsArgs {
+    /// Optional path to tools.lock.toml.
+    #[arg(long, global = true)]
+    lockfile: Option<PathBuf>,
+    /// Optional local tools/ directory.
+    #[arg(long, global = true)]
+    tools_dir: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: ToolsAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ToolsAction {
+    /// List all declared tools and their discovery/verification status.
+    List,
+    /// Check Java 17+, Python 3.10+, and all declared tools with fix commands.
+    Doctor,
+    /// Install requested tools (or all tools if none specified).
+    Install {
+        /// Tool IDs to install.
+        tools: Vec<String>,
+    },
+    /// Check/update requested tools (or all tools if none specified).
+    Update {
+        /// Tool IDs to update.
+        tools: Vec<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct IntelArgs {
+    /// Subcommand action (e.g., update, status).
+    #[arg(default_value = "status")]
+    action: String,
+}
+
+#[derive(Debug, Args)]
+struct RulesArgs {
+    /// Subcommand action (e.g., list, test).
+    #[arg(default_value = "list")]
+    action: String,
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+    let cli = Cli::parse();
+
+    match run(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Commands::Scan(args) => run_scan(args).await,
+        Commands::Tools(args) => run_tools(args),
+        Commands::Serve(args) => {
+            println!(
+                "TODO(M7): `starcy serve` for {} on 127.0.0.1:{} is not yet implemented.",
+                args.dir.display(),
+                args.port
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Open(args) => {
+            println!(
+                "TODO(M7): `starcy open` for {} is not yet implemented.",
+                args.target.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Diff(args) => {
+            println!(
+                "TODO(M6): `starcy diff {} {}` is not yet implemented.",
+                args.old_dir.display(),
+                args.new_dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Intel(args) => {
+            println!(
+                "TODO(M5): `starcy intel {}` is not yet implemented.",
+                args.action
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Rules(args) => {
+            println!(
+                "TODO(M3): `starcy rules {}` is not yet implemented.",
+                args.action
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::RegisterProtocol => {
+            println!(
+                "TODO(M7): `starcy register-protocol` (jadx:// handler) is not yet implemented."
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
+    let config = StarcyConfig::load_optional(args.config.as_deref())
+        .context("failed to load Starcy configuration")?;
+
+    let mut options = ScanOptions::new(args.file.clone(), args.out.clone());
+    options.profile = if args.deep {
+        ScanProfile::Deep
+    } else {
+        args.profile.into()
+    };
+    options.only_stages = args
+        .only
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>();
+    options.skip_tools = args
+        .skip
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>();
+    options.threads_override = args.threads;
+    options.config = config;
+    options.offline = args.offline;
+    options.write_report = true;
+
+    if args.refresh_intel {
+        tracing::info!("--refresh-intel acknowledged (active starting M5)");
+    }
+    if let Some(ref baseline) = args.baseline {
+        tracing::info!(
+            baseline = %baseline.display(),
+            "--baseline acknowledged (diff active starting M6)"
+        );
+    }
+    if args
+        .format
+        .iter()
+        .any(|f| !f.trim().eq_ignore_ascii_case("json"))
+    {
+        tracing::info!(
+            formats = ?args.format,
+            "only JSON report output is active in M1; additional formats arrive in M6"
+        );
+    }
+
+    let spinner = ProgressBar::new_spinner();
+    if let Ok(style) = ProgressStyle::with_template("{spinner:.cyan} {msg}") {
+        spinner.set_style(style);
+    }
+    spinner.enable_steady_tick(Duration::from_millis(80));
+    spinner.set_message(format!("Scanning {} (Stages 0-1)...", args.file.display()));
+
+    let output = run_stage0_stage1(&options)
+        .await
+        .context("Stage 0-1 scan failed")?;
+
+    spinner.finish_with_message("Stage 0-1 complete");
+
+    let report = &output.report;
+    println!(
+        "Input:    {} ({} bytes)",
+        report.input_file, report.hashes.size_bytes
+    );
+    println!("SHA-256:  {}", report.hashes.sha256);
+    if !report.metadata.package_name.is_empty() {
+        println!(
+            "Package:  {} (version={} minSdk={} targetSdk={})",
+            report.metadata.package_name,
+            report.metadata.version_name.as_deref().unwrap_or("?"),
+            report
+                .metadata
+                .min_sdk
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+            report
+                .metadata
+                .target_sdk
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+        );
+    }
+    println!("Findings: {}", report.findings.len());
+    for h in &report.stage_health {
+        let status = match h.status {
+            StageStatus::Ok => "ok",
+            StageStatus::Degraded => "degraded",
+            StageStatus::Skipped => "skipped",
+            StageStatus::Failed => "failed",
+        };
+        match h.fix_command.as_deref() {
+            Some(fix) if !h.message.contains("fix:") => {
+                println!("  [{status:>8}] {}: {} (fix: {fix})", h.stage, h.message);
+            }
+            _ => {
+                println!("  [{status:>8}] {}: {}", h.stage, h.message);
+            }
+        }
+    }
+    if let Some(ref path) = output.report_path {
+        println!("Report:   {}", path.display());
+    }
+
+    if let Some(threshold) = args.fail_on {
+        let min_sev: Severity = threshold.into();
+        if report.findings.iter().any(|f| f.severity >= min_sev) {
+            eprintln!("scan exceeded --fail-on threshold ({threshold:?})");
+            return Ok(ExitCode::from(2));
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_tools(args: ToolsArgs) -> Result<ExitCode> {
+    let tm = ToolManager::load(args.lockfile.as_deref(), args.tools_dir.as_deref())
+        .context("failed to initialize ToolManager")?;
+
+    match args.action {
+        ToolsAction::List => {
+            let list = tm.list();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for tool in list {
+                    let status = match tool.status {
+                        ToolStatus::Found => "FOUND",
+                        ToolStatus::Missing => "MISSING",
+                        ToolStatus::VerificationFailed => "BAD_HASH",
+                    };
+                    let loc = tool
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "{:<14} {:<9} {:<10} {}",
+                        tool.id, status, tool.expected_version, loc
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsAction::Doctor => {
+            let doctor = tm.doctor();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&doctor)?);
+            } else {
+                println!("Runtimes:");
+                for rt in &doctor.runtimes {
+                    let state = if rt.satisfied { "OK" } else { "MISSING" };
+                    let ver = rt.version.as_deref().unwrap_or("-");
+                    let loc = rt
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "  [{state:>7}] {} ({}, requires {}) {}",
+                        rt.name, ver, rt.required, loc
+                    );
+                    if !rt.satisfied {
+                        if let Some(ref fix) = rt.fix_command {
+                            println!("            fix: {fix}");
+                        }
+                    }
+                }
+                println!(
+                    "\nTools ({}/{} found):",
+                    doctor.summary.found, doctor.summary.total_tools
+                );
+                for tool in &doctor.tools {
+                    let state = match tool.status {
+                        ToolStatus::Found => "OK",
+                        ToolStatus::Missing => "MISSING",
+                        ToolStatus::VerificationFailed => "BAD_HASH",
+                    };
+                    let loc = tool
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    println!("  [{state:>8}] {:<14} {}", tool.id, loc);
+                    if tool.status != ToolStatus::Found {
+                        if let Some(ref fix) = tool.fix_command {
+                            println!("             fix: {fix}");
+                        }
+                    }
+                }
+            }
+            if doctor.is_healthy() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        ToolsAction::Install { tools } => {
+            let report = tm.install(&tools);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for item in report.items {
+                    let tag = match item.action {
+                        InstallAction::Installed => "INSTALLED",
+                        InstallAction::AlreadyPresent => "PRESENT",
+                        InstallAction::SkippedUnpinned => "SKIPPED",
+                        InstallAction::Failed => "FAILED",
+                    };
+                    println!("  [{tag:>9}] {}: {}", item.tool, item.message);
+                    if let Some(fix) = item.fix_command {
+                        println!("              fix: {fix}");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ToolsAction::Update { tools } => {
+            let report = tm.update(&tools);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for item in report.items {
+                    let tag = match item.action {
+                        InstallAction::Installed => "UPDATED",
+                        InstallAction::AlreadyPresent => "PRESENT",
+                        InstallAction::SkippedUnpinned => "SKIPPED",
+                        InstallAction::Failed => "FAILED",
+                    };
+                    println!("  [{tag:>9}] {}: {}", item.tool, item.message);
+                    if let Some(fix) = item.fix_command {
+                        println!("              fix: {fix}");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }

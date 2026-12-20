@@ -1,1 +1,33 @@
-﻿//! starcy-model crate for the Starcy Android static-analysis engine.
+﻿//! Shared domain model for the Starcy Android static-analysis engine.
+
+pub mod analysis;
+pub mod component;
+pub mod context;
+pub mod error;
+pub mod finding;
+pub mod hints;
+pub mod id;
+pub mod report;
+
+pub use analysis::{
+    BehaviorChain, CallEdge, ChecksecResult, NativeLibInfo, NetworkEndpoint, SbomComponent,
+    SecretFinding, StageHealth, StageStatus, TaintPath,
+};
+pub use component::{
+    AppMetadata, CertInfo, Component, ComponentKind, DeepLink, ExportedComponent, FrameworkKind,
+    InputFormat, IntentFilter, PackerDetection, PermissionDecl, SigningInfo,
+};
+pub use context::{AppContext, FileInventoryEntry, Hashes, RawOutput, Requirement, Workdir};
+pub use error::ModelError;
+pub use finding::{
+    Category, CodeSnippetFix, Confidence, CveRef, Evidence, Finding, LineRange, Reachability,
+    ReachabilityLevel, Remediation, Severity, Standards,
+};
+pub use hints::{CodeLocationHint, DynamicHints, WebViewBridgeHint};
+pub use id::{
+    compute_finding_id, finding_id_from_primary, sort_components, sort_cves, sort_findings,
+    sort_stage_health,
+};
+pub use report::{
+    DiffReport, MasvsControlResult, MasvsStatus, Report, ScoreBreakdown, ScoreDeduction,
+};

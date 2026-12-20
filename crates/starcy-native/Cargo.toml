@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "starcy-native"
 version.workspace = true
 edition.workspace = true
@@ -6,3 +6,21 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+starcy-model.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+md-5.workspace = true
+hex.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+walkdir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

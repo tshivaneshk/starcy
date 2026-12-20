@@ -1,0 +1,245 @@
+# Starcy external tool lockfile (schema v1).
+#
+# Supply-chain rule:
+# - Never add fabricated SHA-256 digests or unverified URLs.
+# - Entries remain `pinned = false` until upstream release URLs and SHA-256
+#   checksums are explicitly verified and recorded here.
+# - `starcy-toolmgr` refuses to download/execute unverified remote artifacts.
+#   Local tools discovered on PATH, tools/, ANDROID_HOME, or
+#   PortableAndroid_Work/sdk are reported cleanly with `verification = unpinned`
+#   until a SHA-256 digest is pinned in this file.
+
+schema_version = 1
+
+[tools.jadx]
+display_name = "JADX"
+kind = "binary"
+category = "decompiler"
+version = "1.5.1"
+pinned = false
+executables = ["jadx"]
+version_args = ["--version"]
+requires = ["java>=17"]
+install_hint = "Install JADX via winget/scoop/choco or place release in tools/jadx/"
+
+[tools.apktool]
+display_name = "Apktool"
+kind = "binary"
+category = "extractor"
+version = "2.10.0"
+pinned = false
+executables = ["apktool"]
+version_args = ["--version"]
+requires = ["java>=17"]
+install_hint = "Install Apktool (wrapper + jar) on PATH or in tools/apktool/"
+
+[tools.aapt2]
+display_name = "Android Asset Packaging Tool 2 (aapt2)"
+kind = "sdk_tool"
+category = "sdk"
+version = "35.0.0"
+pinned = false
+executables = ["aapt2"]
+version_args = ["version"]
+requires = []
+install_hint = "Install Android SDK Build-Tools and set ANDROID_HOME/ANDROID_SDK_ROOT"
+
+[tools.apksigner]
+display_name = "Android APK Signer (apksigner)"
+kind = "sdk_tool"
+category = "sdk"
+version = "35.0.0"
+pinned = false
+executables = ["apksigner"]
+version_args = ["--version"]
+requires = ["java>=17"]
+install_hint = "Install Android SDK Build-Tools and set ANDROID_HOME/ANDROID_SDK_ROOT"
+
+[tools.apkid]
+display_name = "APKiD"
+kind = "python_cli"
+category = "fingerprint"
+version = "2.1.5"
+pinned = false
+executables = ["apkid"]
+version_args = ["--version"]
+requires = ["python>=3.10"]
+install_hint = "pip install apkid"
+
+[tools.gitleaks]
+display_name = "Gitleaks"
+kind = "binary"
+category = "secrets"
+version = "8.21.2"
+pinned = false
+executables = ["gitleaks"]
+version_args = ["version"]
+requires = []
+install_hint = "winget install Gitleaks.Gitleaks (or place binary in tools/gitleaks/)"
+
+[tools.apkleaks]
+display_name = "APKLeaks"
+kind = "python_cli"
+category = "secrets"
+version = "2.6.3"
+pinned = false
+executables = ["apkleaks"]
+version_args = ["-v"]
+requires = ["python>=3.10"]
+install_hint = "pip install apkleaks"
+
+[tools.semgrep]
+display_name = "Semgrep"
+kind = "python_cli"
+category = "sast"
+version = "1.99.0"
+pinned = false
+executables = ["semgrep"]
+version_args = ["--version"]
+requires = ["python>=3.10"]
+install_hint = "pip install semgrep"
+
+[tools.syft]
+display_name = "Syft"
+kind = "binary"
+category = "sbom"
+version = "1.17.0"
+pinned = false
+executables = ["syft"]
+version_args = ["version"]
+requires = []
+install_hint = "Install Syft from Anchore releases or scoop/choco into tools/syft/"
+
+[tools.osv-scanner]
+display_name = "OSV-Scanner"
+kind = "binary"
+category = "sca"
+version = "1.9.1"
+pinned = false
+executables = ["osv-scanner"]
+version_args = ["--version"]
+requires = []
+install_hint = "Install osv-scanner from Google releases or scoop/choco into tools/osv-scanner/"
+
+[tools.quark]
+display_name = "Quark Engine"
+kind = "python_cli"
+category = "malware"
+version = "24.12.1"
+pinned = false
+executables = ["quark"]
+version_args = ["--version"]
+requires = ["python>=3.10"]
+install_hint = "pip install quark-engine"
+
+[tools.androguard]
+display_name = "Androguard"
+kind = "python_package"
+category = "callgraph"
+version = "4.1.2"
+pinned = false
+executables = ["androguard"]
+python_module = "androguard"
+version_args = ["--version"]
+requires = ["python>=3.10"]
+install_hint = "pip install androguard"
+
+[tools.lief]
+display_name = "LIEF"
+kind = "python_package"
+category = "native"
+version = "0.16.0"
+pinned = false
+executables = []
+python_module = "lief"
+version_args = []
+requires = ["python>=3.10"]
+install_hint = "pip install lief"
+
+[tools.dot]
+display_name = "Graphviz (dot)"
+kind = "binary"
+category = "graph"
+version = "12.2.0"
+pinned = false
+executables = ["dot"]
+version_args = ["-V"]
+requires = []
+install_hint = "winget install Graphviz.Graphviz"
+
+[tools.blutter]
+display_name = "Blutter"
+kind = "binary"
+category = "flutter"
+version = "0.0.0"
+pinned = false
+executables = ["blutter"]
+version_args = ["--help"]
+requires = ["python>=3.10"]
+install_hint = "Build Blutter from source and place in tools/blutter/ (needed only for Flutter apps)"
+
+[tools.hermes]
+display_name = "Hermes Disassembler (hbctool / hermes-dec)"
+kind = "binary"
+category = "react-native"
+version = "0.0.0"
+pinned = false
+executables = ["hbc-decompiler", "hbctool", "hermes"]
+version_args = ["--version"]
+requires = ["python>=3.10"]
+install_hint = "pip install hermes-dec (or place Hermes tool in tools/hermes/)"
+
+[tools.flowdroid]
+display_name = "FlowDroid"
+kind = "jar"
+category = "taint"
+version = "2.13.0"
+pinned = false
+executables = ["soot-infoflow-cmd-jar-with-dependencies.jar", "flowdroid.jar", "flowdroid"]
+version_args = ["-h"]
+requires = ["java>=17"]
+install_hint = "Place FlowDroid release jar in tools/flowdroid/"
+
+[tools.ghidra]
+display_name = "Ghidra (analyzeHeadless)"
+kind = "binary"
+category = "native"
+version = "11.2.1"
+pinned = false
+executables = ["analyzeHeadless", "ghidraRun"]
+version_args = []
+requires = ["java>=17"]
+install_hint = "Install Ghidra and add support/ to PATH or place in tools/ghidra/"
+
+[tools.rizin]
+display_name = "Rizin"
+kind = "binary"
+category = "native"
+version = "0.7.4"
+pinned = false
+executables = ["rizin"]
+version_args = ["-v"]
+requires = []
+install_hint = "Install Rizin from official releases or scoop/choco into tools/rizin/"
+
+[tools.baksmali]
+display_name = "baksmali"
+kind = "jar"
+category = "smali"
+version = "2.5.2"
+pinned = false
+executables = ["baksmali", "baksmali.jar"]
+version_args = ["--version"]
+requires = ["java>=17"]
+install_hint = "Place baksmali jar/wrapper in tools/baksmali/"
+
+[tools.dex2jar]
+display_name = "dex2jar"
+kind = "binary"
+category = "decompiler"
+version = "2.4"
+pinned = false
+executables = ["d2j-dex2jar"]
+version_args = ["--help"]
+requires = ["java>=17"]
+install_hint = "Install dex2jar release into tools/dex2jar/ and add to PATH"

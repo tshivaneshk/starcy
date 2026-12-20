@@ -1,0 +1,138 @@
+//! Configuration schema (`starcy.toml`) with safe defaults.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use starcy_native::{
+    IntakeLimits, DEFAULT_MAX_COMPRESSION_RATIO, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_FILE_COUNT,
+    DEFAULT_MAX_TOTAL_BYTES,
+};
+
+use crate::error::CoreError;
+
+/// Default per-tool execution timeout in seconds.
+pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 120;
+
+/// Top-level Starcy configuration loaded from optional `starcy.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StarcyConfig {
+    /// Maximum concurrent tool executions (bounded semaphore permits).
+    pub threads: usize,
+    /// Per-tool hard timeout in seconds.
+    pub timeout_secs: u64,
+    /// Optional content-addressed cache directory for adapter outputs.
+    pub cache_dir: Option<PathBuf>,
+    /// Optional directory containing locally installed external tools.
+    pub tools_dir: Option<PathBuf>,
+    /// Optional path to `tools.lock.toml`.
+    pub lockfile_path: Option<PathBuf>,
+    /// Hard safety limits for Stage 0 archive extraction.
+    pub intake: IntakeConfig,
+}
+
+impl Default for StarcyConfig {
+    fn default() -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .max(1);
+        Self {
+            threads,
+            timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
+            cache_dir: None,
+            tools_dir: None,
+            lockfile_path: None,
+            intake: IntakeConfig::default(),
+        }
+    }
+}
+
+impl StarcyConfig {
+    /// Loads configuration from an optional TOML file path.
+    /// Returns safe defaults when `path` is `None`.
+    pub fn load_optional(path: Option<&Path>) -> Result<Self, CoreError> {
+        let Some(p) = path else {
+            return Ok(Self::default());
+        };
+        Self::load(p)
+    }
+
+    /// Loads and parses configuration from a TOML file.
+    pub fn load(path: &Path) -> Result<Self, CoreError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut cfg: Self = toml::from_str(&raw).map_err(|e| CoreError::Config {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+        cfg.normalize();
+        Ok(cfg)
+    }
+
+    /// Clamps numeric fields to safe non-zero bounds.
+    pub fn normalize(&mut self) {
+        if self.threads == 0 {
+            self.threads = 1;
+        }
+        if self.timeout_secs == 0 {
+            self.timeout_secs = DEFAULT_TOOL_TIMEOUT_SECS;
+        }
+        if self.intake.max_file_count == 0 {
+            self.intake.max_file_count = DEFAULT_MAX_FILE_COUNT;
+        }
+        if self.intake.max_entry_bytes == 0 {
+            self.intake.max_entry_bytes = DEFAULT_MAX_ENTRY_BYTES;
+        }
+        if self.intake.max_total_bytes == 0 {
+            self.intake.max_total_bytes = DEFAULT_MAX_TOTAL_BYTES;
+        }
+        if self.intake.max_compression_ratio <= 0.0 {
+            self.intake.max_compression_ratio = DEFAULT_MAX_COMPRESSION_RATIO;
+        }
+    }
+
+    /// Returns the per-tool hard timeout as a [`Duration`].
+    pub fn tool_timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.max(1))
+    }
+
+    /// Converts intake limits into `starcy_native::IntakeLimits`.
+    pub fn intake_limits(&self) -> IntakeLimits {
+        IntakeLimits {
+            max_entry_bytes: self.intake.max_entry_bytes,
+            max_total_bytes: self.intake.max_total_bytes,
+            max_file_count: self.intake.max_file_count,
+            max_compression_ratio: self.intake.max_compression_ratio,
+            ..IntakeLimits::default()
+        }
+    }
+}
+
+/// Configurable Stage 0 extraction limits serialized under `[intake]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntakeConfig {
+    /// Maximum decompressed bytes per entry.
+    pub max_entry_bytes: u64,
+    /// Maximum total decompressed bytes across the archive.
+    pub max_total_bytes: u64,
+    /// Maximum number of archive entries.
+    pub max_file_count: usize,
+    /// Maximum compression ratio (`decompressed / compressed`) for entries >= 1 MiB.
+    pub max_compression_ratio: f64,
+}
+
+impl Default for IntakeConfig {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_file_count: DEFAULT_MAX_FILE_COUNT,
+            max_compression_ratio: DEFAULT_MAX_COMPRESSION_RATIO,
+        }
+    }
+}

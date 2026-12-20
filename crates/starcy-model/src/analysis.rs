@@ -1,0 +1,203 @@
+//! Pipeline stage health, SBOM, native binary, network, secret, behavior, and graph types.
+
+use serde::{Deserialize, Serialize};
+
+/// Health status of a pipeline stage or tool adapter run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStatus {
+    Ok,
+    Degraded,
+    Skipped,
+    Failed,
+}
+
+/// Visible health record emitted for every stage/adapter (never omit silently).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageHealth {
+    /// Pipeline stage or tool identifier (e.g., `stage0.intake`, `aapt2`).
+    pub stage: String,
+    /// Execution outcome.
+    pub status: StageStatus,
+    /// Human-readable message describing outcome or degradation reason.
+    #[serde(default)]
+    pub message: String,
+    /// Optional fix command to install or repair a missing/broken tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_command: Option<String>,
+    /// Execution duration in milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Whether the result was served from cache.
+    #[serde(default)]
+    pub cache_hit: bool,
+}
+
+/// Software Bill of Materials component entry (CycloneDX / Syft).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SbomComponent {
+    /// Component name.
+    pub name: String,
+    /// Component version if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Package URL (purl), if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purl: Option<String>,
+    /// Ecosystem (e.g., `maven`, `npm`, `nuget`, `pub`, `native`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<String>,
+    /// Source file or manifest where the component was discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Declared license expression(s).
+    #[serde(default)]
+    pub licenses: Vec<String>,
+}
+
+/// ELF/native shared library metadata from `goblin` or LIEF.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeLibInfo {
+    /// Relative path inside the archive (e.g., `lib/arm64-v8a/libfoo.so`).
+    pub path: String,
+    /// ABI directory name (e.g., `arm64-v8a`).
+    pub abi: String,
+    /// Library filename (e.g., `libfoo.so`).
+    pub name: String,
+    /// ELF machine architecture (e.g., `AArch64`, `ARM`, `x86_64`).
+    #[serde(default)]
+    pub arch: String,
+    /// File size in bytes.
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// Shared library dependencies (`DT_NEEDED`).
+    #[serde(default)]
+    pub needed: Vec<String>,
+    /// SONAME if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soname: Option<String>,
+    /// Optional binary hardening assessment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksec: Option<ChecksecResult>,
+}
+
+/// Binary hardening flags produced by pure-Rust `checksec` (`goblin`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChecksecResult {
+    /// RELRO level (`none`, `partial`, `full`).
+    #[serde(default)]
+    pub relro: String,
+    /// Non-executable stack (`GNU_STACK` without `PF_X`).
+    #[serde(default)]
+    pub nx: bool,
+    /// Position-Independent Executable / shared object.
+    #[serde(default)]
+    pub pie: bool,
+    /// Stack canary symbol detected (`__stack_chk_fail`).
+    #[serde(default)]
+    pub stack_canary: bool,
+    /// `FORTIFY_SOURCE` symbols detected (`*_chk`).
+    #[serde(default)]
+    pub fortify: bool,
+    /// Debug symbols stripped.
+    #[serde(default)]
+    pub stripped: bool,
+    /// Whether `RPATH` or `RUNPATH` is present.
+    #[serde(default)]
+    pub rpath: bool,
+    /// Whether `DT_TEXTREL` is present (text relocations).
+    #[serde(default)]
+    pub textrel: bool,
+}
+
+/// Network endpoint URL or host discovered in source/resources/DEX.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkEndpoint {
+    /// Full URL or host string.
+    pub url: String,
+    /// Extracted scheme (e.g., `https`, `http`, `ws`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// Extracted host if parseable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Relative file where the endpoint was observed.
+    pub file: String,
+    /// Optional 1-based line number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Tool that extracted this endpoint.
+    pub source: String,
+    /// True if using cleartext scheme (`http`, `ws`, `ftp`).
+    #[serde(default)]
+    pub cleartext: bool,
+}
+
+/// Secret/credential candidate extracted by Gitleaks, APKLeaks, or rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretFinding {
+    /// Rule or detector identifier (e.g., `aws-access-key`).
+    pub rule_id: String,
+    /// Human-readable description of the secret type.
+    pub description: String,
+    /// Redacted preview (never store raw secret values in reports).
+    pub redacted_match: String,
+    /// Relative file path.
+    pub file: String,
+    /// Optional 1-based line number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Source tool identifier.
+    pub source: String,
+    /// Optional Shannon entropy score scaled by 100 (e.g., 450 = 4.50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entropy_x100: Option<u32>,
+}
+
+/// Malicious/suspicious behavior chain from Quark Engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BehaviorChain {
+    /// Behavior crime description.
+    pub crime: String,
+    /// Quark confidence score/label (e.g., `100%`, `80%`).
+    pub confidence: String,
+    /// Weight/severity label if supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<u32>,
+    /// Associated Android permissions.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// API calls participating in the chain.
+    #[serde(default)]
+    pub api_calls: Vec<String>,
+    /// Relative method/class locations where the behavior occurs.
+    #[serde(default)]
+    pub locations: Vec<String>,
+}
+
+/// Dataflow taint path from deep analysis (e.g., FlowDroid).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintPath {
+    /// Source API signature.
+    pub source: String,
+    /// Sink API signature.
+    pub sink: String,
+    /// Source class/method location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_location: Option<String>,
+    /// Sink class/method location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_location: Option<String>,
+    /// Intermediate propagation steps.
+    #[serde(default)]
+    pub steps: Vec<String>,
+}
+
+/// Directed edge in the DEX/application call graph (e.g., from Androguard).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CallEdge {
+    /// Caller method descriptor.
+    pub caller: String,
+    /// Callee method descriptor.
+    pub callee: String,
+}

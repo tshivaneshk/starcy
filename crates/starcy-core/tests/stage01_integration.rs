@@ -1,0 +1,169 @@
+use std::io::Write;
+use std::path::Path;
+
+use chrono::{TimeZone, Utc};
+use starcy_core::{run_stage0_stage1, ScanOptions, StarcyConfig};
+use starcy_model::{FrameworkKind, StageStatus};
+use starcy_toolmgr::{DiscoveryConfig, ToolManager, ToolsLockfile};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+fn build_fixture_apk(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.vuln"
+    android:versionCode="7"
+    android:versionName="1.2.3">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="33" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application
+        android:label="VulnDemo"
+        android:debuggable="true"
+        android:allowBackup="true"
+        android:usesCleartextTraffic="true">
+        <activity
+            android:name=".ExportedActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".InternalActivity"
+            android:exported="false" />
+    </application>
+</manifest>
+"#;
+
+    let file = std::fs::File::create(path)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    zip.start_file("AndroidManifest.xml", opts)?;
+    zip.write_all(manifest_xml.as_bytes())?;
+
+    zip.start_file("classes.dex", opts)?;
+    let mut dex = b"dex\n035\0".to_vec();
+    dex.resize(112, 0u8);
+    zip.write_all(&dex)?;
+
+    zip.start_file("lib/arm64-v8a/libnative.so", opts)?;
+    zip.write_all(b"\x7fELFdummy")?;
+
+    zip.finish()?;
+    Ok(())
+}
+
+fn empty_tool_manager(empty_tools_dir: &Path) -> Result<ToolManager, Box<dyn std::error::Error>> {
+    let lockfile = ToolsLockfile::default_lockfile()?;
+    let config = DiscoveryConfig {
+        tools_dir: empty_tools_dir.to_path_buf(),
+        extra_search_dirs: Vec::new(),
+        include_android_sdk: false,
+        include_path_env: false,
+    };
+    Ok(ToolManager::new(lockfile, config))
+}
+
+#[tokio::test]
+async fn stage01_deterministic_findings_and_graceful_degradation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let apk_path = tmp.path().join("vuln-fixture.apk");
+    let empty_tools = tmp.path().join("no-tools");
+    std::fs::create_dir_all(&empty_tools)?;
+    build_fixture_apk(&apk_path)?;
+
+    let fixed_ts = Utc
+        .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+        .single()
+        .ok_or("invalid fixed timestamp")?;
+
+    let out1 = tmp.path().join("run1");
+    let out2 = tmp.path().join("run2");
+    let tm = empty_tool_manager(&empty_tools)?;
+
+    let mut opts1 = ScanOptions::new(apk_path.clone(), out1.clone());
+    opts1.fixed_timestamp = Some(fixed_ts);
+    opts1.tool_manager = Some(tm.clone());
+
+    let mut opts2 = ScanOptions::new(apk_path.clone(), out2.clone());
+    opts2.fixed_timestamp = Some(fixed_ts);
+    opts2.tool_manager = Some(tm);
+
+    let res1 = run_stage0_stage1(&opts1).await?;
+    let res2 = run_stage0_stage1(&opts2).await?;
+
+    let json1 = std::fs::read_to_string(res1.report_path.ok_or("missing report1 path")?)?;
+    let json2 = std::fs::read_to_string(res2.report_path.ok_or("missing report2 path")?)?;
+    assert_eq!(json1, json2, "Stage 0-1 report JSON must be byte-identical");
+
+    let report = &res1.report;
+    assert_eq!(report.metadata.package_name, "com.example.vuln");
+    assert!(report.metadata.debuggable);
+    assert_eq!(report.metadata.allow_backup, Some(true));
+    assert!(report
+        .metadata
+        .frameworks
+        .contains(&FrameworkKind::JavaKotlin));
+    assert!(report.metadata.abis.contains(&"arm64-v8a".to_string()));
+    assert!(!report.findings.is_empty(), "expected manifest findings");
+
+    let finding_titles: String = report
+        .findings
+        .iter()
+        .map(|f| f.title.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        finding_titles.contains("debug"),
+        "expected debuggable finding in: {finding_titles}"
+    );
+    assert!(
+        finding_titles.contains("backup"),
+        "expected allowBackup finding in: {finding_titles}"
+    );
+    assert!(
+        finding_titles.contains("exported") || finding_titles.contains("activity"),
+        "expected exported component finding in: {finding_titles}"
+    );
+
+    // Missing external tools must degrade cleanly with fix commands.
+    for tool_id in ["aapt2", "apksigner", "apkid"] {
+        let entry = report
+            .stage_health
+            .iter()
+            .find(|h| h.stage == tool_id)
+            .ok_or_else(|| format!("missing stage_health entry for {tool_id}"))?;
+        assert_eq!(entry.status, StageStatus::Degraded);
+        assert!(
+            entry.fix_command.is_some(),
+            "expected fix_command for degraded {tool_id}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn config_loads_from_toml_with_safe_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let cfg_path = tmp.path().join("starcy.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+threads = 0
+timeout_secs = 45
+
+[intake]
+max_file_count = 1234
+"#,
+    )?;
+
+    let cfg = StarcyConfig::load(&cfg_path)?;
+    assert_eq!(cfg.threads, 1, "zero threads must be clamped to 1");
+    assert_eq!(cfg.timeout_secs, 45);
+    assert_eq!(cfg.intake.max_file_count, 1234);
+    assert!(cfg.intake.max_entry_bytes > 0);
+    Ok(())
+}
