@@ -37,7 +37,8 @@ use starcy_native::{
     YaraScanner,
 };
 use starcy_report::{
-    build_dynamic_hints, render_cyclonedx, render_dynamic_hints, render_json, render_sarif,
+    build_dynamic_hints, export_pdf_via_browser, render_cyclonedx, render_dynamic_hints,
+    render_html, render_json, render_sarif, ReportError,
 };
 use starcy_score::score_and_assess;
 use starcy_toolmgr::{check_python, ToolManager, MIN_PYTHON_MAJOR, MIN_PYTHON_MINOR};
@@ -88,7 +89,7 @@ pub struct ScanOptions {
     pub fixed_timestamp: Option<DateTime<Utc>>,
     /// Whether to write report outputs automatically.
     pub write_report: bool,
-    /// Requested Stage 7 output formats (e.g., `json`, `sarif`, `cdx`; `html`/`pdf` ignored until M6).
+    /// Requested Stage 7 output formats (e.g., `json`, `sarif`, `cdx`, `html`, `pdf`).
     pub output_formats: Vec<String>,
     /// Optional pre-constructed `ToolManager` (useful for tests).
     pub tool_manager: Option<ToolManager>,
@@ -109,7 +110,12 @@ impl ScanOptions {
             refresh_intel: false,
             fixed_timestamp: None,
             write_report: true,
-            output_formats: vec!["json".to_string(), "sarif".to_string(), "cdx".to_string()],
+            output_formats: vec![
+                "html".to_string(),
+                "json".to_string(),
+                "sarif".to_string(),
+                "cdx".to_string(),
+            ],
             tool_manager: None,
         }
     }
@@ -170,8 +176,9 @@ pub fn write_report_json(report: &Report, out_dir: &Path) -> Result<PathBuf, Cor
 /// - `json` -> `report.json`
 /// - `sarif` -> `report.sarif.json`
 /// - `cdx` (or `cyclonedx`) -> `sbom.cdx.json`
+/// - `html` -> `report.html`
+/// - `pdf` -> `report.pdf` (ensures `report.html` exists; degrades gracefully with warning if no browser is installed)
 ///
-/// `html` and `pdf` are accepted and ignored gracefully until M6 adds renderers.
 /// `dynamic_hints.json` is always written alongside scan outputs.
 pub fn write_outputs(
     report: &Report,
@@ -204,6 +211,27 @@ pub fn write_outputs(
     if normalized.contains("cdx") || normalized.contains("cyclonedx") {
         let cdx = render_cyclonedx(report)?;
         written.push(write_text_file(&out_dir.join("sbom.cdx.json"), &cdx)?);
+    }
+
+    let wants_html = normalized.contains("html");
+    let wants_pdf = normalized.contains("pdf");
+    let html_path = out_dir.join("report.html");
+    if wants_html || (wants_pdf && !html_path.is_file()) {
+        let html = render_html(report)?;
+        written.push(write_text_file(&html_path, &html)?);
+    }
+
+    if wants_pdf {
+        let pdf_path = out_dir.join("report.pdf");
+        match export_pdf_via_browser(&html_path, &pdf_path) {
+            Ok(()) => written.push(pdf_path),
+            Err(ReportError::BrowserNotFound) => {
+                warn!("PDF export skipped: no headless Chromium browser (Edge/Chrome) found");
+            }
+            Err(err) => {
+                warn!(error = %err, "PDF export failed; continuing without report.pdf");
+            }
+        }
     }
 
     // Always emit dynamic_hints.json for sibling Frida dynamic analyzer integration.

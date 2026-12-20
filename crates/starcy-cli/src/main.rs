@@ -12,6 +12,7 @@ use starcy_core::{run_stage0_stage1, ScanOptions, ScanProfile, StarcyConfig};
 use starcy_intel::{FeedStatus, IntelCache, IntelClients, IntelEngine};
 use starcy_model::{Severity, StageStatus};
 use starcy_native::{test_rules_fixtures, RulesEngine};
+use starcy_serve::{open_in_jadx, register_starcy_protocol, serve_scan_dir, StarcyUri};
 use starcy_toolmgr::{InstallAction, ToolManager, ToolStatus};
 use tracing_subscriber::EnvFilter;
 
@@ -42,7 +43,7 @@ enum Commands {
     Intel(IntelArgs),
     /// Validate or list detection rules.
     Rules(RulesArgs),
-    /// Register the jadx:// protocol handler for deep links.
+    /// Register the starcy:// protocol handler for deep links.
     RegisterProtocol,
 }
 
@@ -118,8 +119,8 @@ struct ScanArgs {
     /// Optional baseline scan directory for diffing (later milestone).
     #[arg(long)]
     baseline: Option<PathBuf>,
-    /// Comma-separated output formats (json,sarif,cdx active; html,pdf ignored until M6).
-    #[arg(long, value_delimiter = ',', default_value = "json,sarif,cdx")]
+    /// Comma-separated output formats (json,sarif,cdx,html,pdf).
+    #[arg(long, value_delimiter = ',', default_value = "json,sarif,cdx,html")]
     format: Vec<String>,
     /// Exit non-zero if any finding meets or exceeds this severity.
     #[arg(long, value_enum)]
@@ -141,9 +142,15 @@ struct ServeArgs {
 
 #[derive(Debug, Args)]
 struct OpenArgs {
-    /// Scan output directory or report path.
+    /// Scan output directory or `starcy://open?scan=...&class=...&line=...` URI.
     #[arg(default_value = "starcy-out")]
-    target: PathBuf,
+    target: String,
+    /// Fully qualified class name to open in JADX.
+    #[arg(long)]
+    class: Option<String>,
+    /// Optional 1-based line number to navigate to in JADX.
+    #[arg(long)]
+    line: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -266,21 +273,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Commands::Scan(args) => run_scan(args).await,
         Commands::Tools(args) => run_tools(args),
-        Commands::Serve(args) => {
-            println!(
-                "TODO(M7): `starcy serve` for {} on 127.0.0.1:{} is not yet implemented.",
-                args.dir.display(),
-                args.port
-            );
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::Open(args) => {
-            println!(
-                "TODO(M7): `starcy open` for {} is not yet implemented.",
-                args.target.display()
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Serve(args) => run_serve(args).await,
+        Commands::Open(args) => run_open(args),
         Commands::Diff(args) => {
             println!(
                 "TODO(M6): `starcy diff {} {}` is not yet implemented.",
@@ -291,12 +285,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Intel(args) => run_intel(args).await,
         Commands::Rules(args) => run_rules(args),
-        Commands::RegisterProtocol => {
-            println!(
-                "TODO(M7): `starcy register-protocol` (jadx:// handler) is not yet implemented."
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::RegisterProtocol => run_register_protocol(),
     }
 }
 
@@ -327,16 +316,13 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     options.offline = args.offline;
     options.refresh_intel = args.refresh_intel;
     let mut normalized_formats = Vec::new();
-    let mut deferred_formats = Vec::new();
     for raw in &args.format {
         let fmt = raw.trim().to_ascii_lowercase();
         if fmt.is_empty() {
             continue;
         }
         match fmt.as_str() {
-            "json" | "sarif" | "cdx" | "cyclonedx" => normalized_formats.push(fmt),
-            "html" | "pdf" => {
-                deferred_formats.push(fmt.clone());
+            "json" | "sarif" | "cdx" | "cyclonedx" | "html" | "pdf" => {
                 normalized_formats.push(fmt);
             }
             other => {
@@ -345,12 +331,6 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
                 );
             }
         }
-    }
-    if !deferred_formats.is_empty() && !args.quiet {
-        tracing::info!(
-            formats = ?deferred_formats,
-            "deferred output formats are ignored until M6 adds renderers"
-        );
     }
     options.output_formats = normalized_formats;
     options.write_report = true;
@@ -730,6 +710,97 @@ async fn run_intel(args: IntelArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn locate_jadx_gui() -> Option<PathBuf> {
+    let tm = ToolManager::load(None, None).ok()?;
+    if let Ok(path) = tm.locate("jadx-gui") {
+        return Some(path);
+    }
+    if let Ok(jadx_path) = tm.locate("jadx") {
+        if let Some(parent) = jadx_path.parent() {
+            for candidate in ["jadx-gui.bat", "jadx-gui.exe", "jadx-gui"] {
+                let p = parent.join(candidate);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn run_serve(args: ServeArgs) -> Result<ExitCode> {
+    let jadx_gui_path = locate_jadx_gui();
+    println!(
+        "Serving {} at http://127.0.0.1:{}/",
+        args.dir.display(),
+        args.port
+    );
+    serve_scan_dir(args.dir, args.port, jadx_gui_path)
+        .await
+        .context("local report server failed")?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_open(args: OpenArgs) -> Result<ExitCode> {
+    let jadx_gui_path = locate_jadx_gui();
+
+    if args.target.starts_with("starcy://") {
+        let uri = StarcyUri::parse(&args.target).context("invalid starcy:// URI")?;
+        let scan_dir = PathBuf::from(&uri.scan);
+        let class = args.class.as_deref().unwrap_or(&uri.class);
+        let line = args.line.or(uri.line);
+        let res = open_in_jadx(&scan_dir, class, line, jadx_gui_path.as_deref())
+            .context("failed to open target in JADX")?;
+        print_open_result(&res);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let scan_dir = PathBuf::from(&args.target);
+    if let Some(ref class) = args.class {
+        let res = open_in_jadx(&scan_dir, class, args.line, jadx_gui_path.as_deref())
+            .context("failed to open target in JADX")?;
+        print_open_result(&res);
+    } else {
+        let report_html = scan_dir.join("report.html");
+        if report_html.is_file() {
+            println!("Report: {}", report_html.display());
+        } else {
+            println!("Scan dir: {}", scan_dir.display());
+        }
+        println!("Hint: pass --class <FQCN> [--line <N>] to open a class in JADX.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_open_result(res: &starcy_serve::OpenResult) {
+    if res.launched {
+        let mode = if res.used_direct_nav {
+            "direct navigation"
+        } else {
+            "project fallback"
+        };
+        println!("Opened {} ({mode})", res.target_path.display());
+    } else {
+        println!("jadx-gui not found; target: {}", res.target_path.display());
+    }
+    if res.copied_to_clipboard {
+        println!("Copied to clipboard: {}", res.clipboard_text);
+    } else if !res.used_direct_nav {
+        println!("Reference: {}", res.clipboard_text);
+    }
+}
+
+fn run_register_protocol() -> Result<ExitCode> {
+    let exe_path =
+        std::env::current_exe().context("failed to determine current executable path")?;
+    register_starcy_protocol(&exe_path).context("failed to register starcy:// protocol handler")?;
+    println!(
+        "Registered starcy:// protocol handler for {}",
+        exe_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_feed_status(feed: &FeedStatus) {

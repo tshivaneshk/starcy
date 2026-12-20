@@ -3028,6 +3028,7 @@ dependencies = [
  "starcy-intel",
  "starcy-model",
  "starcy-native",
+ "starcy-serve",
  "starcy-toolmgr",
  "tempfile",
  "tokio",
@@ -3151,6 +3152,17 @@ dependencies = [
 [[package]]
 name = "starcy-serve"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "starcy-toolmgr"

@@ -14,4 +14,13 @@ pub enum ReportError {
         #[source]
         source: serde_json::Error,
     },
+    /// No headless Chromium-based browser (Edge or Chrome) was found on the host.
+    #[error("PDF export unavailable: no headless browser (Edge or Chrome) found")]
+    BrowserNotFound,
+    /// Headless browser PDF export failed.
+    #[error("failed to export PDF via browser: {message}")]
+    PdfExport {
+        /// Human-readable error detail.
+        message: String,
+    },
 }
