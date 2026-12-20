@@ -2251,6 +2251,7 @@ a:hover { text-decoration: underline; }
 
 .code-modal { width: min(920px, 94vw); max-height: 85vh; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 0; overflow: hidden; }
 .code-modal::backdrop { background: rgba(0,0,0,0.65); }
+.sline-hit { background: rgba(91,140,255,0.18); border-left: 3px solid var(--accent); padding-left: 6px; }
 .modal-head { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--surface-2); }
 .modal-title { margin: 0; font-size: 14px; }
 .modal-head p { margin: 2px 0 0; }
@@ -2462,19 +2463,49 @@ const REPORT_JS: &str = r##"(function () {
         modalJadx.setAttribute("href", "#");
       }
     }
-    if (modalBody) {
-      clearEl(modalBody);
+    function renderCodeLines(target, text, startNo, hitStart, hitEnd) {
+      clearEl(target);
       const wrap = document.createElement("div");
       wrap.className = "snippet-lines";
-      const lines = (entry.snippet || "").split(/\r?\n/);
+      const lines = (text || "").split(/\r?\n/);
+      let firstHit = null;
       lines.forEach(function (line, i) {
+        const lineNo = startNo + i;
         const row = document.createElement("div");
-        row.className = "sline";
-        appendTextEl(row, "span", String((entry.line_start || 1) + i), "lno");
+        const isHit = hitStart && lineNo >= hitStart && lineNo <= (hitEnd || hitStart);
+        row.className = isHit ? "sline sline-hit" : "sline";
+        if (isHit && !firstHit) firstHit = row;
+        appendTextEl(row, "span", String(lineNo), "lno");
         appendTextEl(row, "code", line, "ltxt");
         wrap.appendChild(row);
       });
-      modalBody.appendChild(wrap);
+      target.appendChild(wrap);
+      if (firstHit && typeof firstHit.scrollIntoView === "function") {
+        firstHit.scrollIntoView({ block: "center" });
+      }
+    }
+    if (modalBody) {
+      renderCodeLines(modalBody, entry.snippet || "", entry.line_start || 1, 0, 0);
+      const meta = document.querySelector('meta[name="starcy-session"]');
+      const sessionToken = meta ? meta.getAttribute("content") : "";
+      const rawPath = (entry.copy_path || "").replace(/:\d+$/, "").replace(/\\/g, "/");
+      const relPath = rawPath.replace(/^jadx\//, "");
+      if (sessionToken && relPath) {
+        fetch("/api/source?path=" + encodeURIComponent(relPath), {
+          headers: { "X-Starcy-Token": sessionToken }
+        }).then(function (resp) {
+          if (!resp.ok) return null;
+          const ct = resp.headers.get("content-type") || "";
+          return ct.indexOf("application/json") !== -1
+            ? resp.json().then(function (j) { return j && typeof j.content === "string" ? j.content : null; })
+            : resp.text();
+        }).then(function (fullText) {
+          if (typeof fullText === "string" && fullText.length > 0 && modalBody) {
+            renderCodeLines(modalBody, fullText, 1, entry.line_start || 1, entry.line_start || 1);
+            if (modalPath) modalPath.textContent = relPath + " (full file via starcy serve)";
+          }
+        }).catch(function () { /* keep embedded snippet on network/offline error */ });
+      }
     }
     if (typeof modal.showModal === "function") modal.showModal();
   });
