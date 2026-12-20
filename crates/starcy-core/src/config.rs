@@ -28,6 +28,9 @@ pub struct StarcyConfig {
     pub tools_dir: Option<PathBuf>,
     /// Optional path to `tools.lock.toml`.
     pub lockfile_path: Option<PathBuf>,
+    /// Optional directory containing YARA rule files (`.yar`/`.yara`).
+    /// Defaults to `rules/yara` relative to the current working directory.
+    pub yara_rules_dir: Option<PathBuf>,
     /// Hard safety limits for Stage 0 archive extraction.
     pub intake: IntakeConfig,
 }
@@ -44,6 +47,7 @@ impl Default for StarcyConfig {
             cache_dir: None,
             tools_dir: None,
             lockfile_path: None,
+            yara_rules_dir: None,
             intake: IntakeConfig::default(),
         }
     }

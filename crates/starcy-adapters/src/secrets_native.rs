@@ -1,0 +1,630 @@
+//! Pure-Rust fallback and complement scanner for secrets and network endpoints
+//! over extracted Android text, resources, assets, and decompiled sources.
+//!
+//! Raw secret values are always masked immediately upon detection and are never
+//! stored in [`SecretFinding`], [`Finding`], or log output.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use starcy_model::{
+    compute_finding_id, Category, Confidence, Evidence, Finding, LineRange, NetworkEndpoint,
+    Reachability, Remediation, SecretFinding, Severity, Standards,
+};
+
+use crate::adapter::AdapterError;
+
+/// Default maximum size per scanned text file (2 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Default maximum number of files scanned per directory walk.
+pub const DEFAULT_MAX_FILES: usize = 20_000;
+
+/// Combined output produced by the native secret and endpoint scanner.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeScanResult {
+    /// Masked secret candidates.
+    pub secrets: Vec<SecretFinding>,
+    /// Extracted HTTP/HTTPS/WS/WSS endpoints.
+    pub endpoints: Vec<NetworkEndpoint>,
+}
+
+struct SecretRule {
+    rule_id: &'static str,
+    description: &'static str,
+    pattern: Regex,
+    /// Capture group index holding the raw secret value (0 = full match).
+    value_group: usize,
+}
+
+fn secret_rules() -> &'static [SecretRule] {
+    static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let specs: [(&str, &str, &str, usize); 8] = [
+            (
+                "aws-access-key-id",
+                "AWS Access Key ID",
+                r"\b(AKIA[0-9A-Z]{16})\b",
+                1,
+            ),
+            (
+                "private-key-pem",
+                "PEM Private Key Header",
+                r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)",
+                1,
+            ),
+            (
+                "google-api-key",
+                "Google API Key",
+                r"\b(AIza[0-9A-Za-z\-_]{35})\b",
+                1,
+            ),
+            (
+                "github-pat",
+                "GitHub Personal Access Token",
+                r"\b(gh[pousr]_[0-9A-Za-z]{36,})\b",
+                1,
+            ),
+            (
+                "slack-token",
+                "Slack API Token",
+                r"\b(xox[baprs]-[0-9A-Za-z\-]{10,})\b",
+                1,
+            ),
+            (
+                "jwt-token",
+                "Hardcoded JSON Web Token (JWT)",
+                r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b",
+                1,
+            ),
+            (
+                "stripe-live-key",
+                "Stripe Live Secret Key",
+                r"\b(sk_live_[0-9A-Za-z]{24,})\b",
+                1,
+            ),
+            (
+                "hardcoded-credential",
+                "Hardcoded Credential Assignment",
+                r#"(?i)(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*["']([^"'\s]{8,})["']"#,
+                1,
+            ),
+        ];
+
+        specs
+            .into_iter()
+            .filter_map(|(rule_id, description, expr, value_group)| {
+                Regex::new(expr).ok().map(|pattern| SecretRule {
+                    rule_id,
+                    description,
+                    pattern,
+                    value_group,
+                })
+            })
+            .collect()
+    })
+}
+
+fn url_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\b((?:https?|wss?|ftp)://[^\s"'<>\\)\]]{4,})"#).ok())
+        .as_ref()
+}
+
+/// Masks a raw secret value so that the full secret is never emitted into
+/// findings, reports, or logs.
+pub fn mask_secret(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    if len <= 4 {
+        "****".to_string()
+    } else if len <= 10 {
+        let prefix: String = chars.iter().take(2).collect();
+        format!("{prefix}**** (len={len})")
+    } else {
+        let prefix: String = chars.iter().take(4).collect();
+        let suffix: String = chars.iter().skip(len.saturating_sub(2)).copied().collect();
+        format!("{prefix}****{suffix} (len={len})")
+    }
+}
+
+/// Computes Shannon entropy scaled by 100 (e.g., `450` represents `4.50` bits/char).
+pub fn shannon_entropy_x100(value: &str) -> u32 {
+    if value.is_empty() {
+        return 0;
+    }
+    let mut counts = std::collections::BTreeMap::<char, usize>::new();
+    let mut total = 0usize;
+    for ch in value.chars() {
+        *counts.entry(ch).or_insert(0) += 1;
+        total += 1;
+    }
+    let total_f = total as f64;
+    let mut entropy = 0.0f64;
+    for count in counts.into_values() {
+        let p = (count as f64) / total_f;
+        if p > 0.0 {
+            entropy -= p * p.log2();
+        }
+    }
+    (entropy * 100.0).round().max(0.0) as u32
+}
+
+/// Parses a raw URL string into a [`NetworkEndpoint`], skipping standard XML
+/// schema/namespace URIs that are not runtime endpoints.
+pub fn parse_endpoint_url(
+    raw: &str,
+    file: &str,
+    line: Option<u32>,
+    source: &str,
+) -> Option<NetworkEndpoint> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+    let (scheme_raw, rest) = cleaned.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        return None;
+    }
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split_once(']')
+            .map(|(h, _)| format!("{h}]"))
+            .filter(|h| !h.is_empty())
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .map(|h| h.to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+    };
+
+    if let Some(ref h) = host {
+        if is_noise_namespace_host(h) {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    let cleartext = matches!(scheme.as_str(), "http" | "ws" | "ftp");
+    Some(NetworkEndpoint {
+        url: cleaned.to_string(),
+        scheme: Some(scheme),
+        host,
+        file: file.to_string(),
+        line,
+        source: source.to_string(),
+        cleartext,
+    })
+}
+
+fn is_noise_namespace_host(host: &str) -> bool {
+    matches!(
+        host,
+        "schemas.android.com"
+            | "www.w3.org"
+            | "ns.adobe.com"
+            | "xmlpull.org"
+            | "purl.org"
+            | "www.apache.org"
+            | "schemas.xmlsoap.org"
+    )
+}
+
+fn is_candidate_text_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "java"
+            | "kt"
+            | "xml"
+            | "json"
+            | "js"
+            | "ts"
+            | "properties"
+            | "yaml"
+            | "yml"
+            | "txt"
+            | "cfg"
+            | "conf"
+            | "ini"
+            | "gradle"
+            | "smali"
+            | "html"
+            | "htm"
+            | "pem"
+            | "key"
+            | "env"
+    )
+}
+
+fn is_probably_binary(bytes: &[u8]) -> bool {
+    let sample = bytes.get(..512).unwrap_or(bytes);
+    sample.contains(&0)
+}
+
+fn is_placeholder_credential(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "password" | "changeme" | "placeholder" | "example" | "your_password" | "xxxxxxxx"
+    ) || lower.starts_with("http://")
+        || lower.starts_with("https://")
+}
+
+/// Scans a single text buffer for secrets (always masked) and network endpoints.
+pub fn scan_text(content: &str, relative_file: &str, source: &str) -> NativeScanResult {
+    let mut secrets = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut seen_secrets = BTreeSet::new();
+    let mut seen_endpoints = BTreeSet::new();
+    let rules = secret_rules();
+    let url_re = url_regex();
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = (idx + 1) as u32;
+
+        for rule in rules {
+            for caps in rule.pattern.captures_iter(line) {
+                let Some(m) = caps.get(rule.value_group) else {
+                    continue;
+                };
+                let raw_value = m.as_str();
+                if rule.rule_id == "hardcoded-credential" && is_placeholder_credential(raw_value) {
+                    continue;
+                }
+                let masked = mask_secret(raw_value);
+                let dedup_key = (rule.rule_id, relative_file, line_no, masked.clone());
+                if !seen_secrets.insert(dedup_key) {
+                    continue;
+                }
+                secrets.push(SecretFinding {
+                    rule_id: rule.rule_id.to_string(),
+                    description: rule.description.to_string(),
+                    redacted_match: masked,
+                    file: relative_file.to_string(),
+                    line: Some(line_no),
+                    source: source.to_string(),
+                    entropy_x100: Some(shannon_entropy_x100(raw_value)),
+                });
+            }
+        }
+
+        if let Some(re) = url_re {
+            for caps in re.captures_iter(line) {
+                if let Some(m) = caps.get(1) {
+                    if let Some(ep) =
+                        parse_endpoint_url(m.as_str(), relative_file, Some(line_no), source)
+                    {
+                        let dedup_key = (ep.url.clone(), ep.file.clone(), ep.line);
+                        if seen_endpoints.insert(dedup_key) {
+                            endpoints.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    NativeScanResult { secrets, endpoints }
+}
+
+/// Recursively scans text files under `root` with size and file-count caps.
+pub fn scan_directory(
+    root: &Path,
+    max_file_bytes: u64,
+    max_files: usize,
+) -> Result<NativeScanResult, AdapterError> {
+    let mut combined = NativeScanResult::default();
+    if !root.is_dir() {
+        return Ok(combined);
+    }
+
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    let mut scanned = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut child_paths: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        child_paths.sort();
+
+        for path in child_paths {
+            if scanned >= max_files {
+                break;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !is_candidate_text_extension(&path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() == 0 || meta.len() > max_file_bytes {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if is_probably_binary(&bytes) {
+                continue;
+            }
+            scanned += 1;
+            let text = String::from_utf8_lossy(&bytes);
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let file_res = scan_text(&text, &rel, "secrets_native");
+            combined.secrets.extend(file_res.secrets);
+            combined.endpoints.extend(file_res.endpoints);
+        }
+    }
+
+    combined.secrets.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.redacted_match.cmp(&b.redacted_match))
+    });
+    combined.endpoints.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.url.cmp(&b.url))
+    });
+
+    Ok(combined)
+}
+
+/// Normalizes masked [`SecretFinding`] and cleartext [`NetworkEndpoint`] records
+/// into canonical evidence-backed [`Finding`] values.
+pub fn normalize_native_secrets(result: &NativeScanResult) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for secret in &result.secrets {
+        findings.push(secret_to_finding(secret, &secret.source));
+    }
+    for ep in &result.endpoints {
+        if ep.cleartext {
+            findings.push(cleartext_endpoint_to_finding(ep, &ep.source));
+        }
+    }
+    findings
+}
+
+/// Converts a single masked [`SecretFinding`] into a [`Finding`].
+pub fn secret_to_finding(secret: &SecretFinding, tool_id: &str) -> Finding {
+    let rule_id = format!("android.secrets.{}", sanitize_rule_id(&secret.rule_id));
+    let line_range = secret.line.map(LineRange::single);
+    let severity = severity_for_secret(&secret.rule_id, &secret.description);
+    let id = compute_finding_id(&rule_id, &secret.file, line_range, &secret.redacted_match);
+
+    Finding {
+        id,
+        rule_id,
+        title: format!(
+            "Hardcoded secret ({}) in {}",
+            secret.description, secret.file
+        ),
+        category: Category::Secrets,
+        severity,
+        confidence: Confidence::High,
+        summary: format!(
+            "Detected potential {} in `{}` (masked preview: `{}`).",
+            secret.description, secret.file, secret.redacted_match
+        ),
+        impact: "Hardcoded credentials or API keys embedded in client binaries can be extracted by anyone with access to the APK and abused against backend services.".into(),
+        evidence: vec![Evidence {
+            file: secret.file.clone(),
+            line_range,
+            snippet: format!("{} = {}", secret.rule_id, secret.redacted_match),
+            tool: tool_id.into(),
+            jadx_link: None,
+            symbol: Some(secret.rule_id.clone()),
+        }],
+        remediation: Remediation {
+            summary: "Remove the hardcoded secret from the APK, rotate the exposed credential immediately, and fetch short-lived tokens from a trusted backend or store user secrets in Android Keystore.".into(),
+            severity_justification: "Client-side secrets are effectively public once distributed inside an APK.".into(),
+            code_fix: None,
+            effort: "medium".into(),
+            references: Vec::new(),
+        },
+        standards: Standards {
+            masvs: vec!["MASVS-STORAGE-1".into()],
+            mastg: Vec::new(),
+            cwe: vec!["CWE-798".into()],
+            cvss_score: None,
+            cvss_vector: None,
+        },
+        cves: Vec::new(),
+        reachability: Reachability::default(),
+        sources: vec![tool_id.into()],
+        tags: vec!["secrets".into(), secret.rule_id.clone()],
+        occurrences: Vec::new(),
+    }
+}
+
+/// Converts a cleartext [`NetworkEndpoint`] into a [`Finding`].
+pub fn cleartext_endpoint_to_finding(ep: &NetworkEndpoint, tool_id: &str) -> Finding {
+    let rule_id = "android.network.cleartext_endpoint".to_string();
+    let line_range = ep.line.map(LineRange::single);
+    let host_display = ep.host.as_deref().unwrap_or(&ep.url);
+    let id = compute_finding_id(&rule_id, &ep.file, line_range, &ep.url);
+
+    Finding {
+        id,
+        rule_id,
+        title: format!("Cleartext endpoint ({host_display}) in {}", ep.file),
+        category: Category::Network,
+        severity: Severity::Medium,
+        confidence: Confidence::Medium,
+        summary: format!(
+            "Observed cleartext `{}` endpoint `{}` in `{}`.",
+            ep.scheme.as_deref().unwrap_or("http"),
+            ep.url,
+            ep.file
+        ),
+        impact: "Traffic sent over cleartext protocols can be intercepted or modified by an on-path attacker.".into(),
+        evidence: vec![Evidence {
+            file: ep.file.clone(),
+            line_range,
+            snippet: ep.url.clone(),
+            tool: tool_id.into(),
+            jadx_link: None,
+            symbol: ep.host.clone(),
+        }],
+        remediation: Remediation {
+            summary: "Upgrade the endpoint to HTTPS/WSS and restrict cleartext traffic via Android network_security_config.xml.".into(),
+            severity_justification: "Cleartext URLs expose data in transit to eavesdropping and tampering.".into(),
+            code_fix: None,
+            effort: "low".into(),
+            references: Vec::new(),
+        },
+        standards: Standards {
+            masvs: vec!["MASVS-NETWORK-1".into()],
+            mastg: Vec::new(),
+            cwe: vec!["CWE-319".into()],
+            cvss_score: None,
+            cvss_vector: None,
+        },
+        cves: Vec::new(),
+        reachability: Reachability::default(),
+        sources: vec![tool_id.into()],
+        tags: vec!["network".into(), "cleartext".into()],
+        occurrences: Vec::new(),
+    }
+}
+
+fn sanitize_rule_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '-' || ch == ' ' || ch == '.' {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "generic".into()
+    } else {
+        out
+    }
+}
+
+fn severity_for_secret(rule_id: &str, description: &str) -> Severity {
+    let combined = format!("{rule_id} {description}").to_ascii_lowercase();
+    if combined.contains("private")
+        || combined.contains("aws")
+        || combined.contains("stripe")
+        || combined.contains("github")
+        || combined.contains("slack")
+        || combined.contains("password")
+        || combined.contains("secret_key")
+        || combined.contains("client_secret")
+    {
+        Severity::High
+    } else {
+        Severity::Medium
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_secret_never_returns_raw_value() {
+        let short = "abcd";
+        assert_eq!(mask_secret(short), "****");
+
+        let medium = "sec123456";
+        let masked_med = mask_secret(medium);
+        assert!(!masked_med.contains(medium));
+        assert!(masked_med.starts_with("se"));
+        assert!(masked_med.contains("****"));
+
+        let long = "AKIA1234567890ABCDEF";
+        let masked_long = mask_secret(long);
+        assert!(!masked_long.contains(long));
+        assert!(masked_long.starts_with("AKIA"));
+        assert!(masked_long.contains("****"));
+    }
+
+    #[test]
+    fn scans_secrets_and_endpoints_with_masking() {
+        let raw_aws = "AKIA1234567890ABCDEF";
+        let raw_key = "AIzaSyD-1234567890abcdefghijklmnopqrstu";
+        let content = format!(
+            "const val AWS = \"{raw_aws}\";\n\
+             const val GOOGLE = \"{raw_key}\";\n\
+             const val NS = \"http://schemas.android.com/apk/res/android\";\n\
+             const val API = \"http://api.example.invalid/v1/login\";\n\
+             const val SECURE = \"https://secure.example.invalid/v1/ok\";\n"
+        );
+
+        let res = scan_text(&content, "sources/com/example/Cfg.java", "secrets_native");
+        assert_eq!(res.secrets.len(), 2);
+        for s in &res.secrets {
+            assert!(!s.redacted_match.contains(raw_aws));
+            assert!(!s.redacted_match.contains(raw_key));
+            assert!(s.entropy_x100.unwrap_or(0) > 0);
+        }
+
+        // XML namespace filtered out; two real endpoints remain.
+        assert_eq!(res.endpoints.len(), 2);
+        assert!(res
+            .endpoints
+            .iter()
+            .any(|e| e.cleartext && e.host.as_deref() == Some("api.example.invalid")));
+        assert!(res
+            .endpoints
+            .iter()
+            .any(|e| !e.cleartext && e.host.as_deref() == Some("secure.example.invalid")));
+
+        let findings = normalize_native_secrets(&res);
+        assert_eq!(findings.len(), 3); // 2 secrets + 1 cleartext endpoint
+        for f in &findings {
+            assert!(!f.title.contains(raw_aws));
+            assert!(!f.summary.contains(raw_aws));
+            assert!(!f.title.contains(raw_key));
+            assert!(!f.summary.contains(raw_key));
+        }
+    }
+
+    #[test]
+    fn scans_directory_respecting_extension_filter() -> Result<(), AdapterError> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("config.properties"),
+            "api_secret=\"supersecretvalue99\"\nbase_url=http://backend.example.invalid\n",
+        )?;
+        std::fs::write(dir.path().join("blob.bin"), [0u8, 1, 2, 3, 4])?;
+
+        let res = scan_directory(dir.path(), DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES)?;
+        assert_eq!(res.secrets.len(), 1);
+        assert!(!res.secrets[0].redacted_match.contains("supersecretvalue99"));
+        assert_eq!(res.endpoints.len(), 1);
+        assert_eq!(res.endpoints[0].file, "config.properties");
+        Ok(())
+    }
+}

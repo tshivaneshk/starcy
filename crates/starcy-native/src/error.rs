@@ -76,4 +76,16 @@ pub enum NativeError {
     /// Directory traversal failure.
     #[error("directory walk error: {0}")]
     WalkDir(#[from] walkdir::Error),
+
+    /// ELF binary parsing failure via `goblin`.
+    #[error("ELF parse error at {path}: {message}")]
+    ElfParse { path: PathBuf, message: String },
+
+    /// YARA rule compilation failure.
+    #[error("YARA compile error at {path}: {message}")]
+    YaraCompile { path: PathBuf, message: String },
+
+    /// YARA scan failure.
+    #[error("YARA scan error at {path}: {message}")]
+    YaraScan { path: PathBuf, message: String },
 }

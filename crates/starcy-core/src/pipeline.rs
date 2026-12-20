@@ -1,4 +1,5 @@
-//! Stage 0 (Intake) and Stage 1 (Identify) pipeline orchestrator.
+//! Stage 0 (Intake), Stage 1 (Identify), Stage 2 (Extract), and Stage 3a
+//! (checksec, YARA-X, secret/endpoint scanning) pipeline orchestrator.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -8,15 +9,21 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use starcy_adapters::{
-    degraded_health, health_from_result, ok_health, parse_apkid, parse_apksigner, parse_badging,
-    Aapt2Adapter, ApkidAdapter, ApksignerAdapter, DiskCache, ToolAdapter,
+    degraded_health, health_from_result, normalize_apkleaks, normalize_apktool, normalize_gitleaks,
+    normalize_jadx, normalize_native_secrets, ok_health, parse_apkid, parse_apkleaks,
+    parse_apksigner, parse_apktool_output, parse_badging, parse_gitleaks, parse_jadx_output,
+    scan_directory, Aapt2Adapter, ApkidAdapter, ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter,
+    BaksmaliAdapter, Dex2JarAdapter, DiskCache, GitleaksAdapter, JadxAdapter, ToolAdapter,
+    DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
 };
 use starcy_model::{
-    sort_components, sort_findings, sort_stage_health, AppContext, Finding, PackerDetection,
-    Report, ScoreBreakdown, SigningInfo, StageHealth, StageStatus, Workdir,
+    sort_components, sort_findings, sort_stage_health, AppContext, Finding, NativeLibInfo,
+    NetworkEndpoint, PackerDetection, Report, ScoreBreakdown, SecretFinding, SigningInfo,
+    StageHealth, StageStatus, Workdir,
 };
 use starcy_native::{
-    detect_abis, detect_frameworks, detect_packers, parse_manifest_file, run_intake,
+    analyze_elf_file, detect_abis, detect_frameworks, detect_packers, parse_manifest_file,
+    run_intake, YaraScanner,
 };
 use starcy_toolmgr::ToolManager;
 use tokio::sync::Semaphore;
@@ -26,6 +33,7 @@ use crate::config::StarcyConfig;
 use crate::error::CoreError;
 
 const MANIFEST_FILENAME: &str = "AndroidManifest.xml";
+const DEFAULT_YARA_RULES_DIR: &str = "rules/yara";
 
 /// Scan depth profile controlling which stages and adapters run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -148,6 +156,22 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let mut findings: Vec<Finding> = Vec::new();
     let mut signing = SigningInfo::default();
     let mut packers: Vec<PackerDetection> = Vec::new();
+    let mut native_libs: Vec<NativeLibInfo> = Vec::new();
+    let mut secrets: Vec<SecretFinding> = Vec::new();
+    let mut endpoints: Vec<NetworkEndpoint> = Vec::new();
+
+    let semaphore = Arc::new(Semaphore::new(options.effective_threads()));
+    let cache = options.config.cache_dir.clone().map(DiskCache::new);
+    let timeout = options.config.tool_timeout();
+    let deterministic = options.fixed_timestamp.is_some();
+
+    let tool_manager = match options.tool_manager.clone() {
+        Some(tm) => Ok(tm),
+        None => ToolManager::load(
+            options.config.lockfile_path.as_deref(),
+            options.config.tools_dir.as_deref(),
+        ),
+    };
 
     // -----------------------------------------------------------------------
     // Stage 0: Intake (streaming hashes, format detection, safe extraction)
@@ -270,51 +294,30 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         // -------------------------------------------------------------------
         // Stage 1: External adapters (aapt2, apksigner, apkid)
         // -------------------------------------------------------------------
-        let tool_manager = match options.tool_manager.clone() {
-            Some(tm) => Ok(tm),
-            None => ToolManager::load(
-                options.config.lockfile_path.as_deref(),
-                options.config.tools_dir.as_deref(),
-            ),
-        };
-
-        let semaphore = Arc::new(Semaphore::new(options.effective_threads()));
-        let cache = options.config.cache_dir.clone().map(DiskCache::new);
-        let timeout = options.config.tool_timeout();
-
-        match tool_manager {
+        match &tool_manager {
             Ok(tm) => {
                 let (aapt2_res, apksigner_res, apkid_res) = tokio::join!(
-                    run_aapt2_stage(&tm, &ctx, options, &semaphore, cache.as_ref(), timeout),
-                    run_apksigner_stage(&tm, &ctx, options, &semaphore, cache.as_ref(), timeout),
-                    run_apkid_stage(&tm, &ctx, options, &semaphore, cache.as_ref(), timeout),
+                    run_aapt2_stage(tm, &ctx, options, &semaphore, cache.as_ref(), timeout),
+                    run_apksigner_stage(tm, &ctx, options, &semaphore, cache.as_ref(), timeout),
+                    run_apkid_stage(tm, &ctx, options, &semaphore, cache.as_ref(), timeout),
                 );
 
                 // Merge aapt2 results
-                stage_health.push(normalize_duration(
-                    aapt2_res.health,
-                    options.fixed_timestamp.is_some(),
-                ));
+                stage_health.push(normalize_duration(aapt2_res.health, deterministic));
                 if let Some(badging) = aapt2_res.badging {
                     badging.apply_to_metadata(&mut ctx.metadata);
                 }
                 findings.extend(aapt2_res.findings);
 
                 // Merge apksigner results
-                stage_health.push(normalize_duration(
-                    apksigner_res.health,
-                    options.fixed_timestamp.is_some(),
-                ));
+                stage_health.push(normalize_duration(apksigner_res.health, deterministic));
                 if let Some(sig) = apksigner_res.signing {
                     signing = sig;
                 }
                 findings.extend(apksigner_res.findings);
 
                 // Merge apkid results
-                stage_health.push(normalize_duration(
-                    apkid_res.health,
-                    options.fixed_timestamp.is_some(),
-                ));
+                stage_health.push(normalize_duration(apkid_res.health, deterministic));
                 packers.extend(apkid_res.packers);
                 findings.extend(apkid_res.findings);
             }
@@ -350,10 +353,87 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
 
     // -----------------------------------------------------------------------
+    // Stage 2: Extract (jadx || apktool || pure-Rust ELF checksec)
+    // -----------------------------------------------------------------------
+    let run_stage2 = options.stage_enabled(&["stage2", "2", "extract"]);
+    if run_stage2 {
+        let tm_opt = tool_manager.as_ref().ok();
+        let (jadx_res, apktool_res, checksec_res) = tokio::join!(
+            run_jadx_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_apktool_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_checksec_stage(&ctx, options),
+        );
+
+        for h in jadx_res.health {
+            stage_health.push(normalize_duration(h, deterministic));
+        }
+        if let Some(dir) = jadx_res.output_dir {
+            ctx.jadx_dir = Some(dir);
+        }
+        findings.extend(jadx_res.findings);
+
+        for h in apktool_res.health {
+            stage_health.push(normalize_duration(h, deterministic));
+        }
+        if let Some(dir) = apktool_res.output_dir {
+            ctx.apktool_dir = Some(dir);
+        }
+        findings.extend(apktool_res.findings);
+
+        stage_health.push(normalize_duration(checksec_res.health, deterministic));
+        native_libs.extend(checksec_res.native_libs);
+        findings.extend(checksec_res.findings);
+    } else {
+        for stage in ["jadx", "apktool", "checksec"] {
+            stage_health.push(skipped_health(stage, "excluded by --only filter"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 3a: Analyze (yara-x || gitleaks || apkleaks || secrets_native)
+    // -----------------------------------------------------------------------
+    let run_stage3a = options.stage_enabled(&["stage3a", "stage3", "3", "3a", "analyze"]);
+    if run_stage3a {
+        let tm_opt = tool_manager.as_ref().ok();
+        let scan_dirs = collect_scan_dirs(&ctx);
+
+        let (yara_res, gitleaks_res, apkleaks_res, native_sec_res) = tokio::join!(
+            run_yara_stage(&scan_dirs, options),
+            run_gitleaks_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_apkleaks_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_native_secrets_stage(&scan_dirs, options),
+        );
+
+        stage_health.push(normalize_duration(yara_res.health, deterministic));
+        findings.extend(yara_res.findings);
+
+        stage_health.push(normalize_duration(gitleaks_res.health, deterministic));
+        secrets.extend(gitleaks_res.secrets);
+        findings.extend(gitleaks_res.findings);
+
+        stage_health.push(normalize_duration(apkleaks_res.health, deterministic));
+        secrets.extend(apkleaks_res.secrets);
+        endpoints.extend(apkleaks_res.endpoints);
+        findings.extend(apkleaks_res.findings);
+
+        stage_health.push(normalize_duration(native_sec_res.health, deterministic));
+        secrets.extend(native_sec_res.secrets);
+        endpoints.extend(native_sec_res.endpoints);
+        findings.extend(native_sec_res.findings);
+    } else {
+        for stage in ["yara-x", "gitleaks", "apkleaks", "secrets_native"] {
+            stage_health.push(skipped_health(stage, "excluded by --only filter"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Canonical deterministic ordering
     // -----------------------------------------------------------------------
     canonicalize_metadata(&mut ctx.metadata);
     canonicalize_packers(&mut packers);
+    canonicalize_native_libs(&mut native_libs);
+    canonicalize_secrets(&mut secrets);
+    canonicalize_endpoints(&mut endpoints);
     sort_findings(&mut findings);
     sort_stage_health(&mut stage_health);
 
@@ -376,10 +456,10 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         packers,
         findings,
         stage_health,
-        native_libs: Vec::new(),
+        native_libs,
         sbom: Vec::new(),
-        endpoints: Vec::new(),
-        secrets: Vec::new(),
+        endpoints,
+        secrets,
         behavior_chains: Vec::new(),
         taint_paths: Vec::new(),
         call_graph: Vec::new(),
@@ -434,6 +514,132 @@ fn canonicalize_packers(packers: &mut Vec<PackerDetection>) {
     packers.dedup_by(|a, b| {
         a.file == b.file && a.kind == b.kind && a.name == b.name && a.source == b.source
     });
+}
+
+fn canonicalize_native_libs(libs: &mut Vec<NativeLibInfo>) {
+    libs.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.abi.cmp(&b.abi))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    libs.dedup_by(|a, b| a.path == b.path && a.abi == b.abi && a.name == b.name);
+}
+
+fn canonicalize_secrets(secrets: &mut Vec<SecretFinding>) {
+    secrets.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.redacted_match.cmp(&b.redacted_match))
+    });
+    secrets.dedup_by(|a, b| {
+        a.file == b.file
+            && a.line == b.line
+            && a.rule_id == b.rule_id
+            && a.source == b.source
+            && a.redacted_match == b.redacted_match
+    });
+}
+
+fn canonicalize_endpoints(endpoints: &mut Vec<NetworkEndpoint>) {
+    endpoints.sort_by(|a, b| {
+        a.url
+            .cmp(&b.url)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.source.cmp(&b.source))
+    });
+    endpoints.dedup_by(|a, b| {
+        a.url == b.url && a.file == b.file && a.line == b.line && a.source == b.source
+    });
+}
+
+#[derive(Debug, Clone)]
+struct ScanDir {
+    label: &'static str,
+    target: PathBuf,
+    base: PathBuf,
+}
+
+fn collect_scan_dirs(ctx: &AppContext) -> Vec<ScanDir> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = &ctx.extracted_dir {
+        if dir.is_dir() {
+            dirs.push(ScanDir {
+                label: "extracted",
+                target: dir.clone(),
+                base: dir.clone(),
+            });
+        }
+    }
+    if let Some(dir) = &ctx.jadx_dir {
+        if dir.is_dir() {
+            let base = dir.parent().unwrap_or(dir).to_path_buf();
+            dirs.push(ScanDir {
+                label: "jadx",
+                target: dir.clone(),
+                base,
+            });
+        }
+    }
+    if let Some(dir) = &ctx.apktool_dir {
+        if dir.is_dir() {
+            let base = dir.parent().unwrap_or(dir).to_path_buf();
+            dirs.push(ScanDir {
+                label: "apktool",
+                target: dir.clone(),
+                base,
+            });
+        }
+    }
+    dirs
+}
+
+fn prefix_relative_path(label: &str, rel: &str) -> String {
+    let trimmed = rel.trim_start_matches(['/', '\\']);
+    if label.is_empty() || trimmed.is_empty() {
+        rel.to_string()
+    } else if trimmed.starts_with(&format!("{label}/")) {
+        trimmed.to_string()
+    } else {
+        format!("{label}/{trimmed}")
+    }
+}
+
+fn extract_dex_filename(line: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for raw_token in line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'
+            )
+    }) {
+        let token = raw_token.trim_matches(|c: char| c == '.' || c == '\\' || c == '/');
+        if token.is_empty() || token.contains("..") {
+            continue;
+        }
+        if !token.to_ascii_lowercase().ends_with(".dex") {
+            continue;
+        }
+        let Some(name) = Path::new(token)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && n.to_ascii_lowercase().ends_with(".dex"))
+        else {
+            continue;
+        };
+        if name.to_ascii_lowercase().starts_with("classes") {
+            return Some(name.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(name.to_string());
+        }
+    }
+    fallback
 }
 
 struct Aapt2StageResult {
@@ -671,4 +877,743 @@ fn install_hint(tm: &ToolManager, tool_id: &str) -> Option<String> {
         .map(|s| s.install_hint.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| Some(format!("starcy tools install {tool_id}")))
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2 helpers: jadx (+ dex2jar fallback), apktool (+ baksmali fallback), checksec
+// ---------------------------------------------------------------------------
+
+struct JadxStageResult {
+    health: Vec<StageHealth>,
+    output_dir: Option<PathBuf>,
+    findings: Vec<Finding>,
+}
+
+async fn run_jadx_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> JadxStageResult {
+    const ID: &str = "jadx";
+    if options.is_tool_skipped(ID) {
+        return JadxStageResult {
+            health: vec![skipped_health(ID, "skipped via --skip flag")],
+            output_dir: None,
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return JadxStageResult {
+            health: vec![degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            )],
+            output_dir: None,
+            findings: Vec::new(),
+        };
+    };
+
+    let mut health = Vec::new();
+    let mut findings = Vec::new();
+    let mut output_dir: Option<PathBuf> = None;
+    let needs_fallback;
+
+    match tm.locate(ID) {
+        Ok(path) => {
+            let mut adapter = JadxAdapter::new(path)
+                .with_timeout(timeout)
+                .with_threads(options.effective_threads())
+                .with_semaphore(Arc::clone(semaphore));
+            if let Some(c) = cache {
+                adapter = adapter.with_cache(c.clone());
+            }
+            if !adapter.applies(ctx) {
+                return JadxStageResult {
+                    health: vec![skipped_health(
+                        ID,
+                        format!("not applicable for {:?}", ctx.format),
+                    )],
+                    output_dir: None,
+                    findings: Vec::new(),
+                };
+            }
+
+            // Place output directly at <out>/jadx/ per M2 spec.
+            let tool_wd = Workdir::new(options.out_dir.clone(), ID);
+            let jadx_dir = JadxAdapter::output_dir(&tool_wd);
+            let res = adapter.run(ctx, &tool_wd).await;
+            let hint = install_hint(tm, ID);
+            health.push(health_from_result(ID, &res, hint.as_deref()));
+
+            match res {
+                Ok(raw) => {
+                    let summary = parse_jadx_output(&raw.stdout, &raw.stderr, &jadx_dir);
+                    needs_fallback =
+                        summary.degraded || raw.exit_code.is_some_and(|code| code != 0);
+                    findings.extend(normalize_jadx(&summary, ID));
+                    if jadx_dir.is_dir() {
+                        output_dir = Some(jadx_dir);
+                    }
+                }
+                Err(_) => {
+                    needs_fallback = true;
+                }
+            }
+        }
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            health.push(degraded_health(
+                ID,
+                err.to_string(),
+                install_hint(tm, ID),
+                0,
+            ));
+            needs_fallback = true;
+        }
+    }
+
+    if needs_fallback && !options.is_tool_skipped("dex2jar") {
+        if let Ok(d2j_path) = tm.locate("dex2jar") {
+            let mut d2j = Dex2JarAdapter::new(d2j_path)
+                .with_timeout(timeout)
+                .with_semaphore(Arc::clone(semaphore));
+            if let Some(c) = cache {
+                d2j = d2j.with_cache(c.clone());
+            }
+            let d2j_wd = Workdir::new(ctx.workdir.join("dex2jar"), "dex2jar");
+            let _ = std::fs::create_dir_all(&d2j_wd.root);
+            let fallback_target = ctx
+                .extracted_dir
+                .as_ref()
+                .map(|d| d.join("classes.dex"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| ctx.input_path.clone());
+            let res = d2j
+                .run_fallback(&fallback_target, &ctx.hashes.sha256, &d2j_wd)
+                .await;
+            let hint = install_hint(tm, "dex2jar");
+            health.push(health_from_result("dex2jar", &res, hint.as_deref()));
+        }
+    }
+
+    JadxStageResult {
+        health,
+        output_dir,
+        findings,
+    }
+}
+
+struct ApktoolStageResult {
+    health: Vec<StageHealth>,
+    output_dir: Option<PathBuf>,
+    findings: Vec<Finding>,
+}
+
+async fn run_apktool_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> ApktoolStageResult {
+    const ID: &str = "apktool";
+    if options.is_tool_skipped(ID) {
+        return ApktoolStageResult {
+            health: vec![skipped_health(ID, "skipped via --skip flag")],
+            output_dir: None,
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return ApktoolStageResult {
+            health: vec![degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            )],
+            output_dir: None,
+            findings: Vec::new(),
+        };
+    };
+
+    let mut health = Vec::new();
+    let mut findings = Vec::new();
+    let mut output_dir: Option<PathBuf> = None;
+    let mut needs_fallback = false;
+    let mut malformed_dex_name: Option<String> = None;
+
+    match tm.locate(ID) {
+        Ok(path) => {
+            let mut adapter = ApktoolAdapter::new(path)
+                .with_timeout(timeout)
+                .with_semaphore(Arc::clone(semaphore));
+            if let Some(c) = cache {
+                adapter = adapter.with_cache(c.clone());
+            }
+            if !adapter.applies(ctx) {
+                return ApktoolStageResult {
+                    health: vec![skipped_health(
+                        ID,
+                        format!("not applicable for {:?}", ctx.format),
+                    )],
+                    output_dir: None,
+                    findings: Vec::new(),
+                };
+            }
+
+            let tool_wd = Workdir::new(options.out_dir.clone(), ID);
+            let apktool_dir = ApktoolAdapter::output_dir(&tool_wd);
+            let res = adapter.run(ctx, &tool_wd).await;
+            let hint = install_hint(tm, ID);
+            health.push(health_from_result(ID, &res, hint.as_deref()));
+
+            match res {
+                Ok(raw) => {
+                    let summary = parse_apktool_output(&raw.stdout, &raw.stderr, &apktool_dir);
+                    if !summary.malformed_dex.is_empty() {
+                        needs_fallback = true;
+                        malformed_dex_name = summary
+                            .malformed_dex
+                            .iter()
+                            .find_map(|line| extract_dex_filename(line));
+                    } else if raw.exit_code.is_some_and(|code| code != 0) {
+                        needs_fallback = true;
+                    }
+                    findings.extend(normalize_apktool(&summary, ID));
+                    if apktool_dir.is_dir() {
+                        output_dir = Some(apktool_dir);
+                    }
+                }
+                Err(_) => {
+                    needs_fallback = true;
+                }
+            }
+        }
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            health.push(degraded_health(
+                ID,
+                err.to_string(),
+                install_hint(tm, ID),
+                0,
+            ));
+            needs_fallback = true;
+        }
+    }
+
+    if needs_fallback && !options.is_tool_skipped("baksmali") {
+        if let (Ok(bs_path), Some(ext_dir)) = (tm.locate("baksmali"), ctx.extracted_dir.as_ref()) {
+            let dex_candidate = malformed_dex_name
+                .as_deref()
+                .map(|n| ext_dir.join(n))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let fallback = ext_dir.join("classes.dex");
+                    fallback.is_file().then_some(fallback)
+                });
+            if let Some(dex_path) = dex_candidate {
+                let mut bs = BaksmaliAdapter::new(bs_path)
+                    .with_timeout(timeout)
+                    .with_semaphore(Arc::clone(semaphore));
+                if let Some(c) = cache {
+                    bs = bs.with_cache(c.clone());
+                }
+                let bs_wd = Workdir::new(ctx.workdir.join("baksmali"), "baksmali");
+                let _ = std::fs::create_dir_all(&bs_wd.root);
+                let res = bs.run_fallback(&dex_path, &ctx.hashes.sha256, &bs_wd).await;
+                let hint = install_hint(tm, "baksmali");
+                health.push(health_from_result("baksmali", &res, hint.as_deref()));
+            }
+        }
+    }
+
+    ApktoolStageResult {
+        health,
+        output_dir,
+        findings,
+    }
+}
+
+struct ChecksecStageResult {
+    health: StageHealth,
+    native_libs: Vec<NativeLibInfo>,
+    findings: Vec<Finding>,
+}
+
+async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> ChecksecStageResult {
+    const ID: &str = "checksec";
+    if options.is_tool_skipped(ID) {
+        return ChecksecStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            native_libs: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(ext_dir) = ctx.extracted_dir.clone() else {
+        return ChecksecStageResult {
+            health: skipped_health(ID, "no extracted directory available"),
+            native_libs: Vec::new(),
+            findings: Vec::new(),
+        };
+    };
+
+    let mut so_paths: Vec<String> = ctx
+        .inventory
+        .iter()
+        .filter(|e| e.path.to_ascii_lowercase().ends_with(".so"))
+        .map(|e| e.path.clone())
+        .collect();
+    so_paths.sort();
+    so_paths.dedup();
+
+    if so_paths.is_empty() {
+        return ChecksecStageResult {
+            health: ok_health(ID, "no native .so libraries found", 0, false),
+            native_libs: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let t0 = Instant::now();
+    let join_res = tokio::task::spawn_blocking(move || {
+        let mut native_libs = Vec::new();
+        let mut findings = Vec::new();
+        let mut skipped = 0usize;
+
+        for rel in so_paths {
+            let full = ext_dir.join(&rel);
+            if !full.is_file() {
+                continue;
+            }
+            match analyze_elf_file(&full, &rel) {
+                Ok((analysis, elf_findings)) => {
+                    native_libs.push(analysis.lib_info);
+                    findings.extend(elf_findings);
+                }
+                Err(err) => {
+                    debug!(path = %rel, error = %err, "skipping unparseable ELF file");
+                    skipped += 1;
+                }
+            }
+        }
+        (native_libs, findings, skipped)
+    })
+    .await;
+
+    let ms = t0.elapsed().as_millis() as u64;
+    match join_res {
+        Ok((native_libs, findings, skipped)) => {
+            let msg = if skipped > 0 {
+                format!(
+                    "analyzed {} ELF libraries ({skipped} skipped/invalid)",
+                    native_libs.len()
+                )
+            } else {
+                format!("analyzed {} ELF libraries", native_libs.len())
+            };
+            ChecksecStageResult {
+                health: ok_health(ID, msg, ms, false),
+                native_libs,
+                findings,
+            }
+        }
+        Err(err) => ChecksecStageResult {
+            health: degraded_health(ID, format!("checksec task failed: {err}"), None, ms),
+            native_libs: Vec::new(),
+            findings: Vec::new(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3a helpers: yara-x, gitleaks, apkleaks, native secrets/endpoints
+// ---------------------------------------------------------------------------
+
+struct YaraStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+}
+
+async fn run_yara_stage(scan_dirs: &[ScanDir], options: &ScanOptions) -> YaraStageResult {
+    const ID: &str = "yara-x";
+    if options.is_tool_skipped(ID) {
+        return YaraStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    if scan_dirs.is_empty() {
+        return YaraStageResult {
+            health: skipped_health(ID, "no directories available to scan"),
+            findings: Vec::new(),
+        };
+    }
+
+    let rules_dir = options
+        .config
+        .yara_rules_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_YARA_RULES_DIR));
+    let dirs = scan_dirs.to_vec();
+    let t0 = Instant::now();
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        let scanner = match YaraScanner::from_dir(&rules_dir)? {
+            Some(s) => s,
+            None => return Ok::<_, starcy_native::NativeError>(None),
+        };
+        let mut all_findings = Vec::new();
+        for dir in &dirs {
+            let mut f = scanner.scan_dir(&dir.target, &dir.base)?;
+            all_findings.append(&mut f);
+        }
+        Ok(Some((scanner.rule_count(), all_findings)))
+    })
+    .await;
+
+    let ms = t0.elapsed().as_millis() as u64;
+    match join_res {
+        Ok(Ok(Some((rule_count, findings)))) => YaraStageResult {
+            health: ok_health(
+                ID,
+                format!(
+                    "scanned with {rule_count} rule file(s), {} match(es)",
+                    findings.len()
+                ),
+                ms,
+                false,
+            ),
+            findings,
+        },
+        Ok(Ok(None)) => YaraStageResult {
+            health: degraded_health(
+                ID,
+                "YARA rules directory missing or empty",
+                Some("starcy rules update".to_string()),
+                ms,
+            ),
+            findings: Vec::new(),
+        },
+        Ok(Err(err)) => YaraStageResult {
+            health: degraded_health(ID, format!("yara-x scan failed: {err}"), None, ms),
+            findings: Vec::new(),
+        },
+        Err(err) => YaraStageResult {
+            health: degraded_health(ID, format!("yara-x task failed: {err}"), None, ms),
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct GitleaksStageResult {
+    health: StageHealth,
+    secrets: Vec<SecretFinding>,
+    findings: Vec<Finding>,
+}
+
+async fn run_gitleaks_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> GitleaksStageResult {
+    const ID: &str = "gitleaks";
+    if options.is_tool_skipped(ID) {
+        return GitleaksStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            secrets: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return GitleaksStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            secrets: Vec::new(),
+            findings: Vec::new(),
+        };
+    };
+
+    let path = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            return GitleaksStageResult {
+                health: degraded_health(ID, err.to_string(), install_hint(tm, ID), 0),
+                secrets: Vec::new(),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let mut adapter = GitleaksAdapter::new(path)
+        .with_timeout(timeout)
+        .with_semaphore(Arc::clone(semaphore));
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(ctx) {
+        return GitleaksStageResult {
+            health: skipped_health(ID, "no extracted or decompiled directory available"),
+            secrets: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let mut health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => match parse_gitleaks(&raw.stdout) {
+            Ok(secrets) => {
+                let findings = normalize_gitleaks(&secrets, ID);
+                GitleaksStageResult {
+                    health,
+                    secrets,
+                    findings,
+                }
+            }
+            Err(err) => {
+                health.status = StageStatus::Degraded;
+                health.message = if health.message.is_empty() {
+                    format!("failed to parse {ID} output: {err}")
+                } else {
+                    format!("{}; failed to parse {ID} output: {err}", health.message)
+                };
+                GitleaksStageResult {
+                    health,
+                    secrets: Vec::new(),
+                    findings: Vec::new(),
+                }
+            }
+        },
+        Err(_) => GitleaksStageResult {
+            health,
+            secrets: Vec::new(),
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct ApkleaksStageResult {
+    health: StageHealth,
+    secrets: Vec<SecretFinding>,
+    endpoints: Vec<NetworkEndpoint>,
+    findings: Vec<Finding>,
+}
+
+async fn run_apkleaks_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> ApkleaksStageResult {
+    const ID: &str = "apkleaks";
+    if options.is_tool_skipped(ID) {
+        return ApkleaksStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return ApkleaksStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        };
+    };
+
+    let path = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            return ApkleaksStageResult {
+                health: degraded_health(ID, err.to_string(), install_hint(tm, ID), 0),
+                secrets: Vec::new(),
+                endpoints: Vec::new(),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let mut adapter = ApkleaksAdapter::new(path)
+        .with_timeout(timeout)
+        .with_semaphore(Arc::clone(semaphore));
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(ctx) {
+        return ApkleaksStageResult {
+            health: skipped_health(ID, format!("not applicable for {:?}", ctx.format)),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let mut health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => {
+            let default_file = ctx
+                .input_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sample.apk".to_string());
+            match parse_apkleaks(&raw.stdout, &default_file) {
+                Ok(parsed) => {
+                    let findings = normalize_apkleaks(&parsed, ID);
+                    ApkleaksStageResult {
+                        health,
+                        secrets: parsed.secrets,
+                        endpoints: parsed.endpoints,
+                        findings,
+                    }
+                }
+                Err(err) => {
+                    health.status = StageStatus::Degraded;
+                    health.message = if health.message.is_empty() {
+                        format!("failed to parse {ID} output: {err}")
+                    } else {
+                        format!("{}; failed to parse {ID} output: {err}", health.message)
+                    };
+                    ApkleaksStageResult {
+                        health,
+                        secrets: Vec::new(),
+                        endpoints: Vec::new(),
+                        findings: Vec::new(),
+                    }
+                }
+            }
+        }
+        Err(_) => ApkleaksStageResult {
+            health,
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct NativeSecretsStageResult {
+    health: StageHealth,
+    secrets: Vec<SecretFinding>,
+    endpoints: Vec<NetworkEndpoint>,
+    findings: Vec<Finding>,
+}
+
+async fn run_native_secrets_stage(
+    scan_dirs: &[ScanDir],
+    options: &ScanOptions,
+) -> NativeSecretsStageResult {
+    const ID: &str = "secrets_native";
+    if options.is_tool_skipped(ID) {
+        return NativeSecretsStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    if scan_dirs.is_empty() {
+        return NativeSecretsStageResult {
+            health: skipped_health(ID, "no directories available to scan"),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
+
+    let dirs = scan_dirs.to_vec();
+    let t0 = Instant::now();
+    let join_res = tokio::task::spawn_blocking(move || {
+        let mut secrets = Vec::new();
+        let mut endpoints = Vec::new();
+        let mut findings = Vec::new();
+        for dir in &dirs {
+            let mut res = scan_directory(&dir.target, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES)?;
+            for secret in &mut res.secrets {
+                secret.file = prefix_relative_path(dir.label, &secret.file);
+            }
+            for ep in &mut res.endpoints {
+                ep.file = prefix_relative_path(dir.label, &ep.file);
+            }
+            findings.extend(normalize_native_secrets(&res));
+            secrets.extend(res.secrets);
+            endpoints.extend(res.endpoints);
+        }
+        Ok::<_, starcy_adapters::AdapterError>((secrets, endpoints, findings))
+    })
+    .await;
+
+    let ms = t0.elapsed().as_millis() as u64;
+    match join_res {
+        Ok(Ok((secrets, endpoints, findings))) => NativeSecretsStageResult {
+            health: ok_health(
+                ID,
+                format!(
+                    "found {} secret(s), {} endpoint(s)",
+                    secrets.len(),
+                    endpoints.len()
+                ),
+                ms,
+                false,
+            ),
+            secrets,
+            endpoints,
+            findings,
+        },
+        Ok(Err(err)) => NativeSecretsStageResult {
+            health: degraded_health(ID, format!("native secret scan failed: {err}"), None, ms),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        },
+        Err(err) => NativeSecretsStageResult {
+            health: degraded_health(
+                ID,
+                format!("native secret scan task failed: {err}"),
+                None,
+                ms,
+            ),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        },
+    }
 }
