@@ -3,6 +3,32 @@
 Universal, evidence-first Rust Android static-analysis engine targeting Windows 10/11 (edition 2021).
 Starcy analyzes `.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, and `.jar` artifacts across Java/Kotlin, Flutter, React Native (Hermes/JSC), Unity (Mono/IL2CPP), Xamarin/.NET MAUI, and Cordova/Ionic/Capacitor, producing a single offline interactive HTML report alongside deterministic machine-readable outputs.
 
+## Quick start (Windows)
+
+Run `setup.ps1` from PowerShell to check runtimes, install Python sidecars from `requirements.txt`, download Quark rules (`freshquark`), build `target\release\starcy.exe`, and verify everything with `starcy.exe doctor`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+To also install optional CLI tools (`Gitleaks`, `Graphviz`, `Syft`, `OSV-Scanner`, `Rizin`) via `winget`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -InstallCliTools
+```
+
+Useful flags: `-SkipPython`, `-SkipBuild`, `-InstallCliTools`.
+
+Once setup finishes, scan an APK and open the report:
+
+```powershell
+.\target\release\starcy.exe scan "C:\path\to\app.apk" --out out\my-scan
+Start-Process out\my-scan\report.html          # offline report
+.\target\release\starcy.exe serve out\my-scan  # interactive local server (127.0.0.1)
+```
+
+Use `--profile quick` for a fast pass or `--deep` to add FlowDroid and Ghidra/Rizin.
+
 ## Key Advantages
 
 - **Live vulnerability intelligence (zero hardcoded CVEs):** Queries OSV.dev, NVD API 2.0, GHSA, CISA KEV, and FIRST EPSS at scan time with SQLite caching (`~/.starcy/intel.db`). No CVE IDs or vulnerable version ranges are hardcoded in source code or rules. `--offline` scans transparently report cache status and timestamps.
