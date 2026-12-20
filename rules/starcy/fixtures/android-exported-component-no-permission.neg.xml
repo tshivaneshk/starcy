@@ -1,0 +1,3 @@
+<manifest><application>
+  <activity android:name=".GuardedActivity" android:exported="true" android:permission="com.example.PERM" />
+</application></manifest>

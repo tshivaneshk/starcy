@@ -1,0 +1,498 @@
+rules:
+  - id: android-exported-component-no-permission
+    title: Exported Android component without permission
+    category: Manifest
+    severity: Medium
+    confidence: High
+    languages: [xml]
+    pattern: android:exported="true"
+    regex: '<(activity|service|receiver|provider)\b[^>]*android:exported\s*=\s*"true"[^>]*>'
+    negative_pattern: 'android:permission\s*=\s*"'
+    summary: An Android component is declared exported without a guarding android:permission attribute.
+    impact: Any third-party application on the device can launch or bind to the component directly.
+    masvs: MASVS-PLATFORM-1
+    mastg: MASTG-TEST-0029
+    cwe: CWE-926
+    remediation_summary: Set android:exported="false" for internal components or guard exported components with a signature-level android:permission.
+    before: |
+      <activity android:name=".InternalActivity" android:exported="true" />
+    after: |
+      <activity android:name=".InternalActivity" android:exported="false" />
+
+  - id: android-webview-javascript-enabled
+    title: WebView JavaScript enabled
+    category: Components
+    severity: Medium
+    confidence: High
+    languages: [java, kotlin]
+    pattern: setJavaScriptEnabled(true)
+    regex: '(setJavaScriptEnabled\s*\(\s*true\s*\)|javaScriptEnabled\s*=\s*true)'
+    negative_pattern: '(setJavaScriptEnabled\s*\(\s*false\s*\)|javaScriptEnabled\s*=\s*false)'
+    summary: WebView enables JavaScript execution via WebSettings.
+    impact: If untrusted content or unescaped input is loaded, attackers can execute arbitrary JavaScript inside the app WebView context.
+    masvs: MASVS-PLATFORM-2
+    mastg: MASTG-TEST-0031
+    cwe: CWE-79
+    remediation_summary: Disable JavaScript when not needed, or restrict loaded origins and sanitize dynamic input.
+    before: |
+      webView.getSettings().setJavaScriptEnabled(true);
+    after: |
+      webView.getSettings().setJavaScriptEnabled(false);
+
+  - id: android-webview-add-javascript-interface
+    title: WebView JavaScript interface bridge exposed
+    category: Components
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: addJavascriptInterface(
+    regex: '\baddJavascriptInterface\s*\('
+    negative_pattern: 'addWebMessageListener\s*\('
+    summary: WebView exposes a native object directly to JavaScript using addJavascriptInterface.
+    impact: Malicious web content loaded in the WebView can invoke exposed native bridge methods.
+    masvs: MASVS-PLATFORM-2
+    mastg: MASTG-TEST-0032
+    cwe: CWE-749
+    remediation_summary: Replace addJavascriptInterface with origin-restricted WebMessageListener handlers where possible.
+    before: |
+      webView.addJavascriptInterface(new NativeBridge(), "AndroidBridge");
+    after: |
+      WebViewCompat.addWebMessageListener(webView, "AndroidBridge", allowedOrigins, listener);
+
+  - id: android-webview-file-access-from-file-urls
+    title: WebView allows file access from file URLs
+    category: Components
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: setAllowFileAccessFromFileURLs(true)
+    regex: '(setAllow(File|Universal)AccessFromFileURLs\s*\(\s*true\s*\)|allow(File|Universal)AccessFromFileURLs\s*=\s*true)'
+    negative_pattern: '(setAllow(File|Universal)AccessFromFileURLs\s*\(\s*false\s*\)|allow(File|Universal)AccessFromFileURLs\s*=\s*false)'
+    summary: WebView permits file:// pages to read other local files across origins.
+    impact: Compromised local HTML content can exfiltrate arbitrary app-private files accessible to the UID.
+    masvs: MASVS-PLATFORM-2
+    mastg: MASTG-TEST-0033
+    cwe: CWE-200
+    remediation_summary: Keep file and universal access from file URLs disabled and serve local content with WebViewAssetLoader.
+    before: |
+      webView.getSettings().setAllowFileAccessFromFileURLs(true);
+    after: |
+      webView.getSettings().setAllowFileAccessFromFileURLs(false);
+
+  - id: android-webview-ssl-error-proceed
+    title: WebView ignores TLS errors via handler.proceed()
+    category: Network
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: handler.proceed()
+    regex: '\bhandler\.proceed\s*\(\s*\)'
+    negative_pattern: '\bhandler\.cancel\s*\(\s*\)'
+    summary: WebViewClient proceeds past TLS certificate validation errors inside onReceivedSslError.
+    impact: Network attackers can perform man-in-the-middle interception and tamper with WebView traffic.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0022
+    cwe: CWE-295
+    remediation_summary: Always call handler.cancel() on TLS errors in production builds.
+    before: |
+      public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+          handler.proceed();
+      }
+    after: |
+      public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+          handler.cancel();
+      }
+
+  - id: android-weak-crypto-cipher
+    title: Weak symmetric cipher algorithm
+    category: Crypto
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: Cipher.getInstance("DES
+    regex: 'Cipher\.getInstance\(\s*"(DES|DESede|RC4|ARCFOUR|Blowfish)(/[^"]*)?"\s*\)'
+    negative_pattern: 'AES/GCM/NoPadding'
+    summary: Cryptographic code instantiates a weak or deprecated symmetric cipher such as DES, 3DES, RC4, or Blowfish.
+    impact: Encrypted data can be recovered more easily due to small key sizes, short blocks, or known cipher weaknesses.
+    masvs: MASVS-CRYPTO-1
+    mastg: MASTG-TEST-0014
+    cwe: CWE-327
+    remediation_summary: Migrate to authenticated encryption using AES/GCM/NoPadding.
+    before: |
+      Cipher cipher = Cipher.getInstance("DES/CBC/PKCS5Padding");
+    after: |
+      Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+
+  - id: android-weak-crypto-hash
+    title: Weak cryptographic hash algorithm
+    category: Crypto
+    severity: Medium
+    confidence: High
+    languages: [java, kotlin]
+    pattern: MessageDigest.getInstance("MD5")
+    regex: 'MessageDigest\.getInstance\(\s*"(MD5|SHA-1|SHA1)"\s*\)'
+    negative_pattern: 'SHA-256|SHA-384|SHA-512'
+    summary: MessageDigest uses MD5 or SHA-1, which are vulnerable to collision attacks.
+    impact: Attackers can forge collisions to bypass integrity checks or weaken derived identifiers.
+    masvs: MASVS-CRYPTO-1
+    mastg: MASTG-TEST-0014
+    cwe: CWE-328
+    remediation_summary: Replace MD5 and SHA-1 with SHA-256 or stronger collision-resistant algorithms.
+    before: |
+      MessageDigest md = MessageDigest.getInstance("MD5");
+    after: |
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+
+  - id: android-crypto-aes-ecb
+    title: AES cipher configured in ECB mode
+    category: Crypto
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: AES/ECB/
+    regex: 'Cipher\.getInstance\(\s*"AES(/ECB/[^"]*)?"\s*\)'
+    negative_pattern: 'AES/GCM/NoPadding'
+    summary: AES encryption is configured in ECB mode (or bare "AES", which defaults to ECB on Android).
+    impact: Identical plaintext blocks produce identical ciphertext blocks, leaking structural patterns and enabling block manipulation.
+    masvs: MASVS-CRYPTO-1
+    mastg: MASTG-TEST-0015
+    cwe: CWE-327
+    remediation_summary: Use AES/GCM/NoPadding with a unique random IV for every encryption call.
+    before: |
+      Cipher cipher = Cipher.getInstance("AES/ECB/PKCS5Padding");
+    after: |
+      Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+
+  - id: android-crypto-static-iv
+    title: Static hardcoded initialization vector (IV)
+    category: Crypto
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: new IvParameterSpec("
+    regex: 'IvParameterSpec\(\s*"[^"]+"\.getBytes\([^)]*\)\s*\)'
+    negative_pattern: 'SecureRandom'
+    summary: An initialization vector is constructed from a hardcoded string literal.
+    impact: Reusing static IVs compromises semantic security and allows attackers to detect repeated plaintexts.
+    masvs: MASVS-CRYPTO-2
+    mastg: MASTG-TEST-0016
+    cwe: CWE-329
+    remediation_summary: Generate a fresh random IV with SecureRandom for every encryption operation.
+    before: |
+      IvParameterSpec iv = new IvParameterSpec("1234567890123456".getBytes());
+    after: |
+      byte[] ivBytes = new byte[12];
+      new SecureRandom().nextBytes(ivBytes);
+      GCMParameterSpec spec = new GCMParameterSpec(128, ivBytes);
+
+  - id: android-crypto-hardcoded-key
+    title: Hardcoded SecretKeySpec key material
+    category: Secrets
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: new SecretKeySpec("
+    regex: 'SecretKeySpec\(\s*"[^"]+"\.getBytes\([^)]*\)\s*,'
+    negative_pattern: 'AndroidKeyStore'
+    summary: A symmetric encryption key is hardcoded directly as a string literal in source code.
+    impact: Anyone who decompiles the APK can extract the key and decrypt protected data or forge messages.
+    masvs: MASVS-CRYPTO-2
+    mastg: MASTG-TEST-0013
+    cwe: CWE-798
+    remediation_summary: Generate and store symmetric keys in the Android Keystore rather than hardcoding literals.
+    before: |
+      SecretKeySpec key = new SecretKeySpec("myHardcodedKey12".getBytes(), "AES");
+    after: |
+      KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+      kg.init(new KeyGenParameterSpec.Builder("app_key", KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT).build());
+
+  - id: android-insecure-random
+    title: Insecure java.util.Random usage
+    category: Crypto
+    severity: Medium
+    confidence: High
+    languages: [java, kotlin]
+    pattern: new Random()
+    regex: '\b(?:new\s+)?(?:java\.util\.)?Random\s*\('
+    negative_pattern: 'SecureRandom'
+    summary: Code uses java.util.Random, a non-cryptographic pseudorandom number generator.
+    impact: Attackers who observe outputs or estimate the seed can predict generated tokens, salts, or nonces.
+    masvs: MASVS-CRYPTO-1
+    mastg: MASTG-TEST-0016
+    cwe: CWE-338
+    remediation_summary: Use java.security.SecureRandom for security-sensitive random values.
+    before: |
+      Random rng = new Random();
+      int token = rng.nextInt();
+    after: |
+      SecureRandom rng = new SecureRandom();
+      int token = rng.nextInt();
+
+  - id: android-cleartext-http-url
+    title: Cleartext HTTP URL in source code
+    category: Network
+    severity: Medium
+    confidence: Medium
+    languages: [java, kotlin]
+    pattern: '"http://'
+    regex: '"http://[A-Za-z0-9._-]+[^"]*"'
+    negative_pattern: '"http://(localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com)'
+    summary: Source code contains a hardcoded non-local cleartext HTTP URL.
+    impact: Network traffic sent to the endpoint is exposed to eavesdropping and modification on untrusted networks.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0019
+    cwe: CWE-319
+    remediation_summary: Replace HTTP URLs with HTTPS and enforce TLS via Network Security Configuration.
+    before: |
+      URL endpoint = new URL("http://api.example.com/v1/login");
+    after: |
+      URL endpoint = new URL("https://api.example.com/v1/login");
+
+  - id: android-cleartext-traffic-manifest
+    title: Cleartext traffic enabled in AndroidManifest
+    category: Manifest
+    severity: High
+    confidence: High
+    languages: [xml]
+    pattern: android:usesCleartextTraffic="true"
+    regex: 'android:usesCleartextTraffic\s*=\s*"true"'
+    negative_pattern: 'android:usesCleartextTraffic\s*=\s*"false"'
+    summary: AndroidManifest.xml enables cleartext HTTP traffic for the entire application.
+    impact: Any unencrypted HTTP request made by the app or embedded SDKs can be intercepted or tampered with.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0019
+    cwe: CWE-319
+    remediation_summary: Set android:usesCleartextTraffic="false" in the application tag.
+    before: |
+      <application android:usesCleartextTraffic="true" />
+    after: |
+      <application android:usesCleartextTraffic="false" />
+
+  - id: android-trust-all-trustmanager
+    title: Trust-all X509TrustManager implementation
+    category: Network
+    severity: Critical
+    confidence: High
+    languages: [java, kotlin]
+    pattern: checkServerTrusted
+    regex: '(?s)void\s+checkServerTrusted\s*\([^)]*\)[^{]*\{\s*\}'
+    negative_pattern: 'defaultTrustManager\.checkServerTrusted'
+    summary: Custom X509TrustManager leaves checkServerTrusted empty, accepting any server certificate.
+    impact: Attackers can intercept and modify all TLS connections using an arbitrary self-signed certificate.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0020
+    cwe: CWE-295
+    remediation_summary: Remove empty TrustManager implementations and rely on the platform default certificate validation.
+    before: |
+      public void checkServerTrusted(X509Certificate[] chain, String authType) {
+      }
+    after: |
+      public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+          defaultTrustManager.checkServerTrusted(chain, authType);
+      }
+
+  - id: android-disabled-hostname-verifier
+    title: Disabled TLS hostname verification
+    category: Network
+    severity: Critical
+    confidence: High
+    languages: [java, kotlin]
+    pattern: ALLOW_ALL_HOSTNAME_VERIFIER
+    regex: '(?s)(ALLOW_ALL_HOSTNAME_VERIFIER|setHostnameVerifier\s*\(\s*\([^)]*\)\s*->\s*true\s*\)|boolean\s+verify\s*\(\s*String\s+\w+\s*,\s*SSLSession\s+\w+\s*\)\s*\{\s*return\s+true\s*;\s*\})'
+    negative_pattern: 'getDefaultHostnameVerifier'
+    summary: Application disables TLS hostname verification via ALLOW_ALL_HOSTNAME_VERIFIER or a verify() method returning true.
+    impact: Any valid certificate issued for another domain is accepted, enabling man-in-the-middle attacks.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0021
+    cwe: CWE-297
+    remediation_summary: Use HttpsURLConnection.getDefaultHostnameVerifier() and validate peer hostnames strictly.
+    before: |
+      conn.setHostnameVerifier((hostname, session) -> true);
+    after: |
+      conn.setHostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier());
+
+  - id: android-storage-world-readable-writable
+    title: World-readable or world-writable storage mode
+    category: Storage
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: MODE_WORLD_
+    regex: '\bMODE_WORLD_(READABLE|WRITEABLE)\b'
+    negative_pattern: 'MODE_PRIVATE'
+    summary: Files or SharedPreferences are opened using deprecated world-readable or world-writable modes.
+    impact: Other apps on the device can read or modify sensitive persisted application data.
+    masvs: MASVS-STORAGE-1
+    mastg: MASTG-TEST-0001
+    cwe: CWE-276
+    remediation_summary: Always open private files and SharedPreferences with Context.MODE_PRIVATE.
+    before: |
+      SharedPreferences prefs = getSharedPreferences("session", Context.MODE_WORLD_READABLE);
+    after: |
+      SharedPreferences prefs = getSharedPreferences("session", Context.MODE_PRIVATE);
+
+  - id: android-storage-external-storage
+    title: Sensitive data path in external storage
+    category: Storage
+    severity: Medium
+    confidence: Medium
+    languages: [java, kotlin]
+    pattern: getExternalStorageDirectory
+    regex: '(Environment\.getExternalStorageDirectory\s*\(|getExternalFilesDir\s*\()'
+    negative_pattern: 'getFilesDir\s*\('
+    summary: Application resolves a shared external storage directory instead of private internal storage.
+    impact: Files written to external storage may be readable or modifiable by other apps or users with physical access.
+    masvs: MASVS-STORAGE-1
+    mastg: MASTG-TEST-0003
+    cwe: CWE-276
+    remediation_summary: Store sensitive application files in private internal storage via getFilesDir().
+    before: |
+      File dir = Environment.getExternalStorageDirectory();
+    after: |
+      File dir = getFilesDir();
+
+  - id: android-content-provider-sqli
+    title: SQL injection via string concatenation in query
+    category: Components
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: rawQuery("
+    regex: '\.(rawQuery|execSQL)\s*\(\s*"[^"]*"\s*\+'
+    negative_pattern: 'new\s+String\[\]'
+    summary: Database query or statement concatenates dynamic input into raw SQL.
+    impact: Callers supplying malicious input via a ContentProvider or IPC can alter queries or read unauthorized rows.
+    masvs: MASVS-PLATFORM-1
+    mastg: MASTG-TEST-0029
+    cwe: CWE-89
+    remediation_summary: Use parameterized queries with selectionArgs placeholders instead of concatenating strings.
+    before: |
+      db.rawQuery("SELECT * FROM users WHERE name = '" + name + "'", null);
+    after: |
+      db.rawQuery("SELECT * FROM users WHERE name = ?", new String[]{ name });
+
+  - id: android-content-provider-path-traversal
+    title: Path traversal in ContentProvider file handling
+    category: Components
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: uri.getLastPathSegment()
+    regex: 'new\s+File\([^,]+,\s*uri\.(getPath|getLastPathSegment)\(\)\s*\)'
+    negative_pattern: 'getCanonicalFile\(\)|getCanonicalPath\(\)'
+    summary: A File object is constructed directly from an untrusted Uri path segment without canonical path checking.
+    impact: Callers can supply directory traversal sequences to read or overwrite arbitrary app-private files.
+    masvs: MASVS-PLATFORM-1
+    mastg: MASTG-TEST-0029
+    cwe: CWE-22
+    remediation_summary: Resolve canonical paths and verify the resulting file resides inside the intended base directory.
+    before: |
+      return ParcelFileDescriptor.open(new File(baseDir, uri.getLastPathSegment()), ParcelFileDescriptor.MODE_READ_ONLY);
+    after: |
+      File target = new File(baseDir, uri.getLastPathSegment()).getCanonicalFile();
+      if (!target.getPath().startsWith(baseDir.getCanonicalPath() + File.separator)) throw new SecurityException("Invalid path");
+      return ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY);
+
+  - id: android-intent-redirection
+    title: Intent redirection via nested Parcelable extra
+    category: Components
+    severity: High
+    confidence: Medium
+    languages: [java, kotlin]
+    pattern: getParcelableExtra
+    regex: '(?s)getParcelableExtra\([^)]*\).*?startActivity\s*\('
+    negative_pattern: 'getPackage\(\)|getComponent\(\)'
+    summary: A nested Intent extracted from an incoming extra is passed to startActivity without validation.
+    impact: Malicious apps can trick the component into launching private non-exported activities or leaking URI permissions.
+    masvs: MASVS-PLATFORM-1
+    mastg: MASTG-TEST-0029
+    cwe: CWE-940
+    remediation_summary: Validate the target package and component against an explicit allowlist before calling startActivity.
+    before: |
+      Intent nested = getIntent().getParcelableExtra("next");
+      startActivity(nested);
+    after: |
+      Intent nested = getIntent().getParcelableExtra("next");
+      if (nested != null && getPackageName().equals(nested.getPackage())) {
+          startActivity(nested);
+      }
+
+  - id: android-pending-intent-mutable
+    title: Mutable PendingIntent creation
+    category: Components
+    severity: Medium
+    confidence: High
+    languages: [java, kotlin]
+    pattern: FLAG_MUTABLE
+    regex: 'PendingIntent\.(getActivity|getBroadcast|getService|getActivities)\([^;]*FLAG_MUTABLE'
+    negative_pattern: 'FLAG_IMMUTABLE'
+    summary: PendingIntent is created with FLAG_MUTABLE, permitting external recipients to modify the wrapped Intent.
+    impact: An attacker receiving an implicit mutable PendingIntent can hijack its target component or inject extras.
+    masvs: MASVS-PLATFORM-1
+    mastg: MASTG-TEST-0030
+    cwe: CWE-927
+    remediation_summary: Prefer PendingIntent.FLAG_IMMUTABLE and explicit Intents whenever mutability is not required.
+    before: |
+      PendingIntent pi = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_MUTABLE);
+    after: |
+      PendingIntent pi = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
+
+  - id: android-manifest-allow-backup
+    title: Application backups enabled in AndroidManifest
+    category: Manifest
+    severity: Medium
+    confidence: High
+    languages: [xml]
+    pattern: android:allowBackup="true"
+    regex: 'android:allowBackup\s*=\s*"true"'
+    negative_pattern: 'android:allowBackup\s*=\s*"false"'
+    summary: AndroidManifest.xml sets android:allowBackup="true", permitting backup extraction of app data.
+    impact: Local attackers or backup utilities may extract sensitive preferences, databases, and tokens.
+    masvs: MASVS-STORAGE-2
+    mastg: MASTG-TEST-0008
+    cwe: CWE-530
+    remediation_summary: Set android:allowBackup="false" or define strict backup exclusion rules.
+    before: |
+      <application android:allowBackup="true" />
+    after: |
+      <application android:allowBackup="false" />
+
+  - id: android-manifest-debuggable
+    title: Application marked debuggable in AndroidManifest
+    category: Manifest
+    severity: High
+    confidence: High
+    languages: [xml]
+    pattern: android:debuggable="true"
+    regex: 'android:debuggable\s*=\s*"true"'
+    negative_pattern: 'android:debuggable\s*=\s*"false"'
+    summary: AndroidManifest.xml explicitly sets android:debuggable="true".
+    impact: Attackers with ADB access can attach a debugger, dump memory, and execute commands in the app sandbox.
+    masvs: MASVS-RESILIENCE-2
+    mastg: MASTG-TEST-0041
+    cwe: CWE-489
+    remediation_summary: Set android:debuggable="false" or omit the attribute in release builds.
+    before: |
+      <application android:debuggable="true" />
+    after: |
+      <application android:debuggable="false" />
+
+  - id: android-sensitive-logging
+    title: Sensitive data written to Android logs
+    category: Privacy
+    severity: Medium
+    confidence: Medium
+    languages: [java, kotlin]
+    pattern: Log.d(
+    regex: '(?i)Log\.[divwe]\s*\([^;]*(password|passwd|secret|token|api[_-]?key|credential)[^;]*\)'
+    negative_pattern: '(completed|refreshed|removed|redacted)'
+    summary: Android Log API calls include variable or label names suggestive of sensitive credentials or tokens.
+    impact: Secrets written to logcat may be read by privileged tools, crash reporters, or shared device logs.
+    masvs: MASVS-STORAGE-2
+    mastg: MASTG-TEST-0003
+    cwe: CWE-532
+    remediation_summary: Avoid logging credentials, tokens, or secrets; log only non-sensitive state transitions.
+    before: |
+      Log.d("Auth", "User token=" + accessToken);
+    after: |
+      Log.d("Auth", "Token refresh completed");

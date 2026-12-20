@@ -10,6 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use starcy_core::{run_stage0_stage1, ScanOptions, ScanProfile, StarcyConfig};
 use starcy_model::{Severity, StageStatus};
+use starcy_native::{test_rules_fixtures, RulesEngine};
 use starcy_toolmgr::{InstallAction, ToolManager, ToolStatus};
 use tracing_subscriber::EnvFilter;
 
@@ -191,9 +192,27 @@ struct IntelArgs {
 
 #[derive(Debug, Args)]
 struct RulesArgs {
-    /// Subcommand action (e.g., list, test).
-    #[arg(default_value = "list")]
-    action: String,
+    /// Optional rules directory override (defaults to `rules/starcy`).
+    #[arg(long, global = true)]
+    dir: Option<PathBuf>,
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: RulesAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum RulesAction {
+    /// List all loaded native YAML rules.
+    List,
+    /// Run positive and negative fixture assertions for rules.
+    Test,
+    /// Validate a YAML rule file and copy it into the rules directory.
+    Add {
+        /// Path to the YAML rule file to validate and add.
+        file: PathBuf,
+    },
 }
 
 fn init_tracing() {
@@ -252,13 +271,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Rules(args) => {
-            println!(
-                "TODO(M3): `starcy rules {}` is not yet implemented.",
-                args.action
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        Commands::Rules(args) => run_rules(args),
         Commands::RegisterProtocol => {
             println!(
                 "TODO(M7): `starcy register-protocol` (jadx:// handler) is not yet implemented."
@@ -503,6 +516,112 @@ fn run_tools(args: ToolsArgs) -> Result<ExitCode> {
                     }
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn run_rules(args: RulesArgs) -> Result<ExitCode> {
+    let rules_dir = args.dir.unwrap_or_else(|| PathBuf::from("rules/starcy"));
+
+    match args.action {
+        RulesAction::List => {
+            let engine = RulesEngine::from_dir(&rules_dir).with_context(|| {
+                format!("failed to load native rules from {}", rules_dir.display())
+            })?;
+            let summaries = engine.summaries();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&summaries)?);
+            } else if summaries.is_empty() {
+                println!("No rules found in {}", rules_dir.display());
+            } else {
+                for s in &summaries {
+                    let langs = if s.languages.is_empty() {
+                        "*".to_string()
+                    } else {
+                        s.languages.join(",")
+                    };
+                    println!(
+                        "{:<38} {:<8} {:<14} {:<14} {}",
+                        s.id,
+                        format!("{:?}", s.severity).to_ascii_lowercase(),
+                        format!("{:?}", s.category).to_ascii_lowercase(),
+                        langs,
+                        s.title
+                    );
+                }
+                println!("\nTotal rules: {}", summaries.len());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        RulesAction::Test => {
+            let report = test_rules_fixtures(&rules_dir).with_context(|| {
+                format!("failed to execute rule fixtures in {}", rules_dir.display())
+            })?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for res in &report.results {
+                    let tag = if res.passed { "PASS" } else { "FAIL" };
+                    println!(
+                        "  [{tag}] {:<36} {} — {}",
+                        res.rule_id, res.fixture_path, res.message
+                    );
+                }
+                println!(
+                    "\nRules: {} | Fixtures: {} ({} passed, {} failed)",
+                    report.total_rules, report.total_fixtures, report.passed, report.failed
+                );
+            }
+            if report.all_passed() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+        RulesAction::Add { file } => {
+            if !file.is_file() {
+                anyhow::bail!("rule file not found: {}", file.display());
+            }
+            let content = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read rule file {}", file.display()))?;
+            let origin = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.display().to_string());
+            let engine = RulesEngine::from_yaml_str(&content, &origin)
+                .with_context(|| format!("rule validation failed for {}", file.display()))?;
+            if engine.rule_count() == 0 {
+                anyhow::bail!("rule file {} contains zero rules", file.display());
+            }
+            let ext = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "yaml" && ext != "yml" {
+                anyhow::bail!(
+                    "rule file {} must have .yaml or .yml extension",
+                    file.display()
+                );
+            }
+            std::fs::create_dir_all(&rules_dir).with_context(|| {
+                format!("failed to create rules directory {}", rules_dir.display())
+            })?;
+            let dest = rules_dir.join(&origin);
+            std::fs::copy(&file, &dest).with_context(|| {
+                format!(
+                    "failed to copy rule file {} to {}",
+                    file.display(),
+                    dest.display()
+                )
+            })?;
+            println!(
+                "Added {} ({} rule(s)) to {}",
+                origin,
+                engine.rule_count(),
+                dest.display()
+            );
             Ok(ExitCode::SUCCESS)
         }
     }

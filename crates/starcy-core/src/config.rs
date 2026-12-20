@@ -31,6 +31,15 @@ pub struct StarcyConfig {
     /// Optional directory containing YARA rule files (`.yar`/`.yara`).
     /// Defaults to `rules/yara` relative to the current working directory.
     pub yara_rules_dir: Option<PathBuf>,
+    /// Optional directory containing native Starcy YAML rules (`*.yaml`/`*.yml`).
+    /// Defaults to `rules/starcy` relative to the current working directory.
+    pub starcy_rules_dir: Option<PathBuf>,
+    /// Optional directory containing Semgrep rule files.
+    /// Defaults to `rules/semgrep` relative to the current working directory.
+    pub semgrep_rules_dir: Option<PathBuf>,
+    /// Optional directory containing Python sidecar worker scripts.
+    /// Defaults to `sidecars/python` relative to the current working directory.
+    pub sidecars_dir: Option<PathBuf>,
     /// Hard safety limits for Stage 0 archive extraction.
     pub intake: IntakeConfig,
 }
@@ -48,6 +57,9 @@ impl Default for StarcyConfig {
             tools_dir: None,
             lockfile_path: None,
             yara_rules_dir: None,
+            starcy_rules_dir: None,
+            semgrep_rules_dir: None,
+            sidecars_dir: None,
             intake: IntakeConfig::default(),
         }
     }

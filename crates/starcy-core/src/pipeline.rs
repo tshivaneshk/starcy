@@ -1,5 +1,6 @@
-//! Stage 0 (Intake), Stage 1 (Identify), Stage 2 (Extract), and Stage 3a
-//! (checksec, YARA-X, secret/endpoint scanning) pipeline orchestrator.
+//! Stage 0 (Intake), Stage 1 (Identify), Stage 2 (Extract), and Stage 3a/3b
+//! (checksec, YARA-X, secret/endpoint scanning, native rules, library
+//! fingerprinting, DEX metadata, SAST, sidecars, and SBOM) pipeline orchestrator.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -9,23 +10,31 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use starcy_adapters::{
-    degraded_health, health_from_result, normalize_apkleaks, normalize_apktool, normalize_gitleaks,
-    normalize_jadx, normalize_native_secrets, ok_health, parse_apkid, parse_apkleaks,
+    androguard_health, degraded_health, health_from_result, lief_health, lief_to_native_lib_info,
+    normalize_androguard, normalize_apkleaks, normalize_apktool, normalize_gitleaks,
+    normalize_jadx, normalize_lief, normalize_native_secrets, normalize_osv_scanner,
+    normalize_quark, normalize_semgrep, ok_health, parse_androguard, parse_apkid, parse_apkleaks,
     parse_apksigner, parse_apktool_output, parse_badging, parse_gitleaks, parse_jadx_output,
-    scan_directory, Aapt2Adapter, ApkidAdapter, ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter,
-    BaksmaliAdapter, Dex2JarAdapter, DiskCache, GitleaksAdapter, JadxAdapter, ToolAdapter,
-    DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
+    parse_lief, parse_osv_scanner, parse_quark, parse_semgrep, parse_syft_cyclonedx, quark_health,
+    scan_directory, Aapt2Adapter, AndroguardAdapter, AndroguardResult, ApkidAdapter,
+    ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter, BaksmaliAdapter, Dex2JarAdapter, DiskCache,
+    GitleaksAdapter, JadxAdapter, LiefAdapter, LiefResult, OsvScannerAdapter, QuarkAdapter,
+    QuarkResult, SemgrepAdapter, SyftAdapter, ToolAdapter, DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILE_BYTES,
 };
 use starcy_model::{
-    sort_components, sort_findings, sort_stage_health, AppContext, Finding, NativeLibInfo,
-    NetworkEndpoint, PackerDetection, Report, ScoreBreakdown, SecretFinding, SigningInfo,
-    StageHealth, StageStatus, Workdir,
+    compute_finding_id, sort_components, sort_findings, sort_stage_health, AppContext,
+    BehaviorChain, CallEdge, Category, Confidence, Evidence, Finding, NativeLibInfo,
+    NetworkEndpoint, PackerDetection, Reachability, Remediation, Report, SbomComponent,
+    ScoreBreakdown, SecretFinding, Severity, SigningInfo, StageHealth, StageStatus, Standards,
+    Workdir,
 };
 use starcy_native::{
-    analyze_elf_file, detect_abis, detect_frameworks, detect_packers, parse_manifest_file,
-    run_intake, YaraScanner,
+    analyze_elf_file, compute_unused_permissions, detect_abis, detect_frameworks, detect_packers,
+    fingerprint_dir, merge_components, parse_dex_dir, parse_manifest_file, run_intake, RulesEngine,
+    YaraScanner,
 };
-use starcy_toolmgr::ToolManager;
+use starcy_toolmgr::{check_python, ToolManager, MIN_PYTHON_MAJOR, MIN_PYTHON_MINOR};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
@@ -34,6 +43,9 @@ use crate::error::CoreError;
 
 const MANIFEST_FILENAME: &str = "AndroidManifest.xml";
 const DEFAULT_YARA_RULES_DIR: &str = "rules/yara";
+const DEFAULT_STARCY_RULES_DIR: &str = "rules/starcy";
+const DEFAULT_SEMGREP_RULES_DIR: &str = "rules/semgrep";
+const DEFAULT_SIDECARS_DIR: &str = "sidecars/python";
 
 /// Scan depth profile controlling which stages and adapters run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -157,8 +169,11 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let mut signing = SigningInfo::default();
     let mut packers: Vec<PackerDetection> = Vec::new();
     let mut native_libs: Vec<NativeLibInfo> = Vec::new();
+    let mut sbom: Vec<SbomComponent> = Vec::new();
     let mut secrets: Vec<SecretFinding> = Vec::new();
     let mut endpoints: Vec<NetworkEndpoint> = Vec::new();
+    let mut behavior_chains: Vec<BehaviorChain> = Vec::new();
+    let mut call_graph: Vec<CallEdge> = Vec::new();
 
     let semaphore = Arc::new(Semaphore::new(options.effective_threads()));
     let cache = options.config.cache_dir.clone().map(DiskCache::new);
@@ -427,13 +442,144 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
 
     // -----------------------------------------------------------------------
+    // Stage 3b: Parallel SAST, native rules, library fingerprinting, DEX meta,
+    //           Python sidecars (androguard, lief, quark), and SBOM/OSV
+    // -----------------------------------------------------------------------
+    let run_stage3b = options.stage_enabled(&["stage3b", "stage3", "3", "3b", "analyze"]);
+    if run_stage3b {
+        let tm_opt = tool_manager.as_ref().ok();
+        let scan_dirs = collect_scan_dirs(&ctx);
+        let declared_perms: Vec<String> = ctx
+            .metadata
+            .permissions
+            .iter()
+            .filter(|p| !p.is_definition)
+            .map(|p| p.name.clone())
+            .collect();
+        let python_check = check_python(MIN_PYTHON_MAJOR, MIN_PYTHON_MINOR);
+        let python_path = python_check
+            .satisfied
+            .then_some(python_check.path)
+            .flatten();
+        let sidecars_dir = options
+            .config
+            .sidecars_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SIDECARS_DIR));
+
+        let (
+            starcy_rules_res,
+            lib_fp_res,
+            dex_meta_res,
+            semgrep_res,
+            syft_res,
+            osv_res,
+            androguard_res,
+            lief_res,
+            quark_res,
+        ) = tokio::join!(
+            run_starcy_rules_stage(&scan_dirs, options),
+            run_lib_fingerprint_stage(&ctx, options),
+            run_dex_meta_stage(&ctx, declared_perms, options),
+            run_semgrep_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_syft_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_osv_scanner_stage(
+                tm_opt,
+                &ctx,
+                options,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+                started_at,
+            ),
+            run_androguard_stage(
+                python_path.as_deref(),
+                &sidecars_dir,
+                &ctx,
+                options,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+            ),
+            run_lief_stage(
+                python_path.as_deref(),
+                &sidecars_dir,
+                &ctx,
+                options,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+            ),
+            run_quark_stage(
+                python_path.as_deref(),
+                &sidecars_dir,
+                &ctx,
+                options,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+            ),
+        );
+
+        stage_health.push(normalize_duration(starcy_rules_res.health, deterministic));
+        findings.extend(starcy_rules_res.findings);
+
+        stage_health.push(normalize_duration(lib_fp_res.health, deterministic));
+        sbom.extend(lib_fp_res.components);
+
+        stage_health.push(normalize_duration(dex_meta_res.health, deterministic));
+        findings.extend(dex_meta_res.findings);
+
+        stage_health.push(normalize_duration(semgrep_res.health, deterministic));
+        findings.extend(semgrep_res.findings);
+
+        stage_health.push(normalize_duration(syft_res.health, deterministic));
+        sbom.extend(syft_res.components);
+
+        stage_health.push(normalize_duration(osv_res.health, deterministic));
+        findings.extend(osv_res.findings);
+
+        stage_health.push(normalize_duration(androguard_res.health, deterministic));
+        findings.extend(androguard_res.findings);
+        call_graph.extend(androguard_res.call_graph);
+        sbom.extend(androguard_res.libraries);
+
+        stage_health.push(normalize_duration(lief_res.health, deterministic));
+        findings.extend(lief_res.findings);
+        if let Some(lib_info) = lief_res.native_lib {
+            native_libs.push(lib_info);
+        }
+
+        stage_health.push(normalize_duration(quark_res.health, deterministic));
+        findings.extend(quark_res.findings);
+        behavior_chains.extend(quark_res.behavior_chains);
+    } else {
+        for stage in [
+            "starcy-rules",
+            "lib_fingerprint",
+            "dex_meta",
+            "semgrep",
+            "syft",
+            "osv-scanner",
+            "androguard",
+            "lief",
+            "quark",
+        ] {
+            stage_health.push(skipped_health(stage, "excluded by --only filter"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Canonical deterministic ordering
     // -----------------------------------------------------------------------
     canonicalize_metadata(&mut ctx.metadata);
     canonicalize_packers(&mut packers);
     canonicalize_native_libs(&mut native_libs);
+    let sbom = merge_components(sbom);
     canonicalize_secrets(&mut secrets);
     canonicalize_endpoints(&mut endpoints);
+    canonicalize_behavior_chains(&mut behavior_chains);
+    canonicalize_call_graph(&mut call_graph);
     sort_findings(&mut findings);
     sort_stage_health(&mut stage_health);
 
@@ -457,12 +603,12 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         findings,
         stage_health,
         native_libs,
-        sbom: Vec::new(),
+        sbom,
         endpoints,
         secrets,
-        behavior_chains: Vec::new(),
+        behavior_chains,
         taint_paths: Vec::new(),
-        call_graph: Vec::new(),
+        call_graph,
         score: ScoreBreakdown::default(),
         masvs: Vec::new(),
         dynamic_hints: None,
@@ -479,6 +625,32 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         report,
         report_path,
     })
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn empty_sidecar_message(id: &str, exit_code: Option<i32>, stderr: &str) -> String {
+    let err_detail = stderr.trim();
+    if !err_detail.is_empty() {
+        let truncated: String = err_detail.chars().take(240).collect();
+        match exit_code {
+            Some(code) => format!("{id} worker exited with {code} and empty stdout: {truncated}"),
+            None => format!("{id} worker produced empty stdout: {truncated}"),
+        }
+    } else {
+        match exit_code {
+            Some(code) => format!("{id} worker exited with {code} and empty stdout"),
+            None => format!("empty output from {id} worker"),
+        }
+    }
 }
 
 fn normalize_duration(mut health: StageHealth, deterministic: bool) -> StageHealth {
@@ -555,6 +727,35 @@ fn canonicalize_endpoints(endpoints: &mut Vec<NetworkEndpoint>) {
     endpoints.dedup_by(|a, b| {
         a.url == b.url && a.file == b.file && a.line == b.line && a.source == b.source
     });
+}
+
+fn canonicalize_behavior_chains(chains: &mut Vec<BehaviorChain>) {
+    chains.sort_by(|a, b| {
+        a.crime
+            .cmp(&b.crime)
+            .then_with(|| a.confidence.cmp(&b.confidence))
+            .then_with(|| a.score.cmp(&b.score))
+            .then_with(|| a.permissions.cmp(&b.permissions))
+            .then_with(|| a.api_calls.cmp(&b.api_calls))
+            .then_with(|| a.locations.cmp(&b.locations))
+    });
+    chains.dedup_by(|a, b| {
+        a.crime == b.crime
+            && a.confidence == b.confidence
+            && a.score == b.score
+            && a.permissions == b.permissions
+            && a.api_calls == b.api_calls
+            && a.locations == b.locations
+    });
+}
+
+fn canonicalize_call_graph(edges: &mut Vec<CallEdge>) {
+    edges.sort_by(|a, b| {
+        a.caller
+            .cmp(&b.caller)
+            .then_with(|| a.callee.cmp(&b.callee))
+    });
+    edges.dedup_by(|a, b| a.caller == b.caller && a.callee == b.callee);
 }
 
 #[derive(Debug, Clone)]
@@ -1614,6 +1815,940 @@ async fn run_native_secrets_stage(
             secrets: Vec::new(),
             endpoints: Vec::new(),
             findings: Vec::new(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3b helpers: starcy-rules, lib_fingerprint, dex_meta, semgrep, syft,
+//                   osv-scanner, androguard, lief, quark
+// ---------------------------------------------------------------------------
+
+async fn acquire_heavy_permits(
+    semaphore: &Semaphore,
+    effective_threads: usize,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    let count = if effective_threads >= 2 { 2 } else { 1 };
+    semaphore.acquire_many(count).await.ok()
+}
+
+struct StarcyRulesStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+}
+
+async fn run_starcy_rules_stage(
+    scan_dirs: &[ScanDir],
+    options: &ScanOptions,
+) -> StarcyRulesStageResult {
+    const ID: &str = "starcy-rules";
+    if options.is_tool_skipped(ID) {
+        return StarcyRulesStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    if scan_dirs.is_empty() {
+        return StarcyRulesStageResult {
+            health: skipped_health(ID, "no directories available to scan"),
+            findings: Vec::new(),
+        };
+    }
+
+    let rules_dir = options
+        .config
+        .starcy_rules_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_STARCY_RULES_DIR));
+    let dirs = scan_dirs.to_vec();
+    let t0 = Instant::now();
+
+    let join_res = tokio::task::spawn_blocking(move || {
+        let engine = RulesEngine::from_dir(&rules_dir)?;
+        let count = engine.rule_count();
+        if count == 0 {
+            return Ok::<_, starcy_native::NativeError>((0usize, Vec::new()));
+        }
+        let mut all_findings = Vec::new();
+        for dir in &dirs {
+            let mut f = engine.scan_dir(&dir.target, &dir.base)?;
+            all_findings.append(&mut f);
+        }
+        Ok((count, all_findings))
+    })
+    .await;
+
+    let ms = t0.elapsed().as_millis() as u64;
+    match join_res {
+        Ok(Ok((0, _))) => StarcyRulesStageResult {
+            health: degraded_health(
+                ID,
+                "native Starcy rules directory missing or empty",
+                Some("starcy rules list".to_string()),
+                ms,
+            ),
+            findings: Vec::new(),
+        },
+        Ok(Ok((rule_count, findings))) => StarcyRulesStageResult {
+            health: ok_health(
+                ID,
+                format!(
+                    "scanned with {rule_count} rule(s), {} match(es)",
+                    findings.len()
+                ),
+                ms,
+                false,
+            ),
+            findings,
+        },
+        Ok(Err(err)) => StarcyRulesStageResult {
+            health: degraded_health(ID, format!("starcy-rules scan failed: {err}"), None, ms),
+            findings: Vec::new(),
+        },
+        Err(err) => StarcyRulesStageResult {
+            health: degraded_health(ID, format!("starcy-rules task failed: {err}"), None, ms),
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct LibFingerprintStageResult {
+    health: StageHealth,
+    components: Vec<SbomComponent>,
+}
+
+async fn run_lib_fingerprint_stage(
+    ctx: &AppContext,
+    options: &ScanOptions,
+) -> LibFingerprintStageResult {
+    const ID: &str = "lib_fingerprint";
+    if options.is_tool_skipped(ID) {
+        return LibFingerprintStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            components: Vec::new(),
+        };
+    }
+
+    let Some(ext_dir) = ctx.extracted_dir.clone() else {
+        return LibFingerprintStageResult {
+            health: skipped_health(ID, "no extracted directory available"),
+            components: Vec::new(),
+        };
+    };
+
+    let t0 = Instant::now();
+    let join_res = tokio::task::spawn_blocking(move || fingerprint_dir(&ext_dir)).await;
+    let ms = t0.elapsed().as_millis() as u64;
+
+    match join_res {
+        Ok(Ok(components)) => LibFingerprintStageResult {
+            health: ok_health(
+                ID,
+                format!("fingerprinted {} library component(s)", components.len()),
+                ms,
+                false,
+            ),
+            components,
+        },
+        Ok(Err(err)) => LibFingerprintStageResult {
+            health: degraded_health(
+                ID,
+                format!("library fingerprinting failed: {err}"),
+                None,
+                ms,
+            ),
+            components: Vec::new(),
+        },
+        Err(err) => LibFingerprintStageResult {
+            health: degraded_health(
+                ID,
+                format!("library fingerprinting task failed: {err}"),
+                None,
+                ms,
+            ),
+            components: Vec::new(),
+        },
+    }
+}
+
+struct DexMetaStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+}
+
+async fn run_dex_meta_stage(
+    ctx: &AppContext,
+    declared_permissions: Vec<String>,
+    options: &ScanOptions,
+) -> DexMetaStageResult {
+    const ID: &str = "dex_meta";
+    if options.is_tool_skipped(ID) {
+        return DexMetaStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(ext_dir) = ctx.extracted_dir.clone() else {
+        return DexMetaStageResult {
+            health: skipped_health(ID, "no extracted directory available"),
+            findings: Vec::new(),
+        };
+    };
+
+    let has_dex = ctx
+        .inventory
+        .iter()
+        .any(|e| e.path.to_ascii_lowercase().ends_with(".dex"));
+    if !has_dex {
+        return DexMetaStageResult {
+            health: skipped_health(ID, "no .dex files found in artifact"),
+            findings: Vec::new(),
+        };
+    }
+
+    let t0 = Instant::now();
+    let join_res = tokio::task::spawn_blocking(move || {
+        let mut meta = parse_dex_dir(&ext_dir)?;
+        meta.unused_permissions = compute_unused_permissions(&declared_permissions, &meta);
+        Ok::<_, starcy_native::NativeError>(meta)
+    })
+    .await;
+    let ms = t0.elapsed().as_millis() as u64;
+
+    match join_res {
+        Ok(Ok(mut meta)) => {
+            meta.unused_permissions.sort();
+            meta.unused_permissions.dedup();
+            let findings: Vec<Finding> = meta
+                .unused_permissions
+                .iter()
+                .map(|perm| {
+                    let rule_id = "dex_meta.unused-permission".to_string();
+                    let id = compute_finding_id(&rule_id, MANIFEST_FILENAME, None, perm);
+                    Finding {
+                        id,
+                        rule_id,
+                        title: format!("Unused declared permission: {perm}"),
+                        category: Category::Privacy,
+                        severity: Severity::Info,
+                        confidence: Confidence::Low,
+                        summary: format!(
+                            "Permission {perm} is declared in {MANIFEST_FILENAME} but no matching API reference was observed in DEX bytecode."
+                        ),
+                        impact: "Declared permissions without observed call sites may indicate over-privileged manifest configuration.".into(),
+                        evidence: vec![Evidence {
+                            file: MANIFEST_FILENAME.into(),
+                            line_range: None,
+                            snippet: format!("<uses-permission android:name=\"{perm}\" />"),
+                            tool: ID.to_string(),
+                            jadx_link: None,
+                            symbol: Some(perm.clone()),
+                        }],
+                        remediation: Remediation {
+                            summary: format!(
+                                "Verify whether {perm} is used via reflection, native code, or dynamically loaded components; otherwise remove it from {MANIFEST_FILENAME}."
+                            ),
+                            severity_justification:
+                                "Heuristic DEX cross-referencing alone cannot rule out reflective or native usage, so this is informational."
+                                    .into(),
+                            code_fix: None,
+                            effort: "low".into(),
+                            references: Vec::new(),
+                        },
+                        standards: Standards {
+                            masvs: vec!["MASVS-PRIVACY-1".into()],
+                            mastg: Vec::new(),
+                            cwe: vec!["CWE-250".into()],
+                            cvss_score: None,
+                            cvss_vector: None,
+                        },
+                        cves: Vec::new(),
+                        reachability: Reachability::default(),
+                        sources: vec![ID.to_string()],
+                        tags: vec!["permissions".into(), "dex_meta".into()],
+                        occurrences: Vec::new(),
+                    }
+                })
+                .collect();
+            DexMetaStageResult {
+                health: ok_health(
+                    ID,
+                    format!(
+                        "parsed {} classes, {} API categories, {} unused permission(s)",
+                        meta.class_count,
+                        meta.api_references.len(),
+                        meta.unused_permissions.len()
+                    ),
+                    ms,
+                    false,
+                ),
+                findings,
+            }
+        }
+        Ok(Err(err)) => DexMetaStageResult {
+            health: degraded_health(ID, format!("DEX metadata scan failed: {err}"), None, ms),
+            findings: Vec::new(),
+        },
+        Err(err) => DexMetaStageResult {
+            health: degraded_health(ID, format!("DEX metadata task failed: {err}"), None, ms),
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct SemgrepStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+}
+
+async fn run_semgrep_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> SemgrepStageResult {
+    const ID: &str = "semgrep";
+    if options.is_tool_skipped(ID) {
+        return SemgrepStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return SemgrepStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    };
+
+    let path = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            return SemgrepStageResult {
+                health: degraded_health(ID, err.to_string(), install_hint(tm, ID), 0),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let mut adapter = SemgrepAdapter::new(path).with_timeout(timeout);
+    let semgrep_rules_dir = options
+        .config
+        .semgrep_rules_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_SEMGREP_RULES_DIR));
+    if semgrep_rules_dir.is_dir() {
+        adapter = adapter.with_config(semgrep_rules_dir);
+    }
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(ctx) {
+        return SemgrepStageResult {
+            health: skipped_health(ID, "no extracted or decompiled directory available"),
+            findings: Vec::new(),
+        };
+    }
+
+    // Heavy tool: acquire 2 permits when threads >= 2 without double-acquiring inside adapter.
+    let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let mut health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => match parse_semgrep(&raw.stdout) {
+            Ok(results) => {
+                let findings = normalize_semgrep(&results, ID);
+                SemgrepStageResult { health, findings }
+            }
+            Err(err) => {
+                health.status = StageStatus::Degraded;
+                health.message = if health.message.is_empty() {
+                    format!("failed to parse {ID} output: {err}")
+                } else {
+                    format!("{}; failed to parse {ID} output: {err}", health.message)
+                };
+                SemgrepStageResult {
+                    health,
+                    findings: Vec::new(),
+                }
+            }
+        },
+        Err(_) => SemgrepStageResult {
+            health,
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct SyftStageResult {
+    health: StageHealth,
+    components: Vec<SbomComponent>,
+}
+
+async fn run_syft_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> SyftStageResult {
+    const ID: &str = "syft";
+    if options.is_tool_skipped(ID) {
+        return SyftStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            components: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return SyftStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            components: Vec::new(),
+        };
+    };
+
+    let path = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            return SyftStageResult {
+                health: degraded_health(ID, err.to_string(), install_hint(tm, ID), 0),
+                components: Vec::new(),
+            };
+        }
+    };
+
+    let mut adapter = SyftAdapter::new(path).with_timeout(timeout);
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(ctx) {
+        return SyftStageResult {
+            health: skipped_health(ID, "no target available for syft"),
+            components: Vec::new(),
+        };
+    }
+
+    let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let mut health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => match parse_syft_cyclonedx(&raw.stdout) {
+            Ok(components) => SyftStageResult { health, components },
+            Err(err) => {
+                health.status = StageStatus::Degraded;
+                health.message = if health.message.is_empty() {
+                    format!("failed to parse {ID} output: {err}")
+                } else {
+                    format!("{}; failed to parse {ID} output: {err}", health.message)
+                };
+                SyftStageResult {
+                    health,
+                    components: Vec::new(),
+                }
+            }
+        },
+        Err(_) => SyftStageResult {
+            health,
+            components: Vec::new(),
+        },
+    }
+}
+
+struct OsvScannerStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+}
+
+async fn run_osv_scanner_stage(
+    tm: Option<&ToolManager>,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+    fetched_at: DateTime<Utc>,
+) -> OsvScannerStageResult {
+    const ID: &str = "osv-scanner";
+    if options.is_tool_skipped(ID) || options.is_tool_skipped("osv_scanner") {
+        return OsvScannerStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+        };
+    }
+    if options.offline {
+        return OsvScannerStageResult {
+            health: skipped_health(ID, "skipped in --offline mode"),
+            findings: Vec::new(),
+        };
+    }
+
+    let Some(tm) = tm else {
+        return OsvScannerStageResult {
+            health: degraded_health(
+                ID,
+                "tool manager unavailable",
+                Some(format!("starcy tools install {ID}")),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    };
+
+    let path = match tm.locate(ID) {
+        Ok(p) => p,
+        Err(err) => {
+            debug!(tool = ID, error = %err, "tool unavailable; degrading");
+            return OsvScannerStageResult {
+                health: degraded_health(ID, err.to_string(), install_hint(tm, ID), 0),
+                findings: Vec::new(),
+            };
+        }
+    };
+
+    let mut adapter = OsvScannerAdapter::new(path)
+        .with_timeout(timeout)
+        .with_semaphore(Arc::clone(semaphore));
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(ctx) {
+        return OsvScannerStageResult {
+            health: skipped_health(ID, "no target available for osv-scanner"),
+            findings: Vec::new(),
+        };
+    }
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(ctx, &tool_wd).await;
+    let hint = install_hint(tm, ID);
+    let mut health = health_from_result(ID, &res, hint.as_deref());
+    match res {
+        Ok(raw) => match parse_osv_scanner(&raw.stdout) {
+            Ok(advisories) => {
+                let findings = normalize_osv_scanner(&advisories, ID, fetched_at);
+                OsvScannerStageResult { health, findings }
+            }
+            Err(err) => {
+                health.status = StageStatus::Degraded;
+                health.message = if health.message.is_empty() {
+                    format!("failed to parse {ID} output: {err}")
+                } else {
+                    format!("{}; failed to parse {ID} output: {err}", health.message)
+                };
+                OsvScannerStageResult {
+                    health,
+                    findings: Vec::new(),
+                }
+            }
+        },
+        Err(_) => OsvScannerStageResult {
+            health,
+            findings: Vec::new(),
+        },
+    }
+}
+
+struct AndroguardStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+    call_graph: Vec<CallEdge>,
+    libraries: Vec<SbomComponent>,
+}
+
+async fn run_androguard_stage(
+    python_path: Option<&Path>,
+    sidecars_dir: &Path,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> AndroguardStageResult {
+    const ID: &str = "androguard";
+    if options.is_tool_skipped(ID) {
+        return AndroguardStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        };
+    }
+
+    let Some(python) = python_path else {
+        return AndroguardStageResult {
+            health: degraded_health(
+                ID,
+                "Python 3.10+ not available for androguard sidecar",
+                Some("Install Python 3.10+ and `pip install androguard`".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        };
+    };
+
+    let script = absolutize_path(&sidecars_dir.join("androguard_worker.py"));
+    if !script.is_file() {
+        return AndroguardStageResult {
+            health: degraded_health(
+                ID,
+                format!("sidecar script not found: {}", script.display()),
+                Some("Ensure sidecars/python/androguard_worker.py exists".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        };
+    }
+
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    let mut adapter = AndroguardAdapter::new(python.to_path_buf(), script).with_timeout(timeout);
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(&abs_ctx) {
+        return AndroguardStageResult {
+            health: skipped_health(ID, format!("not applicable for {:?}", abs_ctx.format)),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        };
+    }
+
+    let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
+    match res {
+        Ok(raw) if raw.stdout.trim().is_empty() => AndroguardStageResult {
+            health: degraded_health(
+                ID,
+                empty_sidecar_message(ID, raw.exit_code, &raw.stderr),
+                Some("pip install androguard".to_string()),
+                raw.duration_ms,
+            ),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        },
+        Ok(raw) => match parse_androguard(&raw.stdout) {
+            Ok(parsed) => {
+                let health = androguard_health(&parsed, raw.duration_ms, raw.cache_hit);
+                let findings = normalize_androguard(&parsed, ID);
+                let (call_graph, libraries) = match parsed {
+                    AndroguardResult::Ok(data) => (data.call_graph, data.libraries),
+                    _ => (Vec::new(), Vec::new()),
+                };
+                AndroguardStageResult {
+                    health,
+                    findings,
+                    call_graph,
+                    libraries,
+                }
+            }
+            Err(err) => AndroguardStageResult {
+                health: degraded_health(
+                    ID,
+                    format!("failed to parse {ID} output: {err}"),
+                    Some("pip install androguard".to_string()),
+                    raw.duration_ms,
+                ),
+                findings: Vec::new(),
+                call_graph: Vec::new(),
+                libraries: Vec::new(),
+            },
+        },
+        Err(err) => AndroguardStageResult {
+            health: degraded_health(
+                ID,
+                err.to_string(),
+                Some("pip install androguard".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            call_graph: Vec::new(),
+            libraries: Vec::new(),
+        },
+    }
+}
+
+struct LiefStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+    native_lib: Option<NativeLibInfo>,
+}
+
+async fn run_lief_stage(
+    python_path: Option<&Path>,
+    sidecars_dir: &Path,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> LiefStageResult {
+    const ID: &str = "lief";
+    if options.is_tool_skipped(ID) {
+        return LiefStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+            native_lib: None,
+        };
+    }
+
+    let Some(python) = python_path else {
+        return LiefStageResult {
+            health: degraded_health(
+                ID,
+                "Python 3.10+ not available for lief sidecar",
+                Some("Install Python 3.10+ and `pip install lief`".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            native_lib: None,
+        };
+    };
+
+    let script = absolutize_path(&sidecars_dir.join("lief_worker.py"));
+    if !script.is_file() {
+        return LiefStageResult {
+            health: degraded_health(
+                ID,
+                format!("sidecar script not found: {}", script.display()),
+                Some("Ensure sidecars/python/lief_worker.py exists".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            native_lib: None,
+        };
+    }
+
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    let mut adapter = LiefAdapter::new(python.to_path_buf(), script)
+        .with_timeout(timeout)
+        .with_semaphore(Arc::clone(semaphore));
+    if let Some(ext_dir) = &ctx.extracted_dir {
+        let target = ctx
+            .inventory
+            .iter()
+            .find(|e| e.path.to_ascii_lowercase().ends_with(".so"))
+            .or_else(|| {
+                ctx.inventory
+                    .iter()
+                    .find(|e| e.path.to_ascii_lowercase().ends_with(".dex"))
+            })
+            .map(|e| ext_dir.join(&e.path))
+            .filter(|p| p.is_file())
+            .map(|p| absolutize_path(&p));
+        if let Some(t) = target {
+            adapter = adapter.with_target(t);
+        }
+    }
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(&abs_ctx) {
+        return LiefStageResult {
+            health: skipped_health(ID, "no target available for lief"),
+            findings: Vec::new(),
+            native_lib: None,
+        };
+    }
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
+    match res {
+        Ok(raw) if raw.stdout.trim().is_empty() => LiefStageResult {
+            health: degraded_health(
+                ID,
+                empty_sidecar_message(ID, raw.exit_code, &raw.stderr),
+                Some("pip install lief".to_string()),
+                raw.duration_ms,
+            ),
+            findings: Vec::new(),
+            native_lib: None,
+        },
+        Ok(raw) => match parse_lief(&raw.stdout) {
+            Ok(parsed) => {
+                let health = lief_health(&parsed, raw.duration_ms, raw.cache_hit);
+                let findings = normalize_lief(&parsed, ID);
+                let native_lib = match &parsed {
+                    LiefResult::Ok(meta) => lief_to_native_lib_info(meta),
+                    _ => None,
+                };
+                LiefStageResult {
+                    health,
+                    findings,
+                    native_lib,
+                }
+            }
+            Err(err) => LiefStageResult {
+                health: degraded_health(
+                    ID,
+                    format!("failed to parse {ID} output: {err}"),
+                    Some("pip install lief".to_string()),
+                    raw.duration_ms,
+                ),
+                findings: Vec::new(),
+                native_lib: None,
+            },
+        },
+        Err(err) => LiefStageResult {
+            health: degraded_health(ID, err.to_string(), Some("pip install lief".to_string()), 0),
+            findings: Vec::new(),
+            native_lib: None,
+        },
+    }
+}
+
+struct QuarkStageResult {
+    health: StageHealth,
+    findings: Vec<Finding>,
+    behavior_chains: Vec<BehaviorChain>,
+}
+
+async fn run_quark_stage(
+    python_path: Option<&Path>,
+    sidecars_dir: &Path,
+    ctx: &AppContext,
+    options: &ScanOptions,
+    semaphore: &Arc<Semaphore>,
+    cache: Option<&DiskCache>,
+    timeout: std::time::Duration,
+) -> QuarkStageResult {
+    const ID: &str = "quark";
+    if options.is_tool_skipped(ID) {
+        return QuarkStageResult {
+            health: skipped_health(ID, "skipped via --skip flag"),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+        };
+    }
+
+    let Some(python) = python_path else {
+        return QuarkStageResult {
+            health: degraded_health(
+                ID,
+                "Python 3.10+ not available for quark sidecar",
+                Some("Install Python 3.10+ and `pip install quark-engine`".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+        };
+    };
+
+    let script = absolutize_path(&sidecars_dir.join("quark_worker.py"));
+    if !script.is_file() {
+        return QuarkStageResult {
+            health: degraded_health(
+                ID,
+                format!("sidecar script not found: {}", script.display()),
+                Some("Ensure sidecars/python/quark_worker.py exists".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+        };
+    }
+
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    let mut adapter = QuarkAdapter::new(python.to_path_buf(), script).with_timeout(timeout);
+    if let Some(c) = cache {
+        adapter = adapter.with_cache(c.clone());
+    }
+    if !adapter.applies(&abs_ctx) {
+        return QuarkStageResult {
+            health: skipped_health(ID, format!("not applicable for {:?}", abs_ctx.format)),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+        };
+    }
+
+    let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
+
+    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let _ = std::fs::create_dir_all(&tool_wd.root);
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
+    match res {
+        Ok(raw) if raw.stdout.trim().is_empty() => QuarkStageResult {
+            health: degraded_health(
+                ID,
+                empty_sidecar_message(ID, raw.exit_code, &raw.stderr),
+                Some("pip install quark-engine".to_string()),
+                raw.duration_ms,
+            ),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+        },
+        Ok(raw) => match parse_quark(&raw.stdout) {
+            Ok(parsed) => {
+                let health = quark_health(&parsed, raw.duration_ms, raw.cache_hit);
+                let findings = normalize_quark(&parsed, ID);
+                let behavior_chains = match parsed {
+                    QuarkResult::Ok(chains) => chains,
+                    _ => Vec::new(),
+                };
+                QuarkStageResult {
+                    health,
+                    findings,
+                    behavior_chains,
+                }
+            }
+            Err(err) => QuarkStageResult {
+                health: degraded_health(
+                    ID,
+                    format!("failed to parse {ID} output: {err}"),
+                    Some("pip install quark-engine".to_string()),
+                    raw.duration_ms,
+                ),
+                findings: Vec::new(),
+                behavior_chains: Vec::new(),
+            },
+        },
+        Err(err) => QuarkStageResult {
+            health: degraded_health(
+                ID,
+                err.to_string(),
+                Some("pip install quark-engine".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
         },
     }
 }

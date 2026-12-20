@@ -1,16 +1,24 @@
 ﻿//! Pure-Rust Stage 0 intake, Stage 1 manifest parsing, framework detection,
-//! Stage 3a ELF `checksec`, and in-process YARA-X scanning.
+//! Stage 3a ELF `checksec`, in-process YARA-X scanning, native YAML rule
+//! engine, library fingerprinting, and DEX metadata inspection.
 
 pub mod checksec;
+pub mod dex_meta;
 pub mod error;
 pub mod framework;
 pub mod intake;
+pub mod lib_fingerprint;
 pub mod manifest;
+pub mod rules_engine;
 pub mod yara_scan;
 
 pub use checksec::{
     analyze_elf_bytes, analyze_elf_file, compute_checksec, extract_embedded_versions, ElfAnalysis,
     EmbeddedLibVersion, CHECKSEC_TOOL_NAME,
+};
+pub use dex_meta::{
+    compute_unused_permissions, descriptor_to_dotted, is_dex_magic, parse_dex_bytes, parse_dex_dir,
+    parse_dex_file, DexMetadata,
 };
 pub use error::NativeError;
 pub use framework::{
@@ -22,7 +30,16 @@ pub use intake::{
     sanitize_zip_entry_path, IntakeLimits, IntakeResult, DEFAULT_MAX_COMPRESSION_RATIO,
     DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_FILE_COUNT, DEFAULT_MAX_TOTAL_BYTES, STREAM_BUFFER_SIZE,
 };
+pub use lib_fingerprint::{
+    fingerprint_apk_zip, fingerprint_dir, fingerprint_metadata_entry, fingerprint_package_prefixes,
+    merge_components,
+};
 pub use manifest::{is_axml, parse_manifest_bytes, parse_manifest_file, ParsedManifest};
+pub use rules_engine::{
+    detect_language_from_path, scan_dir_with_native_rules, test_rules_fixtures, FixtureReport,
+    FixtureResult, RuleSummary, RulesEngine, StarcyRule, DEFAULT_MAX_RULE_FILE_BYTES,
+    STARCY_RULES_TOOL_NAME,
+};
 pub use yara_scan::{
     scan_dir_with_rules, YaraMatch, YaraScanner, DEFAULT_MAX_SCAN_FILE_BYTES, YARA_TOOL_NAME,
 };

@@ -1,0 +1,1 @@
+class A implements X509TrustManager { X509TrustManager defaultTrustManager; public void checkServerTrusted(X509Certificate[] c, String a) throws CertificateException { defaultTrustManager.checkServerTrusted(c, a); } }

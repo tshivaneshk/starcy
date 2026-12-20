@@ -88,4 +88,20 @@ pub enum NativeError {
     /// YARA scan failure.
     #[error("YARA scan error at {path}: {message}")]
     YaraScan { path: PathBuf, message: String },
+
+    /// Native YAML rule parsing failure.
+    #[error("rule parse error at {path}: {message}")]
+    RuleParse { path: PathBuf, message: String },
+
+    /// Native rule regex compilation failure.
+    #[error("invalid regex in rule '{rule_id}' ({pattern}): {message}")]
+    RuleRegex {
+        rule_id: String,
+        pattern: String,
+        message: String,
+    },
+
+    /// Pure-Rust DEX header or table parsing failure.
+    #[error("invalid DEX binary: {0}")]
+    DexParse(String),
 }

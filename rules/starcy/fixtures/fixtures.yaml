@@ -1,0 +1,73 @@
+fixtures:
+  - rule_id: android-exported-component-no-permission
+    positive: android-exported-component-no-permission.pos.xml
+    negative: android-exported-component-no-permission.neg.xml
+  - rule_id: android-webview-javascript-enabled
+    positive: android-webview-javascript-enabled.pos.java
+    negative: android-webview-javascript-enabled.neg.java
+  - rule_id: android-webview-add-javascript-interface
+    positive: android-webview-add-javascript-interface.pos.java
+    negative: android-webview-add-javascript-interface.neg.java
+  - rule_id: android-webview-file-access-from-file-urls
+    positive: android-webview-file-access-from-file-urls.pos.java
+    negative: android-webview-file-access-from-file-urls.neg.java
+  - rule_id: android-webview-ssl-error-proceed
+    positive: android-webview-ssl-error-proceed.pos.java
+    negative: android-webview-ssl-error-proceed.neg.java
+  - rule_id: android-weak-crypto-cipher
+    positive: android-weak-crypto-cipher.pos.java
+    negative: android-weak-crypto-cipher.neg.java
+  - rule_id: android-weak-crypto-hash
+    positive: android-weak-crypto-hash.pos.java
+    negative: android-weak-crypto-hash.neg.java
+  - rule_id: android-crypto-aes-ecb
+    positive: android-crypto-aes-ecb.pos.java
+    negative: android-crypto-aes-ecb.neg.java
+  - rule_id: android-crypto-static-iv
+    positive: android-crypto-static-iv.pos.java
+    negative: android-crypto-static-iv.neg.java
+  - rule_id: android-crypto-hardcoded-key
+    positive: android-crypto-hardcoded-key.pos.java
+    negative: android-crypto-hardcoded-key.neg.java
+  - rule_id: android-insecure-random
+    positive: android-insecure-random.pos.java
+    negative: android-insecure-random.neg.java
+  - rule_id: android-cleartext-http-url
+    positive: android-cleartext-http-url.pos.java
+    negative: android-cleartext-http-url.neg.java
+  - rule_id: android-cleartext-traffic-manifest
+    positive: android-cleartext-traffic-manifest.pos.xml
+    negative: android-cleartext-traffic-manifest.neg.xml
+  - rule_id: android-trust-all-trustmanager
+    positive: android-trust-all-trustmanager.pos.java
+    negative: android-trust-all-trustmanager.neg.java
+  - rule_id: android-disabled-hostname-verifier
+    positive: android-disabled-hostname-verifier.pos.java
+    negative: android-disabled-hostname-verifier.neg.java
+  - rule_id: android-storage-world-readable-writable
+    positive: android-storage-world-readable-writable.pos.java
+    negative: android-storage-world-readable-writable.neg.java
+  - rule_id: android-storage-external-storage
+    positive: android-storage-external-storage.pos.java
+    negative: android-storage-external-storage.neg.java
+  - rule_id: android-content-provider-sqli
+    positive: android-content-provider-sqli.pos.java
+    negative: android-content-provider-sqli.neg.java
+  - rule_id: android-content-provider-path-traversal
+    positive: android-content-provider-path-traversal.pos.java
+    negative: android-content-provider-path-traversal.neg.java
+  - rule_id: android-intent-redirection
+    positive: android-intent-redirection.pos.java
+    negative: android-intent-redirection.neg.java
+  - rule_id: android-pending-intent-mutable
+    positive: android-pending-intent-mutable.pos.java
+    negative: android-pending-intent-mutable.neg.java
+  - rule_id: android-manifest-allow-backup
+    positive: android-manifest-allow-backup.pos.xml
+    negative: android-manifest-allow-backup.neg.xml
+  - rule_id: android-manifest-debuggable
+    positive: android-manifest-debuggable.pos.xml
+    negative: android-manifest-debuggable.neg.xml
+  - rule_id: android-sensitive-logging
+    positive: android-sensitive-logging.pos.java
+    negative: android-sensitive-logging.neg.java

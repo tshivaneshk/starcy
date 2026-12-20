@@ -21,6 +21,8 @@ goblin.workspace = true
 yara-x.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
+regex.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

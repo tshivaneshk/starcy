@@ -1,0 +1,1 @@
+class A { ParcelFileDescriptor f(File baseDir, Uri uri) throws Exception { File t = new File(baseDir, uri.getLastPathSegment()).getCanonicalFile(); return ParcelFileDescriptor.open(t, ParcelFileDescriptor.MODE_READ_ONLY); } }
