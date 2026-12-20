@@ -3,7 +3,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -381,7 +381,7 @@ fn collect_source_tree(root: &Path, dir: &Path, out: &mut Vec<String>, limit: us
 }
 
 async fn handle_tree(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authorize_request(&state, &headers) {
+    if let Err(resp) = authorize_request(&headers, &state) {
         return resp;
     }
     let jadx_dir = state.scan_dir.join("jadx");
@@ -407,7 +407,7 @@ async fn handle_tree(State(state): State<AppState>, headers: HeaderMap) -> Respo
 }
 
 async fn handle_browse(State(state): State<AppState>) -> Response {
-    let token = &state.session_token;
+    let token = &state.token;
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
