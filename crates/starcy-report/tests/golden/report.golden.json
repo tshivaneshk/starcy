@@ -1,0 +1,367 @@
+{
+  "behavior_chains": [],
+  "call_graph": [],
+  "endpoints": [],
+  "findings": [
+    {
+      "category": "components",
+      "confidence": "confirmed",
+      "cves": [],
+      "evidence": [
+        {
+          "file": "sources\\com\\example\\app\\WebActivity.java",
+          "line_range": {
+            "end": 90,
+            "start": 88
+          },
+          "snippet": "webView.addJavascriptInterface(new Bridge(), \"NativeBridge\");",
+          "symbol": "com.example.app.WebActivity",
+          "tool": "tree-sitter"
+        }
+      ],
+      "id": "f-web-002",
+      "impact": "Untrusted pages may invoke privileged app methods.",
+      "occurrences": [],
+      "reachability": {
+        "example_path": [],
+        "level": "potentially_reachable"
+      },
+      "remediation": {
+        "effort": "medium",
+        "references": [
+          "https://developer.android.com/privacy-and-security/risks/insecure-webview-native-bridges"
+        ],
+        "severity_justification": "Exposed JS bridge on reachable activity.",
+        "summary": "Restrict WebView navigation and validate origins."
+      },
+      "rule_id": "webview.js_interface",
+      "severity": "critical",
+      "sources": [
+        "tree-sitter"
+      ],
+      "standards": {
+        "cvss_score": 9.100000381469727,
+        "cwe": [
+          "CWE-749"
+        ],
+        "mastg": [
+          "MASTG-TEST-0032"
+        ],
+        "masvs": [
+          "MASVS-PLATFORM-2"
+        ]
+      },
+      "summary": "addJavascriptInterface exposes native methods to loaded web content.",
+      "tags": [
+        "js_bridge",
+        "webview"
+      ],
+      "title": "WebView exposes JavaScript bridge 'NativeBridge'"
+    },
+    {
+      "category": "crypto",
+      "confidence": "high",
+      "cves": [],
+      "evidence": [
+        {
+          "file": "sources/com/example/app/CryptoHelper.java",
+          "jadx_link": "jadx://com.example.app.CryptoHelper:42",
+          "line_range": {
+            "end": 44,
+            "start": 42
+          },
+          "snippet": "Cipher.getInstance(\"AES/ECB/PKCS5Padding\")",
+          "symbol": "javax.crypto.Cipher.getInstance",
+          "tool": "semgrep"
+        }
+      ],
+      "id": "f-crypto-001",
+      "impact": "An attacker observing ciphertext blocks can infer repeated plaintext.",
+      "occurrences": [],
+      "reachability": {
+        "example_path": [
+          "MainActivity.onCreate",
+          "CryptoHelper.encrypt"
+        ],
+        "level": "reachable"
+      },
+      "remediation": {
+        "code_fix": {
+          "after": "Cipher.getInstance(\"AES/GCM/NoPadding\")",
+          "before": "Cipher.getInstance(\"AES/ECB/PKCS5Padding\")",
+          "language": "java"
+        },
+        "effort": "low",
+        "references": [
+          "https://cwe.mitre.org/data/definitions/327.html",
+          "https://mas.owasp.org/MASTG/"
+        ],
+        "severity_justification": "Weak cipher mode weakens confidentiality.",
+        "summary": "Switch to AES/GCM/NoPadding with a random 96-bit IV."
+      },
+      "rule_id": "crypto.ecb_mode",
+      "severity": "high",
+      "sources": [
+        "jadx",
+        "semgrep"
+      ],
+      "standards": {
+        "cvss_score": 7.400000095367432,
+        "cwe": [
+          "CWE-327"
+        ],
+        "mastg": [
+          "MASTG-TEST-0014"
+        ],
+        "masvs": [
+          "MASVS-CRYPTO-1"
+        ]
+      },
+      "summary": "Deterministic ECB mode leaks plaintext patterns.",
+      "tags": [
+        "cipher",
+        "crypto"
+      ],
+      "title": "AES/ECB cipher mode in com.example.app.CryptoHelper"
+    },
+    {
+      "category": "supply_chain",
+      "confidence": "high",
+      "cves": [
+        {
+          "cvss": 8.199999809265137,
+          "epss": 0.451200008392334,
+          "fetched_at": "2026-01-15T09:55:00Z",
+          "fixed_in": "1.2.4",
+          "id": "SYNTH-ADV-2026-0001",
+          "kev": true,
+          "package": "pkg:maven/com.example/netlib@1.2.3",
+          "source": "osv",
+          "urls": [
+            "https://osv.example/advisory/SYNTH-ADV-2026-0001",
+            "https://vendor.example/security/0001"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "file": "META-INF/com.example_netlib.version",
+          "line_range": {
+            "end": 1,
+            "start": 1
+          },
+          "snippet": "1.2.3",
+          "tool": "osv"
+        }
+      ],
+      "id": "f-dep-003",
+      "impact": "Known defect in bundled HTTP client library.",
+      "occurrences": [],
+      "reachability": {
+        "example_path": [
+          "ApiClient.call"
+        ],
+        "level": "reachable"
+      },
+      "remediation": {
+        "effort": "low",
+        "references": [],
+        "severity_justification": "High severity live advisory.",
+        "summary": "Upgrade com.example:netlib to 1.2.4 or later."
+      },
+      "rule_id": "supply_chain.advisory",
+      "severity": "high",
+      "sources": [
+        "osv"
+      ],
+      "standards": {
+        "cvss_score": 8.199999809265137,
+        "cwe": [
+          "CWE-1104"
+        ],
+        "mastg": [],
+        "masvs": [
+          "MASVS-CODE-3"
+        ]
+      },
+      "summary": "Advisory reported by live intel feed for bundled library.",
+      "tags": [
+        "pinning",
+        "ssl"
+      ],
+      "title": "Vulnerable dependency com.example:netlib 1.2.3"
+    }
+  ],
+  "hashes": {
+    "md5": "0123456789abcdef0123456789abcdef",
+    "sha1": "0123456789abcdef0123456789abcdef01234567",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "size_bytes": 1048576
+  },
+  "input_file": "sample.apk",
+  "masvs": [
+    {
+      "category": "CRYPTO",
+      "control_id": "MASVS-CRYPTO-1",
+      "finding_ids": [
+        "f-crypto-001"
+      ],
+      "status": "fail",
+      "title": "Use strong cryptography"
+    }
+  ],
+  "metadata": {
+    "abis": [
+      "arm64-v8a"
+    ],
+    "allow_backup": false,
+    "app_name": "Example App",
+    "application_class": "com.example.app.MyApp",
+    "compile_sdk": 34,
+    "components": [
+      {
+        "authorities": [],
+        "deep_links": [
+          {
+            "auto_verify": true,
+            "component": "com.example.app.WebActivity",
+            "host": "open",
+            "path": "/web",
+            "scheme": "myapp"
+          }
+        ],
+        "exported": true,
+        "exported_explicit": true,
+        "grant_uri_permissions": false,
+        "intent_filters": [
+          {
+            "actions": [
+              "android.intent.action.VIEW"
+            ],
+            "auto_verify": true,
+            "categories": [
+              "android.intent.category.DEFAULT"
+            ],
+            "data_hosts": [
+              "open"
+            ],
+            "data_mime_types": [],
+            "data_paths": [
+              "/web"
+            ],
+            "data_schemes": [
+              "myapp"
+            ]
+          }
+        ],
+        "kind": "activity",
+        "name": "com.example.app.WebActivity"
+      },
+      {
+        "authorities": [],
+        "deep_links": [],
+        "exported": false,
+        "exported_explicit": true,
+        "grant_uri_permissions": false,
+        "intent_filters": [],
+        "kind": "service",
+        "name": "com.example.app.InternalService"
+      }
+    ],
+    "debuggable": false,
+    "extract_native_libs": false,
+    "frameworks": [],
+    "min_sdk": 24,
+    "network_security_config": "@xml/network_security_config",
+    "package_name": "com.example.app",
+    "permissions": [],
+    "target_sdk": 34,
+    "uses_cleartext_traffic": false,
+    "version_code": 10,
+    "version_name": "1.0.0"
+  },
+  "native_libs": [
+    {
+      "abi": "arm64-v8a",
+      "arch": "AArch64",
+      "checksec": {
+        "fortify": true,
+        "nx": true,
+        "pie": true,
+        "relro": "full",
+        "rpath": false,
+        "stack_canary": true,
+        "stripped": true,
+        "textrel": false
+      },
+      "name": "libcrypto_app.so",
+      "needed": [
+        "libc.so",
+        "liblog.so"
+      ],
+      "path": "lib/arm64-v8a/libcrypto_app.so",
+      "size_bytes": 65536,
+      "soname": "libcrypto_app.so"
+    }
+  ],
+  "packers": [],
+  "sbom": [
+    {
+      "ecosystem": "maven",
+      "licenses": [
+        "MIT"
+      ],
+      "location": "META-INF/org.sample_core-util.version",
+      "name": "core-util",
+      "purl": "pkg:maven/org.sample/core-util@2.0.0",
+      "version": "2.0.0"
+    },
+    {
+      "ecosystem": "maven",
+      "licenses": [
+        "Apache-2.0"
+      ],
+      "location": "META-INF/com.example_netlib.version",
+      "name": "netlib",
+      "purl": "pkg:maven/com.example/netlib@1.2.3",
+      "version": "1.2.3"
+    }
+  ],
+  "scan_finished_at": "2026-01-15T10:00:12Z",
+  "scan_started_at": "2026-01-15T10:00:00Z",
+  "schema_version": "1.0",
+  "score": {
+    "deductions": [
+      {
+        "points": 20.0,
+        "reason": "critical webview bridge",
+        "source": "f-web-002"
+      }
+    ],
+    "grade": "D",
+    "score": 64.0
+  },
+  "secrets": [],
+  "signing": {
+    "certificates": [],
+    "errors": [],
+    "v1": false,
+    "v2": true,
+    "v3": false,
+    "v3_1": false,
+    "v4": false,
+    "verified": true,
+    "warnings": []
+  },
+  "stage_health": [
+    {
+      "cache_hit": false,
+      "duration_ms": 12,
+      "message": "ok",
+      "stage": "stage0.intake",
+      "status": "ok"
+    }
+  ],
+  "taint_paths": [],
+  "tool_version": "0.1.0"
+}

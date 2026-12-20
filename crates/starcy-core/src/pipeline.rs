@@ -27,15 +27,19 @@ use starcy_intel::{IntelCache, IntelClients, IntelEngine};
 use starcy_model::{
     compute_finding_id, sort_components, sort_findings, sort_stage_health, AppContext,
     BehaviorChain, CallEdge, Category, Confidence, Evidence, ExportedComponent, Finding,
-    NativeLibInfo, NetworkEndpoint, PackerDetection, Reachability, ReachabilityLevel, Remediation,
-    Report, SbomComponent, ScoreBreakdown, SecretFinding, Severity, SigningInfo, StageHealth,
-    StageStatus, Standards, Workdir,
+    MasvsStatus, NativeLibInfo, NetworkEndpoint, PackerDetection, Reachability, ReachabilityLevel,
+    Remediation, Report, SbomComponent, ScoreBreakdown, SecretFinding, Severity, SigningInfo,
+    StageHealth, StageStatus, Standards, Workdir,
 };
 use starcy_native::{
     analyze_elf_file, compute_unused_permissions, detect_abis, detect_frameworks, detect_packers,
     fingerprint_dir, merge_components, parse_dex_dir, parse_manifest_file, run_intake, RulesEngine,
     YaraScanner,
 };
+use starcy_report::{
+    build_dynamic_hints, render_cyclonedx, render_dynamic_hints, render_json, render_sarif,
+};
+use starcy_score::score_and_assess;
 use starcy_toolmgr::{check_python, ToolManager, MIN_PYTHON_MAJOR, MIN_PYTHON_MINOR};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -82,8 +86,10 @@ pub struct ScanOptions {
     pub refresh_intel: bool,
     /// Optional fixed timestamp for deterministic report generation (e.g., golden tests).
     pub fixed_timestamp: Option<DateTime<Utc>>,
-    /// Whether to write `<out_dir>/report.json` automatically.
+    /// Whether to write report outputs automatically.
     pub write_report: bool,
+    /// Requested Stage 7 output formats (e.g., `json`, `sarif`, `cdx`; `html`/`pdf` ignored until M6).
+    pub output_formats: Vec<String>,
     /// Optional pre-constructed `ToolManager` (useful for tests).
     pub tool_manager: Option<ToolManager>,
 }
@@ -103,6 +109,7 @@ impl ScanOptions {
             refresh_intel: false,
             fixed_timestamp: None,
             write_report: true,
+            output_formats: vec!["json".to_string(), "sarif".to_string(), "cdx".to_string()],
             tool_manager: None,
         }
     }
@@ -130,10 +137,20 @@ impl ScanOptions {
 pub struct Stage01Output {
     /// Populated application context after Stage 0 and Stage 1.
     pub context: AppContext,
-    /// Deterministically sorted Stage 0–1 report.
+    /// Deterministically sorted and scored report.
     pub report: Report,
-    /// Path to the written `report.json`, if `write_report` was enabled.
+    /// Path to the written `report.json`, if `write_report` was enabled and `json` requested.
     pub report_path: Option<PathBuf>,
+    /// All output files written by Stage 7 (in deterministic order).
+    pub written_outputs: Vec<PathBuf>,
+}
+
+fn write_text_file(path: &Path, content: &str) -> Result<PathBuf, CoreError> {
+    std::fs::write(path, format!("{content}\n")).map_err(|source| CoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(path.to_path_buf())
 }
 
 /// Serializes `report` to `<out_dir>/report.json` with deterministic formatting.
@@ -143,12 +160,60 @@ pub fn write_report_json(report: &Report, out_dir: &Path) -> Result<PathBuf, Cor
         source,
     })?;
     let report_path = out_dir.join("report.json");
-    let json = serde_json::to_string_pretty(report)?;
-    std::fs::write(&report_path, format!("{json}\n")).map_err(|source| CoreError::Io {
-        path: report_path.clone(),
+    let json = render_json(report)?;
+    write_text_file(&report_path, &json)
+}
+
+/// Writes requested structured Stage 7 outputs deterministically to `out_dir`.
+///
+/// Supported formats:
+/// - `json` -> `report.json`
+/// - `sarif` -> `report.sarif.json`
+/// - `cdx` (or `cyclonedx`) -> `sbom.cdx.json`
+///
+/// `html` and `pdf` are accepted and ignored gracefully until M6 adds renderers.
+/// `dynamic_hints.json` is always written alongside scan outputs.
+pub fn write_outputs(
+    report: &Report,
+    out_dir: &Path,
+    formats: &[String],
+) -> Result<Vec<PathBuf>, CoreError> {
+    std::fs::create_dir_all(out_dir).map_err(|source| CoreError::Io {
+        path: out_dir.to_path_buf(),
         source,
     })?;
-    Ok(report_path)
+
+    let normalized: BTreeSet<String> = formats
+        .iter()
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    let mut written = Vec::new();
+
+    if normalized.contains("json") {
+        let json = render_json(report)?;
+        written.push(write_text_file(&out_dir.join("report.json"), &json)?);
+    }
+
+    if normalized.contains("sarif") {
+        let sarif = render_sarif(report)?;
+        written.push(write_text_file(&out_dir.join("report.sarif.json"), &sarif)?);
+    }
+
+    if normalized.contains("cdx") || normalized.contains("cyclonedx") {
+        let cdx = render_cyclonedx(report)?;
+        written.push(write_text_file(&out_dir.join("sbom.cdx.json"), &cdx)?);
+    }
+
+    // Always emit dynamic_hints.json for sibling Frida dynamic analyzer integration.
+    let hints = render_dynamic_hints(report)?;
+    written.push(write_text_file(
+        &out_dir.join("dynamic_hints.json"),
+        &hints,
+    )?);
+
+    Ok(written)
 }
 
 /// Executes Stage 0 (Intake) and Stage 1 (Identify) and builds a deterministic [`Report`].
@@ -700,7 +765,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| options.input_path.display().to_string());
 
-    let report = Report {
+    let mut report = Report {
         schema_version: "1.0".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         scan_started_at: started_at,
@@ -724,16 +789,63 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         dynamic_hints: None,
     };
 
-    let report_path = if options.write_report {
-        Some(write_report_json(&report, &options.out_dir)?)
+    // -----------------------------------------------------------------------
+    // Stage 6: Score (priority sorting, 0-100 posture score, MASVS v2 matrix)
+    // -----------------------------------------------------------------------
+    if options.stage_enabled(&["stage6", "6", "score"]) {
+        let t6 = Instant::now();
+        score_and_assess(&mut report);
+        let stage6_ms = if deterministic {
+            0
+        } else {
+            t6.elapsed().as_millis() as u64
+        };
+        let mut pass = 0usize;
+        let mut fail = 0usize;
+        let mut warn = 0usize;
+        let mut not_assessed = 0usize;
+        for ctrl in &report.masvs {
+            match ctrl.status {
+                MasvsStatus::Pass => pass += 1,
+                MasvsStatus::Fail => fail += 1,
+                MasvsStatus::Warning => warn += 1,
+                MasvsStatus::NotTested | MasvsStatus::NotApplicable => not_assessed += 1,
+            }
+        }
+        let msg = format!(
+            "score={:.1}/100 grade={} masvs(pass={pass}, fail={fail}, warn={warn}, not_assessed={not_assessed})",
+            report.score.score, report.score.grade
+        );
+        report
+            .stage_health
+            .push(ok_health("stage6.score", msg, stage6_ms, false));
     } else {
-        None
+        report
+            .stage_health
+            .push(skipped_health("stage6.score", "excluded by --only filter"));
+    }
+    sort_stage_health(&mut report.stage_health);
+
+    report.dynamic_hints = Some(build_dynamic_hints(&report));
+
+    // -----------------------------------------------------------------------
+    // Stage 7: Structured machine-readable outputs
+    // -----------------------------------------------------------------------
+    let written_outputs = if options.write_report {
+        write_outputs(&report, &options.out_dir, &options.output_formats)?
+    } else {
+        Vec::new()
     };
+    let report_path = written_outputs
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("report.json"))
+        .cloned();
 
     Ok(Stage01Output {
         context: ctx,
         report,
         report_path,
+        written_outputs,
     })
 }
 

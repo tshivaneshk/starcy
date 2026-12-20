@@ -37,6 +37,10 @@ pub enum CoreError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// Structured report rendering error.
+    #[error("report rendering error: {0}")]
+    Report(#[from] starcy_report::ReportError),
+
     /// Invalid CLI/config option value.
     #[error("invalid option: {0}")]
     InvalidOption(String),

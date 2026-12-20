@@ -25,3 +25,7 @@ starcy-native.workspace = true
 starcy-core.workspace = true
 starcy-intel.workspace = true
 starcy-toolmgr.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true

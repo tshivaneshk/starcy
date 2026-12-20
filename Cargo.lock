@@ -3029,9 +3029,11 @@ dependencies = [
  "starcy-model",
  "starcy-native",
  "starcy-toolmgr",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zip",
 ]
 
 [[package]]
@@ -3048,6 +3050,8 @@ dependencies = [
  "starcy-intel",
  "starcy-model",
  "starcy-native",
+ "starcy-report",
+ "starcy-score",
  "starcy-toolmgr",
  "tempfile",
  "thiserror 2.0.21",
@@ -3125,10 +3129,24 @@ dependencies = [
 [[package]]
 name = "starcy-report"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "starcy-model",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "starcy-score"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "starcy-model",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "starcy-serve"

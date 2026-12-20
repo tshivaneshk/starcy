@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "starcy",
     version,
-    about = "Android static security analysis engine (Stages 0-1 active)"
+    about = "Android static security analysis engine (Stages 0-7)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -118,12 +118,15 @@ struct ScanArgs {
     /// Optional baseline scan directory for diffing (later milestone).
     #[arg(long)]
     baseline: Option<PathBuf>,
-    /// Comma-separated output formats (json active in M1; html/sarif/cdx/pdf later).
-    #[arg(long, value_delimiter = ',', default_value = "json")]
+    /// Comma-separated output formats (json,sarif,cdx active; html,pdf ignored until M6).
+    #[arg(long, value_delimiter = ',', default_value = "json,sarif,cdx")]
     format: Vec<String>,
     /// Exit non-zero if any finding meets or exceeds this severity.
     #[arg(long, value_enum)]
     fail_on: Option<FailOnArg>,
+    /// Suppress non-error stdout and progress output (for CI).
+    #[arg(short, long)]
+    quiet: bool,
 }
 
 #[derive(Debug, Args)]
@@ -233,18 +236,22 @@ enum RulesAction {
     },
 }
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+fn init_tracing(quiet: bool) {
+    let default_level = if quiet { "error" } else { "info" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing();
     let cli = Cli::parse();
+    let quiet = matches!(&cli.command, Commands::Scan(args) if args.quiet);
+    init_tracing(quiet);
 
     match run(cli).await {
         Ok(code) => code,
@@ -319,6 +326,33 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     options.config = config;
     options.offline = args.offline;
     options.refresh_intel = args.refresh_intel;
+    let mut normalized_formats = Vec::new();
+    let mut deferred_formats = Vec::new();
+    for raw in &args.format {
+        let fmt = raw.trim().to_ascii_lowercase();
+        if fmt.is_empty() {
+            continue;
+        }
+        match fmt.as_str() {
+            "json" | "sarif" | "cdx" | "cyclonedx" => normalized_formats.push(fmt),
+            "html" | "pdf" => {
+                deferred_formats.push(fmt.clone());
+                normalized_formats.push(fmt);
+            }
+            other => {
+                anyhow::bail!(
+                    "unsupported --format '{other}' (expected comma-separated list of json,sarif,cdx,html,pdf)"
+                );
+            }
+        }
+    }
+    if !deferred_formats.is_empty() && !args.quiet {
+        tracing::info!(
+            formats = ?deferred_formats,
+            "deferred output formats are ignored until M6 adds renderers"
+        );
+    }
+    options.output_formats = normalized_formats;
     options.write_report = true;
 
     if let Some(ref baseline) = args.baseline {
@@ -327,72 +361,71 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
             "--baseline acknowledged (diff active starting M6)"
         );
     }
-    if args
-        .format
-        .iter()
-        .any(|f| !f.trim().eq_ignore_ascii_case("json"))
-    {
-        tracing::info!(
-            formats = ?args.format,
-            "only JSON report output is active in M1; additional formats arrive in M6"
-        );
-    }
 
-    let spinner = ProgressBar::new_spinner();
-    if let Ok(style) = ProgressStyle::with_template("{spinner:.cyan} {msg}") {
-        spinner.set_style(style);
-    }
-    spinner.enable_steady_tick(Duration::from_millis(80));
-    spinner.set_message(format!("Scanning {} (Stages 0-1)...", args.file.display()));
+    let spinner = if args.quiet {
+        ProgressBar::hidden()
+    } else {
+        let pb = ProgressBar::new_spinner();
+        if let Ok(style) = ProgressStyle::with_template("{spinner:.cyan} {msg}") {
+            pb.set_style(style);
+        }
+        pb.enable_steady_tick(Duration::from_millis(80));
+        pb.set_message(format!("Scanning {}...", args.file.display()));
+        pb
+    };
 
-    let output = run_stage0_stage1(&options)
-        .await
-        .context("Stage 0-1 scan failed")?;
+    let output = run_stage0_stage1(&options).await.context("scan failed")?;
 
-    spinner.finish_with_message("Stage 0-1 complete");
+    spinner.finish_with_message("Scan complete");
 
     let report = &output.report;
-    println!(
-        "Input:    {} ({} bytes)",
-        report.input_file, report.hashes.size_bytes
-    );
-    println!("SHA-256:  {}", report.hashes.sha256);
-    if !report.metadata.package_name.is_empty() {
+    if !args.quiet {
         println!(
-            "Package:  {} (version={} minSdk={} targetSdk={})",
-            report.metadata.package_name,
-            report.metadata.version_name.as_deref().unwrap_or("?"),
-            report
-                .metadata
-                .min_sdk
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "?".to_string()),
-            report
-                .metadata
-                .target_sdk
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "?".to_string()),
+            "Input:    {} ({} bytes)",
+            report.input_file, report.hashes.size_bytes
         );
-    }
-    println!("Findings: {}", report.findings.len());
-    for h in &report.stage_health {
-        let status = match h.status {
-            StageStatus::Ok => "ok",
-            StageStatus::Degraded => "degraded",
-            StageStatus::Skipped => "skipped",
-            StageStatus::Failed => "failed",
-        };
-        match h.fix_command.as_deref() {
-            Some(fix) if !h.message.contains("fix:") => {
-                println!("  [{status:>8}] {}: {} (fix: {fix})", h.stage, h.message);
-            }
-            _ => {
-                println!("  [{status:>8}] {}: {}", h.stage, h.message);
+        println!("SHA-256:  {}", report.hashes.sha256);
+        if !report.metadata.package_name.is_empty() {
+            println!(
+                "Package:  {} (version={} minSdk={} targetSdk={})",
+                report.metadata.package_name,
+                report.metadata.version_name.as_deref().unwrap_or("?"),
+                report
+                    .metadata
+                    .min_sdk
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                report
+                    .metadata
+                    .target_sdk
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+            );
+        }
+        println!(
+            "Score:    {:.1}/100 ({})",
+            report.score.score, report.score.grade
+        );
+        println!("Findings: {}", report.findings.len());
+        for h in &report.stage_health {
+            let status = match h.status {
+                StageStatus::Ok => "ok",
+                StageStatus::Degraded => "degraded",
+                StageStatus::Skipped => "skipped",
+                StageStatus::Failed => "failed",
+            };
+            match h.fix_command.as_deref() {
+                Some(fix) if !h.message.contains("fix:") => {
+                    println!("  [{status:>8}] {}: {} (fix: {fix})", h.stage, h.message);
+                }
+                _ => {
+                    println!("  [{status:>8}] {}: {}", h.stage, h.message);
+                }
             }
         }
-    }
-    if let Some(ref path) = output.report_path {
-        println!("Report:   {}", path.display());
+        for path in &output.written_outputs {
+            println!("Output:   {}", path.display());
+        }
     }
 
     if let Some(threshold) = args.fail_on {
