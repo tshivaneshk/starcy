@@ -327,6 +327,7 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             protection_level: None,
             max_sdk_version: None,
         }],
+        nsc_summary: None,
         components: vec![Component {
             name: "com.example.MainActivity".to_string(),
             kind: ComponentKind::Activity,
@@ -478,6 +479,8 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             line: Some(12),
             source: "apkleaks".to_string(),
             cleartext: false,
+            kind: None,
+            abis: Vec::new(),
         }],
         secrets: vec![SecretFinding {
             rule_id: "generic-api-key".to_string(),

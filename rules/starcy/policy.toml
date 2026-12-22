@@ -35,3 +35,38 @@ page_size_16k = "medium"
 "libcrashlytics" = "Firebase Crashlytics"
 "libhermestooling.so" = "Hermes Tooling"
 "libjsc.so" = "JavaScriptCore"
+
+[network]
+ignore_hosts = [
+    "unicode.org",
+    "www.unicode.org",
+    "w3.org",
+    "www.w3.org",
+    "schemas.android.com",
+    "schemas.xmlsoap.org",
+    "apache.org",
+    "www.apache.org",
+    "android.googlesource.com",
+    "llvm.org",
+    "example.com",
+    "example.org",
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "10.0.2.2",
+]
+ignore_url_prefixes = [
+    "https://github.com/llvm/",
+    "http://github.com/llvm/",
+    "https://github.com/google/",
+    "http://github.com/google/",
+    "http://www.apache.org/licenses",
+    "https://www.apache.org/licenses",
+]
+ignore_so_path_suffixes = [
+    "copyright",
+    "license",
+    "notice",
+    ".html",
+    ".htm",
+]

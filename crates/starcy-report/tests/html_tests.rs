@@ -61,6 +61,7 @@ fn sample_report() -> Result<Report, &'static str> {
                     max_sdk_version: None,
                 },
             ],
+            nsc_summary: None,
             components: vec![Component {
                 name: "com.example.bank.DeepLinkActivity".to_string(),
                 kind: ComponentKind::Activity,
@@ -212,6 +213,8 @@ fn sample_report() -> Result<Report, &'static str> {
             line: Some(42),
             source: "apkleaks".to_string(),
             cleartext: true,
+            kind: None,
+            abis: Vec::new(),
         }],
         secrets: vec![SecretFinding {
             rule_id: "generic-api-key".to_string(),

@@ -208,6 +208,9 @@ pub struct AppMetadata {
     /// Declared components.
     #[serde(default)]
     pub components: Vec<Component>,
+    /// Parsed `network_security_config.xml` summary, if present (WP4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsc_summary: Option<crate::analysis::NetworkSecurityConfigSummary>,
 }
 
 /// APK signing verification result from `apksigner`.

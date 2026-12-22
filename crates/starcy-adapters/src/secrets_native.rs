@@ -4,14 +4,16 @@
 //! Raw secret values are always masked immediately upon detection and are never
 //! stored in [`SecretFinding`], [`Finding`], or log output.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::Deserialize;
 use starcy_model::{
-    compute_finding_id, Category, Confidence, Evidence, Finding, LineRange, NetworkEndpoint,
-    Reachability, Remediation, SecretFinding, Severity, Standards,
+    compute_finding_id, Category, Confidence, EndpointKind, Evidence, Finding, LineRange,
+    NetworkEndpoint, Reachability, Remediation, SecretFinding, Severity, Standards,
+    SuppressedFinding,
 };
 
 use crate::adapter::AdapterError;
@@ -207,6 +209,11 @@ pub fn parse_endpoint_url(
     }
 
     let cleartext = matches!(scheme.as_str(), "http" | "ws" | "ftp");
+    let kind = if file.to_ascii_lowercase().ends_with(".so") {
+        EndpointKind::EmbeddedText
+    } else {
+        EndpointKind::RuntimeCandidate
+    };
     Some(NetworkEndpoint {
         url: cleaned.to_string(),
         scheme: Some(scheme),
@@ -215,7 +222,121 @@ pub fn parse_endpoint_url(
         line,
         source: source.to_string(),
         cleartext,
+        kind: Some(kind),
+        abis: Vec::new(),
     })
+}
+
+const DEFAULT_POLICY_TOML: &str = include_str!("../../../rules/starcy/policy.toml");
+
+#[derive(Debug, Default, Deserialize)]
+struct PolicyDoc {
+    #[serde(default)]
+    network: NetworkPolicy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NetworkPolicy {
+    #[serde(default)]
+    ignore_hosts: Vec<String>,
+    #[serde(default)]
+    ignore_url_prefixes: Vec<String>,
+    #[serde(default)]
+    ignore_so_path_suffixes: Vec<String>,
+}
+
+fn load_network_policy() -> &'static NetworkPolicy {
+    static POLICY: OnceLock<NetworkPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        toml::from_str::<PolicyDoc>(DEFAULT_POLICY_TOML)
+            .map(|d| d.network)
+            .unwrap_or_default()
+    })
+}
+
+/// Returns `Some(reason)` if the endpoint matches the data-driven network ignore policy (WP4).
+pub fn ignored_endpoint_reason(ep: &NetworkEndpoint) -> Option<String> {
+    let policy = load_network_policy();
+    let url_lower = ep.url.to_ascii_lowercase();
+    let file_lower = ep.file.to_ascii_lowercase();
+
+    if let Some(host) = ep.host.as_deref() {
+        let host_lower = host.to_ascii_lowercase();
+        if policy.ignore_hosts.iter().any(|h| {
+            let hl = h.to_ascii_lowercase();
+            host_lower == hl || host_lower.ends_with(&format!(".{hl}"))
+        }) {
+            return Some(format!(
+                "Ignored host per policy.toml [network.ignore_hosts]: {host}"
+            ));
+        }
+    }
+
+    if let Some(prefix) = policy
+        .ignore_url_prefixes
+        .iter()
+        .find(|p| url_lower.starts_with(&p.to_ascii_lowercase()))
+    {
+        return Some(format!("Ignored URL prefix per policy.toml: {prefix}"));
+    }
+
+    if file_lower.ends_with(".so") {
+        let path_part = url_lower.split(['?', '#']).next().unwrap_or(&url_lower);
+        if let Some(suffix) = policy
+            .ignore_so_path_suffixes
+            .iter()
+            .find(|s| path_part.ends_with(&s.to_ascii_lowercase()))
+        {
+            return Some(format!(
+                "Embedded license/doc/HTML string inside native .so (matches '{suffix}')"
+            ));
+        }
+    }
+
+    None
+}
+
+/// Collapses duplicate native `.so` endpoints across ABIs into a single row with `abis` chips (WP4).
+pub fn dedup_endpoints_across_abis(endpoints: Vec<NetworkEndpoint>) -> Vec<NetworkEndpoint> {
+    let mut grouped: BTreeMap<(String, String), NetworkEndpoint> = BTreeMap::new();
+    let mut ordered: Vec<NetworkEndpoint> = Vec::new();
+
+    for mut ep in endpoints {
+        let norm_file = ep.file.replace('\\', "/");
+        if let Some((abi, name)) = split_lib_abi(&norm_file) {
+            if !ep.abis.contains(&abi) {
+                ep.abis.push(abi.clone());
+            }
+            let key = (ep.url.clone(), name);
+            if let Some(existing) = grouped.get_mut(&key) {
+                for a in ep.abis {
+                    if !existing.abis.contains(&a) {
+                        existing.abis.push(a);
+                    }
+                }
+                existing.abis.sort();
+            } else {
+                ep.abis.sort();
+                grouped.insert(key, ep);
+            }
+        } else {
+            ordered.push(ep);
+        }
+    }
+
+    ordered.extend(grouped.into_values());
+    ordered
+}
+
+fn split_lib_abi(norm_path: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = norm_path.split('/').collect();
+    let idx = parts.iter().position(|p| *p == "lib")?;
+    let abi = parts.get(idx + 1)?;
+    let name = parts.get(idx + 2..)?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(((*abi).to_string(), name.join("/")))
 }
 
 fn is_noise_namespace_host(host: &str) -> bool {
@@ -552,18 +673,66 @@ pub fn scan_directory(
 }
 
 /// Normalizes masked [`SecretFinding`] and cleartext [`NetworkEndpoint`] records
-/// into canonical evidence-backed [`Finding`] values.
-pub fn normalize_native_secrets(result: &NativeScanResult) -> Vec<Finding> {
+/// Normalizes native secrets and cleartext runtime-candidate endpoints, returning
+/// both active findings and auditable suppressed endpoint records (WP4).
+pub fn normalize_native_secrets_with_suppressed(
+    result: &NativeScanResult,
+) -> (Vec<Finding>, Vec<SuppressedFinding>) {
     let mut findings = Vec::new();
+    let mut suppressed = Vec::new();
     for secret in &result.secrets {
         findings.push(secret_to_finding(secret, &secret.source));
     }
     for ep in &result.endpoints {
-        if ep.cleartext {
-            findings.push(cleartext_endpoint_to_finding(ep, &ep.source));
+        if !ep.cleartext {
+            continue;
         }
+        let kind = ep.kind.unwrap_or_else(|| {
+            if ep.file.to_ascii_lowercase().ends_with(".so") {
+                EndpointKind::EmbeddedText
+            } else {
+                EndpointKind::RuntimeCandidate
+            }
+        });
+        if kind == EndpointKind::EmbeddedText {
+            suppressed.push(SuppressedFinding {
+                rule_id: "android.network.cleartext_endpoint".to_string(),
+                title: format!(
+                    "Embedded binary text URL ({})",
+                    ep.host.as_deref().unwrap_or(&ep.url)
+                ),
+                original_severity: Severity::Medium,
+                reason: "Embedded text inside native .so binary — not a runtime endpoint candidate"
+                    .to_string(),
+                applies_to: "android.network.cleartext_endpoint".to_string(),
+                location: Some(ep.file.clone()),
+                source: Some(ep.source.clone()),
+            });
+            continue;
+        }
+        if let Some(reason) = ignored_endpoint_reason(ep) {
+            suppressed.push(SuppressedFinding {
+                rule_id: "android.network.cleartext_endpoint".to_string(),
+                title: format!(
+                    "Ignored cleartext endpoint ({})",
+                    ep.host.as_deref().unwrap_or(&ep.url)
+                ),
+                original_severity: Severity::Medium,
+                reason,
+                applies_to: "android.network.cleartext_endpoint".to_string(),
+                location: Some(ep.file.clone()),
+                source: Some(ep.source.clone()),
+            });
+            continue;
+        }
+        findings.push(cleartext_endpoint_to_finding(ep, &ep.source));
     }
-    findings
+    (findings, suppressed)
+}
+
+/// into canonical evidence-backed [`Finding`] values (WP4: suppresses `EmbeddedText` and ignored hosts).
+pub fn normalize_native_secrets(result: &NativeScanResult) -> Vec<Finding> {
+    normalize_native_secrets_with_suppressed(result).0
 }
 
 /// Converts a single masked [`SecretFinding`] into a [`Finding`].
@@ -814,5 +983,55 @@ mod tests {
         assert!(endpoints
             .iter()
             .any(|e| e.url == "https://example.vercel.app/api" && e.source == "native_strings"));
+    }
+
+    #[test]
+    fn suppresses_embedded_unicode_and_dedups_abis_wp4() {
+        let ep_so = NetworkEndpoint {
+            url: "http://www.unicode.org/copyright.html".to_string(),
+            scheme: Some("http".to_string()),
+            host: Some("www.unicode.org".to_string()),
+            file: "lib/armeabi-v7a/libflutter.so".to_string(),
+            line: None,
+            source: "native_strings".to_string(),
+            cleartext: true,
+            kind: Some(EndpointKind::EmbeddedText),
+            abis: Vec::new(),
+        };
+        let ep_so_64 = NetworkEndpoint {
+            file: "lib/arm64-v8a/libflutter.so".to_string(),
+            ..ep_so.clone()
+        };
+        let ep_rt = NetworkEndpoint {
+            url: "http://api.example-bank.internal/v1/login".to_string(),
+            scheme: Some("http".to_string()),
+            host: Some("api.example-bank.internal".to_string()),
+            file: "sources/com/example/app/NetClient.java".to_string(),
+            line: Some(42),
+            source: "secrets_native".to_string(),
+            cleartext: true,
+            kind: Some(EndpointKind::RuntimeCandidate),
+            abis: Vec::new(),
+        };
+
+        let deduped = dedup_endpoints_across_abis(vec![ep_so.clone(), ep_so_64, ep_rt.clone()]);
+        assert_eq!(deduped.len(), 2);
+        let Some(flutter) = deduped.iter().find(|e| e.url.contains("unicode.org")) else {
+            panic!("unicode entry kept in table");
+        };
+        assert_eq!(flutter.abis, vec!["arm64-v8a", "armeabi-v7a"]);
+
+        let scan = NativeScanResult {
+            secrets: Vec::new(),
+            endpoints: vec![ep_so, ep_rt],
+        };
+        let (findings, suppressed) = normalize_native_secrets_with_suppressed(&scan);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].title.contains("api.example-bank.internal"));
+        assert_eq!(suppressed.len(), 1);
+        assert_eq!(
+            suppressed[0].applies_to,
+            "android.network.cleartext_endpoint"
+        );
     }
 }

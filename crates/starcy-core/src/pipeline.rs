@@ -12,20 +12,20 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use starcy_adapters::{
-    analyze_capacitor_config, analyze_cordova_config_xml, androguard_health, degraded_health,
-    has_hermes_magic, health_from_result, inspect_hermes_bundle, lief_health,
-    lief_to_native_lib_info, normalize_androguard, normalize_apkleaks, normalize_apktool,
-    normalize_gitleaks, normalize_hermes, normalize_jadx, normalize_lief, normalize_native_secrets,
-    normalize_osv_scanner, normalize_quark_with_suppressed, normalize_semgrep, ok_health,
-    parse_androguard, parse_apkid, parse_apkleaks, parse_apksigner, parse_apktool_output,
-    parse_badging, parse_flowdroid_output, parse_gitleaks, parse_jadx_output, parse_lief,
-    parse_osv_scanner, parse_quark, parse_semgrep, parse_syft_cyclonedx, quark_health,
-    scan_directory, Aapt2Adapter, AndroguardAdapter, AndroguardResult, ApkidAdapter,
-    ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter, BaksmaliAdapter, BlutterAdapter,
-    Dex2JarAdapter, DiskCache, FlowdroidAdapter, GhidraAdapter, GitleaksAdapter, HermesAdapter,
-    HermesSummary, JadxAdapter, LiefAdapter, LiefResult, OsvScannerAdapter, QuarkAdapter,
-    QuarkCorroboration, RizinAdapter, SemgrepAdapter, SyftAdapter, ToolAdapter, UnityAdapter,
-    DEEP_SEMAPHORE_WEIGHT, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
+    analyze_capacitor_config, analyze_cordova_config_xml, androguard_health,
+    dedup_endpoints_across_abis, degraded_health, has_hermes_magic, health_from_result,
+    inspect_hermes_bundle, lief_health, lief_to_native_lib_info, normalize_androguard,
+    normalize_apkleaks, normalize_apktool, normalize_gitleaks, normalize_hermes, normalize_jadx,
+    normalize_lief, normalize_native_secrets, normalize_osv_scanner,
+    normalize_quark_with_suppressed, normalize_semgrep, ok_health, parse_androguard, parse_apkid,
+    parse_apkleaks, parse_apksigner, parse_apktool_output, parse_badging, parse_flowdroid_output,
+    parse_gitleaks, parse_jadx_output, parse_lief, parse_osv_scanner, parse_quark, parse_semgrep,
+    parse_syft_cyclonedx, quark_health, scan_directory, Aapt2Adapter, AndroguardAdapter,
+    AndroguardResult, ApkidAdapter, ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter,
+    BaksmaliAdapter, BlutterAdapter, Dex2JarAdapter, DiskCache, FlowdroidAdapter, GhidraAdapter,
+    GitleaksAdapter, HermesAdapter, HermesSummary, JadxAdapter, LiefAdapter, LiefResult,
+    OsvScannerAdapter, QuarkAdapter, QuarkCorroboration, RizinAdapter, SemgrepAdapter, SyftAdapter,
+    ToolAdapter, UnityAdapter, DEEP_SEMAPHORE_WEIGHT, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
 };
 use starcy_correlate::correlate_and_enrich_reachability;
 use starcy_intel::{IntelCache, IntelClients, IntelEngine};
@@ -1018,6 +1018,65 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
 
     // Part C5: strip local absolute paths before Stage 6/7.
     sanitize_report_paths(&mut report, &extracted_dir, &options.input_path);
+
+    // WP4: dedup native endpoints across ABIs and parse network_security_config.xml if present.
+    report.endpoints = dedup_endpoints_across_abis(std::mem::take(&mut report.endpoints));
+    if let Some((nsc_summary, nsc_findings)) = starcy_native::parse_nsc_from_dir(&extracted_dir) {
+        report.metadata.nsc_summary = Some(nsc_summary);
+        report.findings.extend(nsc_findings);
+    }
+    let is_flutter = report
+        .metadata
+        .frameworks
+        .contains(&starcy_model::FrameworkKind::Flutter);
+    let has_pin_set = report
+        .metadata
+        .nsc_summary
+        .as_ref()
+        .is_some_and(|n| n.domain_rules.iter().any(|r| r.pin_set.is_some()));
+    if is_flutter && !has_pin_set {
+        let rule_id = "network.flutter_dart_nsc_bypass".to_string();
+        let file = "AndroidManifest.xml".to_string();
+        report.findings.push(Finding {
+            id: compute_finding_id(&rule_id, &file, None, "flutter_dart_nsc"),
+            rule_id,
+            title: "Flutter Dart HTTP stack ignores network_security_config.xml — manual pinning verification required".to_string(),
+            category: Category::Network,
+            severity: Severity::Medium,
+            confidence: Confidence::High,
+            summary: "Dart `dart:io` does not honour Android's `network_security_config.xml` and no pin-set was detected.".to_string(),
+            impact: "Even with `usesCleartextTraffic=\"false\"` or OS pin-sets, Flutter Dart HTTPS traffic can be intercepted unless Dart-level certificate pinning is verified.".to_string(),
+            evidence: vec![Evidence {
+                file,
+                line_range: None,
+                snippet: "Framework: Flutter; pin-set absent in network_security_config.xml".to_string(),
+                tool: "starcy-native".to_string(),
+                jadx_link: None,
+                symbol: Some("flutter.dart_io.nsc_bypass".to_string()),
+            }],
+            remediation: Remediation {
+                summary: "Verify certificate pinning dynamically using reFlutter, Frida `SSL_CTX` hooks, or `dimic`, and implement Dart-level pinning (e.g., `SecurityContext` / `badCertificateCallback` validation).".to_string(),
+                severity_justification: "Manual verification item: static OS-level NSC checks do not cover Dart's BoringSSL stack.".to_string(),
+                code_fix: None,
+                effort: "medium".to_string(),
+                references: vec!["https://docs.flutter.dev/data-and-backend/networking".to_string()],
+            },
+            standards: starcy_model::Standards {
+                masvs: vec!["MASVS-NETWORK-1".to_string(), "MASVS-NETWORK-2".to_string()],
+                mastg: Vec::new(),
+                cwe: vec!["CWE-295".to_string()],
+                cvss_score: None,
+                cvss_vector: None,
+            },
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec!["starcy-native".to_string()],
+            tags: vec!["flutter".to_string(), "network".to_string(), "manual_verify".to_string()],
+            occurrences: Vec::new(),
+            origin: starcy_model::Origin::FirstParty,
+            origin_reason: "Flutter app-level network transport verification".to_string(),
+        });
+    }
 
     // WP3: apply data-driven origin attribution and severity ceilings before scoring.
     let origin_resolver = crate::origin::OriginResolver::new(

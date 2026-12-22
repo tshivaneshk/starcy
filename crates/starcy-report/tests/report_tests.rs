@@ -313,6 +313,7 @@ fn sample_report(reversed: bool) -> Report {
             abis: vec!["arm64-v8a".to_string()],
             permissions: Vec::new(),
             components,
+            nsc_summary: None,
         },
         signing: SigningInfo {
             verified: true,

@@ -9,6 +9,7 @@ pub mod framework;
 pub mod intake;
 pub mod lib_fingerprint;
 pub mod manifest;
+pub mod nsc;
 pub mod rules_engine;
 pub mod yara_scan;
 
@@ -36,6 +37,7 @@ pub use lib_fingerprint::{
     merge_components,
 };
 pub use manifest::{is_axml, parse_manifest_bytes, parse_manifest_file, ParsedManifest};
+pub use nsc::{parse_network_security_config_xml, parse_nsc_from_dir};
 pub use rules_engine::{
     detect_language_from_path, scan_dir_with_native_rules, test_rules_fixtures, FixtureReport,
     FixtureResult, RuleSummary, RulesEngine, StarcyRule, DEFAULT_MAX_RULE_FILE_BYTES,

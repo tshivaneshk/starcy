@@ -214,41 +214,85 @@ pub fn build_masvs_matrix(report: &Report) -> Vec<MasvsControlResult> {
     // -----------------------------------------------------------------------
     {
         let matched = matching_findings(findings, "MASVS-NETWORK-1", Some(Category::Network));
-        let ids = sorted_ids(&matched);
-        let has_cleartext_endpoint = report.endpoints.iter().any(|e| e.cleartext);
-        let (status, note) = if meta.uses_cleartext_traffic == Some(true) {
+        let actionable: Vec<&Finding> = matched
+            .iter()
+            .copied()
+            .filter(|f| {
+                !matches!(f.origin, starcy_model::Origin::Engine { .. })
+                    && !f
+                        .evidence
+                        .iter()
+                        .all(|e| e.file.to_ascii_lowercase().ends_with(".so"))
+            })
+            .collect();
+        let ids = sorted_ids(&actionable);
+        let has_runtime_cleartext = report.endpoints.iter().any(|e| {
+            e.cleartext
+                && e.kind.unwrap_or_else(|| {
+                    if e.file.to_ascii_lowercase().ends_with(".so") {
+                        starcy_model::EndpointKind::EmbeddedText
+                    } else {
+                        starcy_model::EndpointKind::RuntimeCandidate
+                    }
+                }) == starcy_model::EndpointKind::RuntimeCandidate
+        });
+        let nsc_base_cleartext = meta
+            .nsc_summary
+            .as_ref()
+            .and_then(|n| n.base_cleartext_permitted)
+            == Some(true);
+        let is_flutter = meta
+            .frameworks
+            .contains(&starcy_model::FrameworkKind::Flutter);
+
+        let (status, mut note) = if meta.uses_cleartext_traffic == Some(true) || nsc_base_cleartext
+        {
             (
                 MasvsStatus::Fail,
-                "android:usesCleartextTraffic is explicitly enabled.",
+                "Manifest or network_security_config permits cleartext HTTP traffic.".to_string(),
             )
-        } else if let Some(s) = status_from_findings(&matched) {
+        } else if let Some(s) = status_from_findings(&actionable) {
             (
                 s,
-                "Mapped static network findings indicate insecure transport risk.",
+                "Mapped first-party/runtime network findings indicate insecure transport risk."
+                    .to_string(),
             )
-        } else if has_cleartext_endpoint {
+        } else if has_runtime_cleartext {
             (
                 MasvsStatus::Warning,
-                "Cleartext endpoint URL(s) observed in static artifacts; verify transport enforcement at runtime.",
+                "Cleartext runtime endpoint URL(s) observed; verify transport enforcement at runtime.".to_string(),
             )
         } else if meta.uses_cleartext_traffic == Some(false) {
-            (
-                MasvsStatus::Pass,
-                "android:usesCleartextTraffic is disabled and no cleartext endpoints or network findings were detected.",
-            )
+            if is_flutter {
+                (
+                    MasvsStatus::Warning,
+                    "Blocked at OS layer only — Dart dart:io HTTP stack does not honour network_security_config.xml; verify pinning dynamically (reFlutter / Frida SSL_CTX hooks / dimic).".to_string(),
+                )
+            } else {
+                (
+                    MasvsStatus::Pass,
+                    "android:usesCleartextTraffic is disabled and no runtime cleartext endpoints or network findings were detected.".to_string(),
+                )
+            }
         } else {
             (
                 MasvsStatus::NotTested,
-                "Transport security config is not explicit; verify TLS enforcement at runtime.",
+                "Transport security config is not explicit; verify TLS enforcement at runtime."
+                    .to_string(),
             )
         };
+        if is_flutter && status == MasvsStatus::Pass {
+            note.push_str(
+                " Note: Dart dart:io HTTP stack does not honour network_security_config.xml.",
+            );
+        }
         results.push(control(
             "MASVS-NETWORK-1",
             "NETWORK",
             "Secure network communication",
             status,
             ids,
-            Some(note.to_string()),
+            Some(note),
         ));
     }
     results.push(default_unassessed(
@@ -528,4 +572,107 @@ pub fn build_masvs_matrix(report: &Report) -> Vec<MasvsControlResult> {
     ));
 
     results
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use starcy_model::{
+        AppMetadata, CacheMode, Confidence, EndpointKind, Evidence, FrameworkKind, Hashes,
+        NetworkEndpoint, Origin, Reachability, Remediation, SigningInfo, Standards,
+    };
+
+    #[test]
+    fn network1_ignores_embedded_so_and_adds_flutter_caveat_wp4() {
+        let now = chrono::Utc::now();
+        let mut report = Report {
+            schema_version: "1.0".to_string(),
+            tool_version: "0.1.0".to_string(),
+            scan_started_at: now,
+            scan_finished_at: now,
+            input_file: "app.apk".to_string(),
+            hashes: Hashes::default(),
+            metadata: AppMetadata {
+                uses_cleartext_traffic: Some(false),
+                frameworks: vec![FrameworkKind::Flutter],
+                ..AppMetadata::default()
+            },
+            signing: SigningInfo::default(),
+            packers: Vec::new(),
+            findings: vec![Finding {
+                id: "f1".to_string(),
+                rule_id: "android.network.cleartext_endpoint".to_string(),
+                title: "Cleartext endpoint (www.unicode.org) in libflutter.so".to_string(),
+                category: Category::Network,
+                severity: Severity::Medium,
+                confidence: Confidence::Medium,
+                summary: String::new(),
+                impact: String::new(),
+                evidence: vec![Evidence {
+                    file: "lib/arm64-v8a/libflutter.so".to_string(),
+                    line_range: None,
+                    snippet: String::new(),
+                    tool: "native_strings".to_string(),
+                    jadx_link: None,
+                    symbol: None,
+                }],
+                remediation: Remediation::default(),
+                standards: Standards::default(),
+                cves: Vec::new(),
+                reachability: Reachability::default(),
+                sources: vec!["native_strings".to_string()],
+                tags: Vec::new(),
+                occurrences: Vec::new(),
+                origin: Origin::Engine {
+                    framework: "Flutter".to_string(),
+                },
+                origin_reason: String::new(),
+            }],
+            suppressed: Vec::new(),
+            stage_health: Vec::new(),
+            native_libs: Vec::new(),
+            sbom: Vec::new(),
+            endpoints: vec![NetworkEndpoint {
+                url: "http://www.unicode.org/copyright.html".to_string(),
+                scheme: Some("http".to_string()),
+                host: Some("www.unicode.org".to_string()),
+                file: "lib/arm64-v8a/libflutter.so".to_string(),
+                line: None,
+                source: "native_strings".to_string(),
+                cleartext: true,
+                kind: Some(EndpointKind::EmbeddedText),
+                abis: Vec::new(),
+            }],
+            secrets: Vec::new(),
+            behavior_chains: Vec::new(),
+            taint_paths: Vec::new(),
+            call_graph: Vec::new(),
+            call_graph_meta: None,
+            call_graph_index: None,
+            cache_mode: CacheMode::default(),
+            score: Default::default(),
+            masvs: Vec::new(),
+            dynamic_hints: None,
+        };
+        let matrix = build_masvs_matrix(&report);
+        let net1 = matrix
+            .iter()
+            .find(|c| c.control_id == "MASVS-NETWORK-1")
+            .expect("MASVS-NETWORK-1 present");
+        assert_ne!(net1.status, MasvsStatus::Fail);
+        assert!(net1
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Dart dart:io HTTP stack"));
+
+        report.metadata.frameworks.clear();
+        let matrix2 = build_masvs_matrix(&report);
+        let net1_pass = matrix2
+            .iter()
+            .find(|c| c.control_id == "MASVS-NETWORK-1")
+            .expect("MASVS-NETWORK-1 present");
+        assert_eq!(net1_pass.status, MasvsStatus::Pass);
+    }
 }

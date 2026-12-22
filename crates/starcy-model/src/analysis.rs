@@ -148,6 +148,19 @@ pub struct ChecksecResult {
     pub textrel: bool,
 }
 
+/// Classification of where a network endpoint string originated (WP4).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointKind {
+    /// Endpoint found in DEX, sources, assets, resources, or Dart snapshot strings.
+    #[default]
+    RuntimeCandidate,
+    /// Endpoint string embedded inside a native `.so` binary (often toolchain/license text).
+    EmbeddedText,
+}
+
 /// Network endpoint URL or host discovered in source/resources/DEX.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkEndpoint {
@@ -169,6 +182,59 @@ pub struct NetworkEndpoint {
     /// True if using cleartext scheme (`http`, `ws`, `ftp`).
     #[serde(default)]
     pub cleartext: bool,
+    /// Classification distinguishing runtime candidates from embedded binary strings (WP4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EndpointKind>,
+    /// Deduplicated ABIs where this native endpoint appeared (WP4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abis: Vec<String>,
+}
+
+/// Parsed summary of `res/xml/network_security_config.xml` (WP4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkSecurityConfigSummary {
+    /// Source path relative to extraction root.
+    #[serde(default)]
+    pub file: String,
+    /// `base-config/@cleartextTrafficPermitted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cleartext_permitted: Option<bool>,
+    /// Whether `base-config` trusts user-installed CA certificates (`src="user"`).
+    #[serde(default)]
+    pub base_trusts_user_ca: bool,
+    /// Whether `debug-overrides` is present.
+    #[serde(default)]
+    pub has_debug_overrides: bool,
+    /// Whether `debug-overrides` trusts user CA certificates.
+    #[serde(default)]
+    pub debug_trusts_user_ca: bool,
+    /// Per-domain NSC rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domain_rules: Vec<NscDomainRule>,
+}
+
+/// Parsed `<domain-config>` rule from `network_security_config.xml` (WP4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NscDomainRule {
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleartext_permitted: Option<bool>,
+    #[serde(default)]
+    pub trusts_user_ca: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_set: Option<NscPinSet>,
+}
+
+/// Parsed `<pin-set>` metadata from `network_security_config.xml` (WP4).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NscPinSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration: Option<String>,
+    #[serde(default)]
+    pub pin_count: usize,
+    #[serde(default)]
+    pub expired: bool,
 }
 
 /// Secret/credential candidate extracted by Gitleaks, APKLeaks, or rules.

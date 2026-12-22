@@ -283,6 +283,26 @@ fn moglog_origin_attribution_separates_engine_and_unknown_wp3() {
 }
 
 #[test]
+fn moglog_unicode_and_embedded_so_endpoints_suppressed_wp4() {
+    let report = load_corpus_report("moglog_flutter.report.json");
+    let scan = starcy_adapters::NativeScanResult {
+        secrets: Vec::new(),
+        endpoints: report.endpoints.clone(),
+    };
+    let (findings, suppressed) = starcy_adapters::normalize_native_secrets_with_suppressed(&scan);
+    assert!(
+        findings.iter().all(|f| !f.title.contains("unicode.org")),
+        "unicode.org must never produce a cleartext finding: {findings:?}"
+    );
+    assert!(
+        suppressed.iter().any(|s| s.title.contains("unicode.org")),
+        "suppressed unicode.org must be recorded in audit list"
+    );
+    let deduped = starcy_adapters::dedup_endpoints_across_abis(report.endpoints);
+    assert!(deduped.len() <= scan.endpoints.len());
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

@@ -75,9 +75,10 @@ pub use runner::{
     degraded_health, health_from_result, ok_health, run_command, CacheKey, DiskCache, RunRequest,
 };
 pub use secrets_native::{
-    cleartext_endpoint_to_finding, mask_secret, normalize_native_secrets, parse_endpoint_url,
-    scan_directory, scan_text, secret_to_finding, shannon_entropy_x100, NativeScanResult,
-    DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
+    cleartext_endpoint_to_finding, dedup_endpoints_across_abis, ignored_endpoint_reason,
+    mask_secret, normalize_native_secrets, normalize_native_secrets_with_suppressed,
+    parse_endpoint_url, scan_directory, scan_text, secret_to_finding, shannon_entropy_x100,
+    NativeScanResult, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
 };
 pub use semgrep::{normalize_semgrep, parse_semgrep, SemgrepAdapter, SemgrepResult};
 pub use syft::{parse_syft_cyclonedx, SyftAdapter};

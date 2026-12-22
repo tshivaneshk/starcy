@@ -1612,7 +1612,23 @@ fn render_network_and_secrets(out: &mut String, report: &Report) {
     );
     out.push_str("<h2 id=\"h-net\" class=\"section-title\">Network &amp; Secrets</h2>\n");
 
-    let cleartext_count = report.endpoints.iter().filter(|e| e.cleartext).count();
+    let is_flutter = report
+        .metadata
+        .frameworks
+        .contains(&starcy_model::FrameworkKind::Flutter);
+    let (runtime_eps, embedded_eps): (
+        Vec<&starcy_model::NetworkEndpoint>,
+        Vec<&starcy_model::NetworkEndpoint>,
+    ) = report.endpoints.iter().partition(|e| {
+        e.kind.unwrap_or_else(|| {
+            if e.file.to_ascii_lowercase().ends_with(".so") {
+                starcy_model::EndpointKind::EmbeddedText
+            } else {
+                starcy_model::EndpointKind::RuntimeCandidate
+            }
+        }) == starcy_model::EndpointKind::RuntimeCandidate
+    });
+    let cleartext_count = runtime_eps.iter().filter(|e| e.cleartext).count();
     let pinning_hits = report
         .findings
         .iter()
@@ -1624,9 +1640,19 @@ fn render_network_and_secrets(out: &mut String, report: &Report) {
         .count();
 
     out.push_str("<div class=\"net-summary card\">");
+    let cleartext_badge = if is_flutter {
+        "Blocked at OS layer only — Dart HTTP stack not covered"
+    } else if report.metadata.uses_cleartext_traffic == Some(false) {
+        "Blocked (OS manifest)"
+    } else if report.metadata.uses_cleartext_traffic == Some(true) {
+        "Permitted"
+    } else {
+        "Unspecified"
+    };
     let _ = writeln!(
         out,
-        "<span><strong>Network Security Config:</strong> {}</span><span><strong>Cleartext Endpoints:</strong> {cleartext_count}</span><span><strong>Pinning Signals:</strong> {pinning_hits}</span>",
+        "<span><strong>Cleartext Policy:</strong> {}</span><span><strong>Network Security Config:</strong> {}</span><span><strong>Runtime Cleartext Endpoints:</strong> {cleartext_count}</span><span><strong>Pinning Signals:</strong> {pinning_hits}</span>",
+        escape_html(cleartext_badge),
         escape_html(
             report
                 .metadata
@@ -1637,12 +1663,52 @@ fn render_network_and_secrets(out: &mut String, report: &Report) {
     );
     out.push_str("</div>\n");
 
-    out.push_str("<div class=\"card\"><h3 class=\"card-title\">Endpoints</h3>");
-    if report.endpoints.is_empty() {
-        out.push_str("<p class=\"muted\">No network endpoints extracted.</p>");
+    if let Some(nsc) = &report.metadata.nsc_summary {
+        out.push_str(
+            "<div class=\"card mb-2\"><h3 class=\"card-title\">Parsed Network Security Config</h3>",
+        );
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Scope / Domains</th><th>Cleartext</th><th>User CA</th><th>Pin-Set</th></tr></thead><tbody>");
+        let base_ct = nsc
+            .base_cleartext_permitted
+            .map(|b| if b { "Permitted" } else { "Blocked" })
+            .unwrap_or("Default");
+        let _ =
+            writeln!(
+            out,
+            "<tr><td><strong>base-config</strong></td><td>{base_ct}</td><td>{}</td><td>—</td></tr>",
+            if nsc.base_trusts_user_ca { "TRUSTED" } else { "No" }
+        );
+        for rule in &nsc.domain_rules {
+            let ct = rule
+                .cleartext_permitted
+                .map(|b| if b { "Permitted" } else { "Blocked" })
+                .unwrap_or("Inherit");
+            let pin_txt = match &rule.pin_set {
+                Some(ps) => format!(
+                    "{} pins (exp: {}{})",
+                    ps.pin_count,
+                    ps.expiration.as_deref().unwrap_or("none"),
+                    if ps.expired { ", EXPIRED" } else { "" }
+                ),
+                None => "—".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono\">{}</td><td>{ct}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(&rule.domains.join(", ")),
+                if rule.trusts_user_ca { "TRUSTED" } else { "No" },
+                escape_html(&pin_txt),
+            );
+        }
+        out.push_str("</tbody></table></div></div>\n");
+    }
+
+    out.push_str("<div class=\"card\"><h3 class=\"card-title\">Runtime Candidate Endpoints</h3>");
+    if runtime_eps.is_empty() {
+        out.push_str("<p class=\"muted\">No runtime network endpoint candidates extracted.</p>");
     } else {
-        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Host / Group</th><th>URL</th><th>Transport</th><th>Location</th><th>Source</th></tr></thead><tbody>");
-        for ep in &report.endpoints {
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Host / Group</th><th>URL</th><th>Transport</th><th>Location / ABIs</th><th>Source</th></tr></thead><tbody>");
+        for ep in &runtime_eps {
             let transport = if ep.cleartext {
                 "<span class=\"badge badge-high\">Cleartext</span>"
             } else {
@@ -1652,9 +1718,21 @@ fn render_network_and_secrets(out: &mut String, report: &Report) {
                 Some(l) => format!("{}:{l}", ep.file),
                 None => ep.file.clone(),
             };
+            let abi_chips = if ep.abis.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {}",
+                    ep.abis
+                        .iter()
+                        .map(|a| format!("<span class=\"chip\">{}</span>", escape_html(a)))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            };
             let _ = writeln!(
                 out,
-                "<tr><td class=\"mono\">{}</td><td class=\"mono break-all\">{}</td><td>{transport}</td><td class=\"mono small\">{}</td><td>{}</td></tr>",
+                "<tr><td class=\"mono\">{}</td><td class=\"mono break-all\">{}</td><td>{transport}</td><td class=\"mono small\">{} {abi_chips}</td><td>{}</td></tr>",
                 escape_html(ep.host.as_deref().unwrap_or("—")),
                 escape_html(&ep.url),
                 escape_html(&loc),
@@ -1662,6 +1740,32 @@ fn render_network_and_secrets(out: &mut String, report: &Report) {
             );
         }
         out.push_str("</tbody></table></div>");
+    }
+
+    if !embedded_eps.is_empty() {
+        let _ = writeln!(
+            out,
+            "<details class=\"mt-2\"><summary class=\"card-title\">Embedded Binary Strings ({})</summary>",
+            embedded_eps.len()
+        );
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Host</th><th>URL</th><th>Location / ABIs</th><th>Source</th></tr></thead><tbody>");
+        for ep in embedded_eps.iter().take(50) {
+            let abi_chips = ep
+                .abis
+                .iter()
+                .map(|a| format!("<span class=\"chip\">{}</span>", escape_html(a)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono\">{}</td><td class=\"mono break-all\">{}</td><td class=\"mono small\">{} {abi_chips}</td><td>{}</td></tr>",
+                escape_html(ep.host.as_deref().unwrap_or("—")),
+                escape_html(&ep.url),
+                escape_html(&ep.file),
+                escape_html(&ep.source)
+            );
+        }
+        out.push_str("</tbody></table></div></details>");
     }
     out.push_str("</div>\n");
 

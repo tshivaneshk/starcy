@@ -3013,6 +3013,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
 ]
 
@@ -3107,6 +3108,7 @@ dependencies = [
 name = "starcy-native"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "goblin",
  "hex",
  "md-5",
