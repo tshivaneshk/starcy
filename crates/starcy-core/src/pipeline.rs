@@ -1858,13 +1858,24 @@ async fn run_jadx_stage(
             let jadx_dir = JadxAdapter::output_dir(&tool_wd);
             let res = adapter.run(ctx, &tool_wd).await;
             let hint = install_hint(tm, ID);
-            health.push(health_from_result(ID, &res, hint.as_deref()));
+            let mut jadx_health = health_from_result(ID, &res, hint.as_deref());
 
             match res {
                 Ok(raw) => {
                     let summary = parse_jadx_output(&raw.stdout, &raw.stderr, &jadx_dir);
-                    needs_fallback =
-                        summary.degraded || raw.exit_code.is_some_and(|code| code != 0);
+                    if raw.exit_code == Some(3) && summary.source_file_count > 0 {
+                        jadx_health = ok_health(
+                            ID,
+                            format!(
+                                "partial decompilation ({} source files, {} error(s))",
+                                summary.source_file_count, summary.error_count
+                            ),
+                            raw.duration_ms,
+                            raw.cache_hit,
+                        );
+                    }
+                    needs_fallback = summary.source_file_count == 0
+                        && (summary.degraded || raw.exit_code.is_some_and(|code| code != 0));
                     findings.extend(normalize_jadx(&summary, ID));
                     if jadx_dir.is_dir() {
                         output_dir = Some(jadx_dir);
@@ -1874,6 +1885,7 @@ async fn run_jadx_stage(
                     needs_fallback = true;
                 }
             }
+            health.push(jadx_health);
         }
         Err(err) => {
             debug!(tool = ID, error = %err, "tool unavailable; degrading");
@@ -2421,9 +2433,12 @@ async fn run_apkleaks_stage(
         };
     }
 
-    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
+    let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
-    let res = adapter.run(ctx, &tool_wd).await;
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
     let hint = install_hint(tm, ID);
     let mut health = health_from_result(ID, &res, hint.as_deref());
     match res {
@@ -2895,7 +2910,7 @@ async fn run_semgrep_stage(
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SEMGREP_RULES_DIR));
     if semgrep_rules_dir.is_dir() {
-        adapter = adapter.with_config(semgrep_rules_dir);
+        adapter = adapter.with_config(absolutize_path(&semgrep_rules_dir));
     }
     if let Some(c) = cache {
         adapter = adapter.with_cache(c.clone());
@@ -2910,9 +2925,12 @@ async fn run_semgrep_stage(
     // Heavy tool: acquire 2 permits when threads >= 2 without double-acquiring inside adapter.
     let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
 
-    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
+    let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
-    let res = adapter.run(ctx, &tool_wd).await;
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
     let hint = install_hint(tm, ID);
     let mut health = health_from_result(ID, &res, hint.as_deref());
     match res {
@@ -2998,9 +3016,12 @@ async fn run_syft_stage(
 
     let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
 
-    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
+    let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
-    let res = adapter.run(ctx, &tool_wd).await;
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
     let hint = install_hint(tm, ID);
     let mut health = health_from_result(ID, &res, hint.as_deref());
     match res {
@@ -3594,10 +3615,31 @@ async fn run_blutter_stage(
         }
     };
 
+    // Avoid spawning a source directory or raw .py script directly on Windows (os error 193).
+    if binary.is_dir()
+        || binary
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+    {
+        return FrameworkStageResult {
+            health: degraded_health(
+                ID,
+                "Dart-level analysis: not performed (Blutter source tree present; compiled executable not found)",
+                Some("Run `python tools/blutter/scripts/init_env_win.py` to build Blutter or pass --blutter-path <blutter.exe>".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    }
+
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
     let adapter = adapter.with_binary(binary).with_timeout(timeout);
-    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
-    let res = adapter.run(ctx, &tool_wd).await;
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
     let hint = install_hint(tm, ID);
     let health = health_from_result(ID, &res, hint.as_deref());
     match res {
@@ -3827,10 +3869,31 @@ async fn run_unity_stage(
         }
     };
 
+    // Avoid spawning a source directory or raw .py script directly on Windows (os error 193).
+    if binary.is_dir()
+        || binary
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+    {
+        return FrameworkStageResult {
+            health: degraded_health(
+                ID,
+                "Dart-level analysis: not performed (Blutter source tree present; compiled executable not found)",
+                Some("Run `python tools/blutter/scripts/init_env_win.py` to build Blutter or pass --blutter-path <blutter.exe>".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    }
+
+    let mut abs_ctx = ctx.clone();
+    abs_ctx.input_path = absolutize_path(&ctx.input_path);
+    abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
     let adapter = adapter.with_binary(binary).with_timeout(timeout);
-    let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
+    let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
-    let res = adapter.run(ctx, &tool_wd).await;
+    let res = adapter.run(&abs_ctx, &tool_wd).await;
     let hint = install_hint(tm, "il2cppdumper");
     let health = health_from_result(ID, &res, hint.as_deref());
     match res {
