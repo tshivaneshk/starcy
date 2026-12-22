@@ -303,6 +303,22 @@ fn moglog_unicode_and_embedded_so_endpoints_suppressed_wp4() {
 }
 
 #[test]
+fn moglog_read_gservices_is_normal_permission_wp5() {
+    assert!(starcy_native::is_normal_permission(
+        "com.google.android.providers.gsf.permission.READ_GSERVICES"
+    ));
+    assert!(starcy_native::is_normal_permission(
+        "android.permission.ACCESS_NETWORK_STATE"
+    ));
+    assert!(starcy_native::is_ignored_library_permission(
+        "com.example.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+    ));
+    assert!(!starcy_native::is_normal_permission(
+        "android.permission.CAMERA"
+    ));
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

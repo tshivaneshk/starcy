@@ -1,0 +1,112 @@
+# Data-driven Android permission -> DEX/library API indicators (WP5).
+# Used by starcy_native::dex_meta as the single primary permission-usage engine.
+
+normal_permissions = [
+    "android.permission.VIBRATE",
+    "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.WAKE_LOCK",
+    "android.permission.INTERNET",
+    "com.google.android.providers.gsf.permission.READ_GSERVICES",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.FOREGROUND_SERVICE",
+]
+
+ignore_suffixes = [
+    ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+]
+
+[permissions]
+"android.permission.ACCESS_NETWORK_STATE" = [
+    "Landroid/net/ConnectivityManager;",
+    "Landroid/net/NetworkCapabilities;",
+    "Landroidx/work/",
+    "androidx/work/",
+    "getActiveNetworkInfo",
+]
+"android.permission.USE_BIOMETRIC" = [
+    "Landroid/hardware/biometrics/BiometricPrompt;",
+    "Landroidx/biometric/",
+    "androidx/biometric/",
+]
+"android.permission.USE_FINGERPRINT" = [
+    "Landroid/hardware/fingerprint/FingerprintManager;",
+    "Landroidx/biometric/",
+    "androidx/biometric/",
+]
+"android.permission.VIBRATE" = [
+    "Landroid/os/Vibrator;",
+    "Landroid/os/VibrationEffect;",
+]
+"android.permission.RECEIVE_BOOT_COMPLETED" = [
+    "BOOT_COMPLETED",
+    "Landroidx/work/",
+    "Landroid/app/AlarmManager;",
+]
+"android.permission.POST_NOTIFICATIONS" = [
+    "Landroid/app/NotificationManager;",
+    "Landroidx/core/app/NotificationManagerCompat;",
+    "Lcom/google/firebase/messaging/",
+]
+"android.permission.WAKE_LOCK" = [
+    "Landroid/os/PowerManager$WakeLock;",
+    "Landroid/os/PowerManager;",
+    "Landroidx/work/",
+]
+"android.permission.INTERNET" = [
+    "Ljava/net/HttpURLConnection;",
+    "Ljava/net/URL;",
+    "Ljava/net/Socket;",
+    "Lokhttp3/",
+    "Landroid/webkit/WebView;",
+    "Lio/flutter/",
+]
+"android.permission.CAMERA" = [
+    "Landroid/hardware/Camera;",
+    "Landroid/hardware/camera2/CameraManager;",
+    "Landroidx/camera/",
+    "androidx/camera/",
+]
+"android.permission.RECORD_AUDIO" = [
+    "Landroid/media/AudioRecord;",
+    "Landroid/media/MediaRecorder;",
+]
+"android.permission.ACCESS_FINE_LOCATION" = [
+    "Landroid/location/LocationManager;",
+    "com/google/android/gms/location/",
+]
+"android.permission.ACCESS_COARSE_LOCATION" = [
+    "Landroid/location/LocationManager;",
+    "com/google/android/gms/location/",
+]
+"android.permission.READ_CONTACTS" = [
+    "ContactsContract",
+    "content://com.android.contacts",
+]
+"android.permission.WRITE_CONTACTS" = [
+    "ContactsContract",
+    "content://com.android.contacts",
+]
+"android.permission.SEND_SMS" = [
+    "Landroid/telephony/SmsManager;",
+    "sendTextMessage",
+]
+"android.permission.READ_SMS" = [
+    "content://sms",
+    "Landroid/provider/Telephony$Sms;",
+]
+"android.permission.READ_PHONE_STATE" = [
+    "Landroid/telephony/TelephonyManager;",
+    "getDeviceId",
+    "getImei",
+]
+"android.permission.BLUETOOTH" = [
+    "Landroid/bluetooth/BluetoothAdapter;",
+]
+"android.permission.BLUETOOTH_CONNECT" = [
+    "Landroid/bluetooth/BluetoothAdapter;",
+    "Landroid/bluetooth/BluetoothDevice;",
+]
+"android.permission.NFC" = [
+    "Landroid/nfc/NfcAdapter;",
+    "Landroid/nfc/tech/IsoDep;",
+]

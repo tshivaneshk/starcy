@@ -1078,6 +1078,41 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         });
     }
 
+    // WP5: reconcile unused-permission findings (ignore AndroidX custom perms, cap normal perms at Info).
+    let mut kept_findings = Vec::with_capacity(report.findings.len());
+    for mut f in report.findings.drain(..) {
+        if f.rule_id == "androguard.unused-permission"
+            || f.rule_id == "android.manifest.unused_permission"
+        {
+            let perm = f
+                .evidence
+                .first()
+                .and_then(|e| e.symbol.as_deref())
+                .unwrap_or(&f.title)
+                .to_string();
+            if starcy_native::is_ignored_library_permission(&perm) {
+                report.suppressed.push(SuppressedFinding {
+                    rule_id: f.rule_id,
+                    title: f.title,
+                    original_severity: f.severity,
+                    reason: "Library-declared custom permission (AndroidX)".to_string(),
+                    applies_to: "androguard.unused-permission".to_string(),
+                    location: Some("AndroidManifest.xml".to_string()),
+                    source: f.sources.first().cloned(),
+                });
+                continue;
+            }
+            if starcy_native::is_normal_permission(&perm) {
+                f.severity = Severity::Info;
+                if !f.tags.iter().any(|t| t == "normal_permission") {
+                    f.tags.push("normal_permission".to_string());
+                }
+            }
+        }
+        kept_findings.push(f);
+    }
+    report.findings = kept_findings;
+
     // WP3: apply data-driven origin attribution and severity ceilings before scoring.
     let origin_resolver = crate::origin::OriginResolver::new(
         Some(&report.metadata.package_name),

@@ -19,8 +19,9 @@ pub use checksec::{
     resolve_native_lib_role, ElfAnalysis, EmbeddedLibVersion, CHECKSEC_TOOL_NAME, PAGE_SIZE_16K,
 };
 pub use dex_meta::{
-    compute_unused_permissions, descriptor_to_dotted, is_dex_magic, parse_dex_bytes, parse_dex_dir,
-    parse_dex_file, DexMetadata,
+    compute_unused_permissions, descriptor_to_dotted, is_dex_magic, is_ignored_library_permission,
+    is_normal_permission, parse_dex_bytes, parse_dex_dir, parse_dex_file,
+    reconcile_unused_permissions, DexMetadata,
 };
 pub use error::NativeError;
 pub use framework::{

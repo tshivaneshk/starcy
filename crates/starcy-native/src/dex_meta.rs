@@ -7,8 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use starcy_model::{
+    compute_finding_id, Category, Confidence, Evidence, Finding, Origin, Reachability, Remediation,
+    Severity, Standards, SuppressedFinding,
+};
 use walkdir::WalkDir;
 
 use crate::error::NativeError;
@@ -277,20 +282,197 @@ pub fn parse_dex_dir(extracted_dir: &Path) -> Result<DexMetadata, NativeError> {
     Ok(merged)
 }
 
+const DEFAULT_PERMISSION_MAP_TOML: &str = include_str!("../../../rules/permission_api_map.toml");
+
+#[derive(Debug, Default, Deserialize)]
+struct PermissionApiMapDoc {
+    #[serde(default)]
+    normal_permissions: Vec<String>,
+    #[serde(default)]
+    ignore_suffixes: Vec<String>,
+    #[serde(default)]
+    permissions: BTreeMap<String, Vec<String>>,
+}
+
+fn load_permission_map() -> &'static PermissionApiMapDoc {
+    static DOC: OnceLock<PermissionApiMapDoc> = OnceLock::new();
+    DOC.get_or_init(|| toml::from_str(DEFAULT_PERMISSION_MAP_TOML).unwrap_or_default())
+}
+
+/// Returns true for library-declared custom permissions (e.g. AndroidX
+/// `<pkg>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`) that should be ignored (WP5).
+pub fn is_ignored_library_permission(perm: &str) -> bool {
+    let trimmed = perm.trim();
+    load_permission_map()
+        .ignore_suffixes
+        .iter()
+        .any(|suffix| trimmed.ends_with(suffix))
+}
+
+/// Returns true for normal-protection permissions that are `Info` at most (WP5).
+pub fn is_normal_permission(perm: &str) -> bool {
+    let trimmed = perm.trim();
+    load_permission_map()
+        .normal_permissions
+        .iter()
+        .any(|n| n == trimmed)
+}
+
 /// Returns declared permissions that have a known API mapping but zero hits in `meta`.
 ///
-/// Only evaluates permissions present in the built-in heuristic map to avoid false positives
-/// on platform/custom permissions.
+/// Only evaluates permissions present in `rules/permission_api_map.toml` (and skips
+/// library-declared custom permissions like `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`).
 pub fn compute_unused_permissions(declared: &[String], meta: &DexMetadata) -> Vec<String> {
-    let mapped_perms: BTreeSet<&str> = PERMISSION_API_RULES.iter().map(|(p, _)| *p).collect();
+    let map = load_permission_map();
     let mut unused = BTreeSet::new();
     for perm in declared {
         let p = perm.trim();
-        if mapped_perms.contains(p) && !meta.permission_api_map.contains_key(p) {
+        if is_ignored_library_permission(p) {
+            continue;
+        }
+        if (map.permissions.contains_key(p) || PERMISSION_API_RULES.iter().any(|(rp, _)| *rp == p))
+            && !meta.permission_api_map.contains_key(p)
+        {
             unused.insert(p.to_string());
         }
     }
     unused.into_iter().collect()
+}
+
+/// Reconciles `dex_meta` (primary) and `androguard` (secondary) unused-permission lists (WP5).
+///
+/// - Library-declared custom permissions (e.g. `.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`)
+///   are suppressed with reason `"Library-declared custom permission (AndroidX)"`.
+/// - Permissions flagged by Androguard but used per `dex_meta` are marked `Disputed` and
+///   suppressed with no active finding.
+/// - Truly unused normal-protection permissions emit 1 `Info` finding per permission.
+/// - Truly unused dangerous/special permissions emit 1 `Low` finding per permission.
+pub fn reconcile_unused_permissions(
+    declared: &[String],
+    dex_meta: &DexMetadata,
+    androguard_unused: &[String],
+) -> (Vec<Finding>, Vec<SuppressedFinding>) {
+    let dex_unused: BTreeSet<String> = compute_unused_permissions(declared, dex_meta)
+        .into_iter()
+        .collect();
+    let andro_unused: BTreeSet<String> = androguard_unused
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut findings = Vec::new();
+    let mut suppressed = Vec::new();
+    let mut candidates = BTreeSet::new();
+    candidates.extend(dex_unused.iter().cloned());
+    candidates.extend(andro_unused.iter().cloned());
+
+    for perm in candidates {
+        if is_ignored_library_permission(&perm) {
+            suppressed.push(SuppressedFinding {
+                rule_id: "android.manifest.unused_permission".to_string(),
+                title: format!("Ignored library-declared permission: {perm}"),
+                original_severity: Severity::Info,
+                reason: "Library-declared custom permission (AndroidX)".to_string(),
+                applies_to: "android.manifest.unused_permission".to_string(),
+                location: Some("AndroidManifest.xml".to_string()),
+                source: Some("dex_meta".to_string()),
+            });
+            continue;
+        }
+
+        let in_dex_unused = dex_unused.contains(&perm);
+        let in_andro_unused = andro_unused.contains(&perm);
+        let used_by_dex = dex_meta.permission_api_map.contains_key(&perm);
+
+        if in_andro_unused && used_by_dex {
+            suppressed.push(SuppressedFinding {
+                rule_id: "androguard.unused-permission".to_string(),
+                title: format!("Disputed unused permission: {perm}"),
+                original_severity: Severity::Low,
+                reason: "Disputed between dex_meta and androguard (library-mediated or DEX API usage detected)".to_string(),
+                applies_to: "androguard.unused-permission".to_string(),
+                location: Some("AndroidManifest.xml".to_string()),
+                source: Some("dex_meta".to_string()),
+            });
+            continue;
+        }
+
+        if !in_dex_unused && !in_andro_unused {
+            continue;
+        }
+
+        let is_normal = is_normal_permission(&perm);
+        let severity = if is_normal {
+            Severity::Info
+        } else {
+            Severity::Low
+        };
+        let mut tags = vec!["permissions".to_string(), "manifest".to_string()];
+        if is_normal {
+            tags.push("normal_permission".to_string());
+        }
+
+        let rule_id = "android.manifest.unused_permission".to_string();
+        let id = compute_finding_id(&rule_id, "AndroidManifest.xml", None, &perm);
+        findings.push(Finding {
+            id,
+            rule_id,
+            title: format!("Unused declared permission: {perm}"),
+            category: Category::Privacy,
+            severity,
+            confidence: if in_dex_unused && in_andro_unused {
+                Confidence::High
+            } else {
+                Confidence::Medium
+            },
+            summary: format!(
+                "Permission `{perm}` is declared in AndroidManifest.xml with no matching API or library usage detected in DEX."
+            ),
+            impact: if is_normal {
+                "Informational only: normal-protection permission poses minimal standalone risk."
+                    .to_string()
+            } else {
+                "Declaring unused dangerous/special permissions violates least privilege and expands review surface."
+                    .to_string()
+            },
+            evidence: vec![Evidence {
+                file: "AndroidManifest.xml".to_string(),
+                line_range: None,
+                snippet: format!("<uses-permission android:name=\"{perm}\" />"),
+                tool: "dex_meta".to_string(),
+                jadx_link: None,
+                symbol: Some(perm.clone()),
+            }],
+            remediation: Remediation {
+                summary: format!("Verify whether `{perm}` is required at runtime (including native/Dart code); if unused, remove it from AndroidManifest.xml."),
+                severity_justification: if is_normal {
+                    "Normal-protection permission capped at Info (WP5).".to_string()
+                } else {
+                    "Dangerous/special permission with no observed DEX API usage.".to_string()
+                },
+                code_fix: None,
+                effort: "low".to_string(),
+                references: Vec::new(),
+            },
+            standards: Standards {
+                masvs: vec!["MASVS-PLATFORM-1".to_string()],
+                mastg: Vec::new(),
+                cwe: vec!["CWE-250".to_string()],
+                cvss_score: None,
+                cvss_vector: None,
+            },
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec!["dex_meta".to_string()],
+            tags,
+            occurrences: Vec::new(),
+            origin: Origin::FirstParty,
+            origin_reason: "App-level configuration file 'androidmanifest.xml'".to_string(),
+        });
+    }
+
+    (findings, suppressed)
 }
 
 /// Converts a DEX class descriptor (`Lcom/example/Foo;`) into dotted form (`com.example.Foo`).
@@ -426,6 +608,16 @@ fn classify_strings(
             for &ind in indicators {
                 if s.contains(ind) {
                     perm_sets.entry(perm).or_default().insert(ind.to_string());
+                }
+            }
+        }
+        for (perm, indicators) in &load_permission_map().permissions {
+            for ind in indicators {
+                if s.contains(ind.as_str()) {
+                    perm_sets
+                        .entry(perm.as_str())
+                        .or_default()
+                        .insert(ind.clone());
                 }
             }
         }
@@ -568,5 +760,62 @@ mod tests {
         let meta = parse_dex_bytes(&corrupt).expect("gracefully bounded");
         assert!(meta.class_names.is_empty());
         assert_eq!(meta.string_count, 0);
+    }
+
+    #[test]
+    fn reconciles_library_mediated_disputed_normal_and_unused_permissions_wp5() {
+        let strings = [
+            "Landroid/net/ConnectivityManager;",
+            "Landroidx/biometric/BiometricPrompt;",
+        ];
+        let dex = build_synthetic_dex(&strings, &[]);
+        let meta = parse_dex_bytes(&dex).expect("valid dex");
+
+        let declared = vec![
+            "android.permission.ACCESS_NETWORK_STATE".to_string(),
+            "android.permission.USE_BIOMETRIC".to_string(),
+            "com.example.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION".to_string(),
+            "com.google.android.providers.gsf.permission.READ_GSERVICES".to_string(),
+            "android.permission.CAMERA".to_string(),
+        ];
+        let androguard_unused = vec![
+            "android.permission.ACCESS_NETWORK_STATE".to_string(),
+            "android.permission.USE_BIOMETRIC".to_string(),
+            "com.example.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION".to_string(),
+            "com.google.android.providers.gsf.permission.READ_GSERVICES".to_string(),
+        ];
+
+        let (findings, suppressed) =
+            reconcile_unused_permissions(&declared, &meta, &androguard_unused);
+
+        // Disputed (used by dex_meta) and AndroidX custom perm must be suppressed, not active.
+        assert!(findings
+            .iter()
+            .all(|f| !f.title.contains("ACCESS_NETWORK_STATE")
+                && !f.title.contains("USE_BIOMETRIC")
+                && !f.title.contains("DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")));
+        assert_eq!(suppressed.len(), 3);
+        assert!(suppressed
+            .iter()
+            .any(|s| s.title.contains("Disputed") && s.reason.contains("Disputed")));
+        assert!(suppressed
+            .iter()
+            .any(|s| s.title.contains("DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")));
+
+        // Normal permission capped at Info; dangerous permission is Low; 1 evidence item each.
+        let read_g = findings
+            .iter()
+            .find(|f| f.title.contains("READ_GSERVICES"))
+            .expect("READ_GSERVICES present");
+        assert_eq!(read_g.severity, Severity::Info);
+        assert!(read_g.tags.iter().any(|t| t == "normal_permission"));
+        assert_eq!(read_g.evidence.len(), 1);
+
+        let cam = findings
+            .iter()
+            .find(|f| f.title.contains("CAMERA"))
+            .expect("CAMERA present");
+        assert_eq!(cam.severity, Severity::Low);
+        assert_eq!(cam.evidence.len(), 1);
     }
 }
