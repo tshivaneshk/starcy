@@ -782,6 +782,7 @@ mod tests {
             ecosystem: Some("maven".to_string()),
             location: None,
             licenses: Vec::new(),
+            cve_status: None,
         }];
         let sbom_res = index.classify_sbom(&sbom);
         assert_eq!(
@@ -847,6 +848,7 @@ mod tests {
             ecosystem: Some("maven".to_string()),
             location: None,
             licenses: Vec::new(),
+            cve_status: None,
         }];
         let graph = CallGraph::from_edges(&edges);
         let index = graph.compute_exported_reachability(&exported);

@@ -57,6 +57,7 @@ fn sample_component(name: &str, version: &str) -> SbomComponent {
         ecosystem: Some("maven".to_string()),
         location: Some("gradle.lockfile".to_string()),
         licenses: Vec::new(),
+        cve_status: None,
     }
 }
 

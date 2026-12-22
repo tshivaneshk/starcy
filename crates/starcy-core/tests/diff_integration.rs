@@ -134,6 +134,7 @@ fn compute_diff_classifies_findings_score_components_and_advisories(
                 ecosystem: Some("maven".to_string()),
                 location: None,
                 licenses: Vec::new(),
+                cve_status: None,
             },
             SbomComponent {
                 name: "shared-lib".to_string(),
@@ -142,6 +143,7 @@ fn compute_diff_classifies_findings_score_components_and_advisories(
                 ecosystem: Some("maven".to_string()),
                 location: None,
                 licenses: Vec::new(),
+                cve_status: None,
             },
         ],
     );
@@ -173,6 +175,7 @@ fn compute_diff_classifies_findings_score_components_and_advisories(
                 ecosystem: Some("maven".to_string()),
                 location: None,
                 licenses: Vec::new(),
+                cve_status: None,
             },
             SbomComponent {
                 name: "shared-lib".to_string(),
@@ -181,6 +184,7 @@ fn compute_diff_classifies_findings_score_components_and_advisories(
                 ecosystem: Some("maven".to_string()),
                 location: None,
                 licenses: Vec::new(),
+                cve_status: None,
             },
         ],
     );

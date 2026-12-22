@@ -242,6 +242,7 @@ fn sample_report(reversed: bool) -> Report {
             ecosystem: Some("maven".to_string()),
             location: Some("META-INF/com.example_netlib.version".to_string()),
             licenses: vec!["Apache-2.0".to_string()],
+            cve_status: None,
         },
         SbomComponent {
             name: "core-util".to_string(),
@@ -250,6 +251,7 @@ fn sample_report(reversed: bool) -> Report {
             ecosystem: Some("maven".to_string()),
             location: Some("META-INF/org.sample_core-util.version".to_string()),
             licenses: vec!["MIT".to_string()],
+            cve_status: None,
         },
     ];
 

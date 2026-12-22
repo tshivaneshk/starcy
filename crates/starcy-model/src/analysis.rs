@@ -38,6 +38,15 @@ pub struct StageHealth {
     pub stderr: Option<String>,
 }
 
+/// Tri-state CVE check status so reports never show `0` CVEs when intel is offline (WP7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CveCheckStatus {
+    Checked { count: usize },
+    NotChecked { reason: String },
+    Error { message: String },
+}
+
 /// Software Bill of Materials component entry (CycloneDX / Syft).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SbomComponent {
@@ -58,6 +67,9 @@ pub struct SbomComponent {
     /// Declared license expression(s).
     #[serde(default)]
     pub licenses: Vec<String>,
+    /// Tri-state CVE check status (WP7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cve_status: Option<CveCheckStatus>,
 }
 
 /// Role of a native shared library used for framework-aware hardening analysis (WP2).

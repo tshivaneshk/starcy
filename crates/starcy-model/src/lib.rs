@@ -10,9 +10,9 @@ pub mod id;
 pub mod report;
 
 pub use analysis::{
-    BehaviorChain, CallEdge, CallGraphIndex, CallGraphMeta, ChecksecResult, EndpointKind,
-    NativeLibInfo, NativeLibRole, NetworkEndpoint, NetworkSecurityConfigSummary, NscDomainRule,
-    NscPinSet, SbomComponent, SecretFinding, StageHealth, StageStatus, TaintPath,
+    BehaviorChain, CallEdge, CallGraphIndex, CallGraphMeta, ChecksecResult, CveCheckStatus,
+    EndpointKind, NativeLibInfo, NativeLibRole, NetworkEndpoint, NetworkSecurityConfigSummary,
+    NscDomainRule, NscPinSet, SbomComponent, SecretFinding, StageHealth, StageStatus, TaintPath,
 };
 pub use component::{
     AppMetadata, CertInfo, Component, ComponentKind, DeepLink, ExportedComponent, FrameworkKind,

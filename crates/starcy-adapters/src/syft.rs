@@ -152,6 +152,7 @@ pub fn parse_syft_cyclonedx(json_output: &str) -> Result<Vec<SbomComponent>, Ada
                 ecosystem,
                 location,
                 licenses,
+                cve_status: None,
             })
         })
         .collect();

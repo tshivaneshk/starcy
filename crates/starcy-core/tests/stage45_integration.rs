@@ -148,6 +148,7 @@ fn stage4_three_tool_dedup_and_reachability() {
         ecosystem: Some("Maven".to_string()),
         location: None,
         licenses: Vec::new(),
+        cve_status: None,
     }];
     let exported = vec![ExportedComponent {
         name: "com.example.MainActivity".to_string(),

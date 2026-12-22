@@ -249,6 +249,7 @@ mod tests {
                 ecosystem: Some("maven".to_string()),
                 location: None,
                 licenses: Vec::new(),
+                cve_status: None,
             },
             SbomComponent {
                 name: "org.example.dead:deadlib".to_string(),
@@ -257,6 +258,7 @@ mod tests {
                 ecosystem: Some("maven".to_string()),
                 location: None,
                 licenses: Vec::new(),
+                cve_status: None,
             },
         ];
 

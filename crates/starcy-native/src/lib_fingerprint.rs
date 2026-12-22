@@ -9,8 +9,14 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
-use starcy_model::SbomComponent;
+use regex::Regex;
+use serde::Deserialize;
+use starcy_model::{
+    compute_finding_id, Category, Confidence, Evidence, Finding, Origin, Reachability, Remediation,
+    SbomComponent, Severity, Standards,
+};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
@@ -207,6 +213,7 @@ pub fn fingerprint_package_prefixes(class_names: &[String]) -> Vec<SbomComponent
                     ecosystem: Some("maven".to_string()),
                     location: Some("dex:package-prefix".to_string()),
                     licenses: Vec::new(),
+                    cve_status: None,
                 });
                 break;
             }
@@ -250,30 +257,193 @@ fn is_fingerprint_candidate(norm_rel_path: &str) -> bool {
             || lower == "meta-inf/manifest.mf")
 }
 
+const DEFAULT_ANDROIDX_LATEST_TOML: &str = include_str!("../../../rules/androidx_latest.toml");
+
+#[derive(Debug, Default, Deserialize)]
+struct AndroidxLatestDoc {
+    #[serde(default)]
+    latest: BTreeMap<String, String>,
+}
+
+fn load_latest_versions() -> &'static BTreeMap<String, String> {
+    static MAP: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        toml::from_str::<AndroidxLatestDoc>(DEFAULT_ANDROIDX_LATEST_TOML)
+            .map(|d| d.latest)
+            .unwrap_or_default()
+    })
+}
+
+/// Validates a component version against `^\d+(\.\d+){0,3}([-+.][A-Za-z0-9.]+)?$` (WP7).
+/// Rejects unresolved Gradle placeholder strings such as
+/// `task ':arch:core:core-runtime:writeVersionFile' property 'version'`.
+pub fn is_valid_version(v: &str) -> bool {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let trimmed = v.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    RE.get_or_init(|| Regex::new(r"^\d+(\.\d+){0,3}([-+.][A-Za-z0-9.]+)?$").ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(trimmed))
+}
+
+fn sanitize_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_valid_version(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_version_tuple(v: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = v.trim().split(['.', '-', '+']);
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Flags stale or pre-release dependencies using the bundled `rules/androidx_latest.toml`
+/// table (informational signal, distinct from CVEs) (WP7).
+pub fn detect_outdated_or_prerelease_components(sbom: &[SbomComponent]) -> Vec<Finding> {
+    let latest_map = load_latest_versions();
+    let mut findings = Vec::new();
+    for comp in sbom {
+        let Some(ver) = comp.version.as_deref() else {
+            continue;
+        };
+        if !is_valid_version(ver) {
+            continue;
+        }
+        let ver_lower = ver.to_ascii_lowercase();
+        let is_prerelease = ver_lower.contains("-alpha")
+            || ver_lower.contains("-beta")
+            || ver_lower.contains("-rc");
+        let latest = latest_map.get(&comp.name);
+        let is_stale = latest.is_some_and(|lat| {
+            matches!(
+                (parse_version_tuple(ver), parse_version_tuple(lat)),
+                (Some(cur), Some(tgt)) if cur < tgt
+            )
+        });
+
+        if !is_prerelease && !is_stale {
+            continue;
+        }
+        let rule_id = "sbom.outdated_dependency";
+        let loc = comp.location.as_deref().unwrap_or("META-INF");
+        let title = if is_prerelease {
+            format!("Pre-release dependency: {} {ver}", comp.name)
+        } else {
+            let lat_str = latest.map(String::as_str).unwrap_or("latest");
+            format!(
+                "Stale dependency: {} {ver} (latest known: {lat_str})",
+                comp.name
+            )
+        };
+        let id = compute_finding_id(rule_id, loc, None, &comp.name);
+        findings.push(Finding {
+            id,
+            rule_id: rule_id.to_string(),
+            title: title.clone(),
+            category: Category::SupplyChain,
+            severity: if is_prerelease {
+                Severity::Low
+            } else {
+                Severity::Info
+            },
+            confidence: Confidence::High,
+            summary: title,
+            impact:
+                "Outdated or pre-release libraries may lack security patches or stability fixes."
+                    .to_string(),
+            evidence: vec![Evidence {
+                file: loc.to_string(),
+                line_range: None,
+                snippet: format!("{} @ {ver}", comp.name),
+                tool: "lib_fingerprint".to_string(),
+                jadx_link: None,
+                symbol: Some(comp.name.clone()),
+            }],
+            remediation: Remediation {
+                summary: match latest {
+                    Some(lat) => format!(
+                        "Upgrade `{}` from `{ver}` to `{lat}` (or newer stable release).",
+                        comp.name
+                    ),
+                    None => format!(
+                        "Upgrade pre-release `{}` (`{ver}`) to a stable release.",
+                        comp.name
+                    ),
+                },
+                severity_justification:
+                    "Stale/pre-release dependency signal (not a confirmed CVE).".to_string(),
+                code_fix: None,
+                effort: "low".to_string(),
+                references: Vec::new(),
+            },
+            standards: Standards {
+                masvs: vec!["MASVS-CODE-3".to_string()],
+                mastg: Vec::new(),
+                cwe: vec!["CWE-1104".to_string()],
+                ..Standards::default()
+            },
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec!["lib_fingerprint".to_string()],
+            tags: vec![
+                "sbom".to_string(),
+                if is_prerelease {
+                    "prerelease".to_string()
+                } else {
+                    "stale".to_string()
+                },
+            ],
+            occurrences: Vec::new(),
+            origin: Origin::Library {
+                name: comp.name.clone(),
+                version: Some(ver.to_string()),
+            },
+            origin_reason: "Matched SBOM component".to_string(),
+        });
+    }
+    findings
+}
+
 fn parse_version_file(norm_path: &str, content: &str) -> Option<SbomComponent> {
     let file_name = Path::new(norm_path).file_name()?.to_str()?;
     let stem = file_name.strip_suffix(".version")?;
-    let version = content
+    let raw_version = content
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    let version = sanitize_version(raw_version);
 
     let (group, artifact) = split_version_file_stem(stem);
     let (name, purl) = match group {
         Some(g) => (
             format!("{g}:{artifact}"),
-            Some(build_maven_purl(&g, &artifact, Some(version))),
+            Some(build_maven_purl(&g, &artifact, version.as_deref())),
         ),
         None => (artifact.clone(), None),
     };
 
     Some(SbomComponent {
         name,
-        version: Some(version.to_string()),
+        version,
         purl,
         ecosystem: Some("maven".to_string()),
         location: Some(norm_path.to_string()),
         licenses: Vec::new(),
+        cve_status: None,
     })
 }
 
@@ -307,7 +477,7 @@ fn parse_pom_properties(norm_path: &str, content: &str) -> Option<SbomComponent>
         match key {
             "groupId" => group_id = Some(val.to_string()),
             "artifactId" => artifact_id = Some(val.to_string()),
-            "version" => version = Some(val.to_string()),
+            "version" => version = sanitize_version(val),
             _ => {}
         }
     }
@@ -328,6 +498,7 @@ fn parse_pom_properties(norm_path: &str, content: &str) -> Option<SbomComponent>
         ecosystem: Some("maven".to_string()),
         location: Some(norm_path.to_string()),
         licenses: Vec::new(),
+        cve_status: None,
     })
 }
 
@@ -371,6 +542,7 @@ fn parse_manifest_mf(norm_path: &str, content: &str) -> Option<SbomComponent> {
         ecosystem: Some("maven".to_string()),
         location: Some(norm_path.to_string()),
         licenses: Vec::new(),
+        cve_status: None,
     })
 }
 
@@ -498,5 +670,55 @@ mod tests {
         assert_eq!(comps.len(), 2);
         assert_eq!(comps[0].name, "androidx.webkit:webkit");
         assert_eq!(comps[1].name, "org.json:json");
+    }
+
+    #[test]
+    fn validates_versions_and_flags_stale_prerelease_wp7() {
+        assert!(is_valid_version("1.2.3"));
+        assert!(is_valid_version("1.3.0-rc01"));
+        assert!(is_valid_version("20231013"));
+        assert!(!is_valid_version(
+            "task ':arch:core:core-runtime:writeVersionFile' property 'version'"
+        ));
+        assert!(!is_valid_version("${project.version}"));
+
+        let comp = parse_version_file(
+            "META-INF/androidx.arch.core_core-runtime.version",
+            "task ':arch:core:core-runtime:writeVersionFile' property 'version'\n",
+        )
+        .expect("parsed");
+        assert_eq!(
+            comp.version, None,
+            "garbage Gradle placeholder must be rejected"
+        );
+
+        let sbom = vec![
+            SbomComponent {
+                name: "androidx.appcompat:appcompat".to_string(),
+                version: Some("1.2.0".to_string()),
+                purl: None,
+                ecosystem: Some("maven".to_string()),
+                location: Some("META-INF/androidx.appcompat_appcompat.version".to_string()),
+                licenses: Vec::new(),
+                cve_status: None,
+            },
+            SbomComponent {
+                name: "androidx.credentials:credentials".to_string(),
+                version: Some("1.3.0-rc01".to_string()),
+                purl: None,
+                ecosystem: Some("maven".to_string()),
+                location: Some("META-INF/androidx.credentials_credentials.version".to_string()),
+                licenses: Vec::new(),
+                cve_status: None,
+            },
+        ];
+        let findings = detect_outdated_or_prerelease_components(&sbom);
+        assert_eq!(findings.len(), 2);
+        assert!(findings
+            .iter()
+            .any(|f| f.title.contains("Stale dependency")));
+        assert!(findings
+            .iter()
+            .any(|f| f.title.contains("Pre-release dependency")));
     }
 }

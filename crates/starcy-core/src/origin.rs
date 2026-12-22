@@ -361,6 +361,7 @@ mod tests {
             ecosystem: Some("maven".to_string()),
             location: None,
             licenses: Vec::new(),
+            cve_status: None,
         }];
         let resolver = OriginResolver::new(
             Some("com.example.app"),

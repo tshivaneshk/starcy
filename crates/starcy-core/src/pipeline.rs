@@ -1116,6 +1116,20 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
     report.findings = kept_findings;
 
+    // WP7: sanitize invalid SBOM versions and emit stale/pre-release dependency signals.
+    for comp in &mut report.sbom {
+        if let Some(ref v) = comp.version {
+            if !starcy_native::is_valid_version(v) {
+                comp.version = None;
+            }
+        }
+    }
+    report
+        .findings
+        .extend(starcy_native::detect_outdated_or_prerelease_components(
+            &report.sbom,
+        ));
+
     // WP3: apply data-driven origin attribution and severity ceilings before scoring.
     let origin_resolver = crate::origin::OriginResolver::new(
         Some(&report.metadata.package_name),

@@ -319,6 +319,14 @@ fn moglog_read_gservices_is_normal_permission_wp5() {
 }
 
 #[test]
+fn moglog_sbom_version_validation_rejects_gradle_placeholder_wp7() {
+    assert!(!starcy_native::is_valid_version(
+        "task ':arch:core:core-runtime:writeVersionFile' property 'version'"
+    ));
+    assert!(starcy_native::is_valid_version("4.12.0"));
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

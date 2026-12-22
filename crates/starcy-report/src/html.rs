@@ -1503,6 +1503,17 @@ fn render_sbom(out: &mut String, report: &Report) {
         return;
     }
 
+    let intel_offline = report.stage_health.iter().any(|s| {
+        (s.stage.contains("intel") || s.stage == "osv-scanner")
+            && matches!(
+                s.status,
+                StageStatus::Degraded | StageStatus::Failed | StageStatus::Skipped
+            )
+    });
+    if intel_offline {
+        out.push_str("<div class=\"card mb-2\" id=\"intel-offline-banner\"><strong>Vulnerability intel unavailable / offline.</strong> CVE counts are shown as <em>Not checked (offline)</em> rather than 0. Run <code>starcy intel update</code> when online.</div>\n");
+    }
+
     out.push_str("<div class=\"card table-wrap\"><table id=\"sbom-table\" class=\"data-table sortable-table\"><thead><tr>");
     let headers = [
         ("Component", "text"),
@@ -1562,10 +1573,15 @@ fn render_sbom(out: &mut String, report: &Report) {
         } else {
             comp.licenses.join(", ")
         };
-        let cve_ids = if matching_cves.is_empty() {
-            "0".to_string()
-        } else {
-            matching_cves.len().to_string()
+        let cve_ids = match &comp.cve_status {
+            Some(starcy_model::CveCheckStatus::Checked { count }) => count.to_string(),
+            Some(starcy_model::CveCheckStatus::NotChecked { reason }) => {
+                format!("Not checked ({})", escape_html(reason))
+            }
+            Some(starcy_model::CveCheckStatus::Error { .. }) => "Error".to_string(),
+            None if !matching_cves.is_empty() => matching_cves.len().to_string(),
+            None if intel_offline => "Not checked (offline)".to_string(),
+            None => "0".to_string(),
         };
         let epss_text = max_epss
             .map(|v| format!("{:.1}%", v * 100.0))
@@ -1575,7 +1591,7 @@ fn render_sbom(out: &mut String, report: &Report) {
             out,
             "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td data-val=\"{}\">{cve_ids}</td><td data-val=\"{}\">{epss_text}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
             escape_html(&comp.name),
-            escape_html(comp.version.as_deref().unwrap_or("—")),
+            escape_html(comp.version.as_deref().unwrap_or("unknown")),
             escape_html(comp.ecosystem.as_deref().unwrap_or("—")),
             escape_html(&licenses),
             matching_cves.len(),
@@ -1590,33 +1606,7 @@ fn render_sbom(out: &mut String, report: &Report) {
         );
     }
 
-    out.push_str("</tbody></table></div>\n");
-
-    let _ = writeln!(
-        out,
-        "<details class=\"card mt-2\" id=\"suppressed-audit\"><summary class=\"card-title\">Suppressed ({})</summary>",
-        report.suppressed.len()
-    );
-    if report.suppressed.is_empty() {
-        out.push_str("<p class=\"muted\">No findings or signals were suppressed by policy.</p>");
-    } else {
-        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Rule</th><th>Title</th><th>Orig. Severity</th><th>Applies To</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
-        for s in &report.suppressed {
-            let loc = s.location.as_deref().unwrap_or("—");
-            let _ = writeln!(
-                out,
-                "<tr><td class=\"mono small\">{}</td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
-                escape_html(&s.rule_id),
-                escape_html(&s.title),
-                severity_label(s.original_severity),
-                escape_html(&s.applies_to),
-                escape_html(&s.reason),
-                escape_html(loc),
-            );
-        }
-        out.push_str("</tbody></table></div>");
-    }
-    out.push_str("</details>\n</section>\n");
+    out.push_str("</tbody></table></div>\n</section>\n");
 }
 
 fn render_permissions(out: &mut String, report: &Report) {

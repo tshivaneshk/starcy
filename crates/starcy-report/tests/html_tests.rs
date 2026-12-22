@@ -204,6 +204,7 @@ fn sample_report() -> Result<Report, &'static str> {
             ecosystem: Some("maven".to_string()),
             location: Some("META-INF/maven".to_string()),
             licenses: vec!["Apache-2.0".to_string()],
+            cve_status: None,
         }],
         endpoints: vec![NetworkEndpoint {
             url: "http://api.example.com/v1".to_string(),

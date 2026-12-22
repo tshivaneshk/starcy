@@ -34,8 +34,8 @@ pub use intake::{
     DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_FILE_COUNT, DEFAULT_MAX_TOTAL_BYTES, STREAM_BUFFER_SIZE,
 };
 pub use lib_fingerprint::{
-    fingerprint_apk_zip, fingerprint_dir, fingerprint_metadata_entry, fingerprint_package_prefixes,
-    merge_components,
+    detect_outdated_or_prerelease_components, fingerprint_apk_zip, fingerprint_dir,
+    fingerprint_metadata_entry, fingerprint_package_prefixes, is_valid_version, merge_components,
 };
 pub use manifest::{
     is_axml, parse_manifest_bytes, parse_manifest_file, scan_fileprovider_paths, ParsedManifest,

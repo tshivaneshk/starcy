@@ -223,6 +223,7 @@ pub fn parse_androguard(json_output: &str) -> Result<AndroguardResult, AdapterEr
                 ecosystem,
                 location,
                 licenses,
+                cve_status: None,
             })
         })
         .collect();
