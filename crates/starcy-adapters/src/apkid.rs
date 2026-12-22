@@ -49,14 +49,19 @@ pub fn parse_apkid(json_output: &str) -> Result<Vec<PackerDetection>, AdapterErr
                 .replace([' ', '-'], "_");
             for name in names {
                 let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    detections.push(PackerDetection {
-                        file: entry.filename.clone(),
-                        kind: kind.clone(),
-                        name: trimmed.to_string(),
-                        source: "apkid".into(),
-                    });
+                if trimmed.is_empty() {
+                    continue;
                 }
+                if is_apkid_tool_noise(trimmed) {
+                    tracing::debug!(tool = "apkid", file = %entry.filename, noise = %trimmed, "stripped APKiD tool noise");
+                    continue;
+                }
+                detections.push(PackerDetection {
+                    file: entry.filename.clone(),
+                    kind: kind.clone(),
+                    name: trimmed.to_string(),
+                    source: "apkid".into(),
+                });
             }
         }
     }
@@ -67,7 +72,21 @@ pub fn parse_apkid(json_output: &str) -> Result<Vec<PackerDetection>, AdapterErr
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.name.cmp(&b.name))
     });
+    detections.dedup_by(|a, b| a.file == b.file && a.kind == b.kind && a.name == b.name);
     Ok(detections)
+}
+
+fn is_apkid_tool_noise(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("please file")
+        || lower.contains("yara issue")
+        || lower.contains("detection issue")
+        || lower.starts_with("unknown (")
+}
+
+fn is_obfuscator_or_protector_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("dexguard") || lower.contains("proguard") || lower == "r8"
 }
 
 /// Normalizes APKiD detections into canonical [`Finding`] records for
@@ -77,6 +96,12 @@ pub fn normalize_apkid(detections: &[PackerDetection], tool_id: &str) -> Vec<Fin
 
     for det in detections {
         let (rule_id, category, severity, summary_prefix) = match det.kind.as_str() {
+            "packer" if is_obfuscator_or_protector_name(&det.name) => (
+                "android.binary.obfuscator_detected",
+                Category::Resilience,
+                Severity::Info,
+                "Anti-static control present",
+            ),
             "packer" => (
                 "android.binary.packer_detected",
                 Category::Native,
@@ -85,21 +110,21 @@ pub fn normalize_apkid(detections: &[PackerDetection], tool_id: &str) -> Vec<Fin
             ),
             "protector" => (
                 "android.binary.protector_detected",
-                Category::Native,
+                Category::Resilience,
                 Severity::Info,
-                "APKiD detected a protector",
+                "Anti-static control present",
             ),
             "obfuscator" => (
                 "android.binary.obfuscator_detected",
-                Category::CodeQuality,
+                Category::Resilience,
                 Severity::Info,
-                "APKiD detected an obfuscator",
+                "Anti-static control present",
             ),
             "anti_vm" => (
                 "android.binary.anti_vm_detected",
                 Category::Resilience,
                 Severity::Info,
-                "APKiD detected anti-VM checks",
+                "APKiD detected anti-VM checks (affects dynamic analysis; use dimic bypass hints)",
             ),
             "anti_debug" => (
                 "android.binary.anti_debug_detected",
@@ -332,5 +357,48 @@ mod tests {
     fn rejects_invalid_apkid_json() {
         let err = parse_apkid("not json");
         assert!(matches!(err, Err(AdapterError::ParseError { .. })));
+    }
+
+    #[test]
+    fn reclassifies_dexguard_strips_noise_and_adds_dimic_hint_wp8() -> Result<(), AdapterError> {
+        let json = r#"{
+  "files": [
+    {
+      "filename": "app.apk!classes.dex",
+      "matches": {
+        "packer": ["DexGuard", "DexGuard"],
+        "compiler": ["unknown (please file detection issue!)", "yara issue #123"],
+        "anti_vm": ["Build.MANUFACTURER check"]
+      }
+    }
+  ]
+}"#;
+        let detections = parse_apkid(json)?;
+        assert_eq!(
+            detections.len(),
+            2,
+            "noise stripped and DexGuard deduped: {detections:?}"
+        );
+        let findings = normalize_apkid(&detections, "apkid");
+        let dg = findings
+            .iter()
+            .find(|f| f.title.contains("DexGuard"))
+            .ok_or_else(|| AdapterError::ParseError {
+                tool: "apkid".into(),
+                message: "DexGuard missing".into(),
+            })?;
+        assert_eq!(dg.category, Category::Resilience);
+        assert_eq!(dg.severity, Severity::Info);
+        assert!(dg.title.contains("Anti-static control present"));
+
+        let vm = findings
+            .iter()
+            .find(|f| f.rule_id == "android.binary.anti_vm_detected")
+            .ok_or_else(|| AdapterError::ParseError {
+                tool: "apkid".into(),
+                message: "anti_vm missing".into(),
+            })?;
+        assert!(vm.title.contains("dimic bypass hints"));
+        Ok(())
     }
 }

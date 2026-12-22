@@ -1139,6 +1139,36 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     );
     crate::origin::apply_origin_attribution(&mut report.findings, &origin_resolver);
 
+    // WP8: suppress Library/Engine-origin anti-VM checks (e.g. Play Integrity / Firebase).
+    let mut after_wp8 = Vec::with_capacity(report.findings.len());
+    for f in report.findings.drain(..) {
+        if f.rule_id == "android.binary.anti_vm_detected"
+            && matches!(
+                f.origin,
+                starcy_model::Origin::Library { .. } | starcy_model::Origin::Engine { .. }
+            )
+        {
+            report.suppressed.push(SuppressedFinding {
+                rule_id: f.rule_id,
+                title: f.title,
+                original_severity: f.severity,
+                reason:
+                    "Anti-VM check originates from a third-party SDK/engine (e.g., Play Integrity)"
+                        .to_string(),
+                applies_to: "android.binary.anti_vm_detected".to_string(),
+                location: f.evidence.first().map(|e| e.file.clone()),
+                source: f.sources.first().cloned(),
+            });
+            continue;
+        }
+        after_wp8.push(f);
+    }
+    report.findings = after_wp8;
+    report.packers.sort_by(|a, b| a.name.cmp(&b.name));
+    report
+        .packers
+        .dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
+
     // -----------------------------------------------------------------------
     // Stage 6: Score (priority sorting, 0-100 posture score, MASVS v2 matrix)
     // -----------------------------------------------------------------------
