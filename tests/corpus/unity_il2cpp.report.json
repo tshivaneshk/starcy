@@ -1,0 +1,669 @@
+{
+  "behavior_chains": [],
+  "call_graph": [],
+  "dynamic_hints": {
+    "crypto_call_sites": [],
+    "deep_links": [],
+    "exported_components": [],
+    "interesting_classes": [
+      "application.allowBackup"
+    ],
+    "native_libs": [],
+    "package_name": "just.trust.me",
+    "pinning_classes": [],
+    "schema_version": "1.0",
+    "webview_js_bridges": []
+  },
+  "endpoints": [],
+  "findings": [
+    {
+      "id": "un-1",
+      "rule_id": "native.no_canary",
+      "title": "Missing stack canary in libil2cpp.so (AArch64)",
+      "category": "native",
+      "severity": "medium",
+      "confidence": "confirmed",
+      "summary": "Missing stack canary in libil2cpp.so (AArch64)",
+      "impact": "Regression corpus fixture impact.",
+      "evidence": [
+        {
+          "file": "lib/arm64-v8a/libil2cpp.so",
+          "line_range": null,
+          "snippet": "no __stack_chk_fail",
+          "tool": "checksec",
+          "jadx_link": null,
+          "symbol": "stack_canary"
+        }
+      ],
+      "remediation": {
+        "summary": "Fix fixture issue.",
+        "severity_justification": "Fixture.",
+        "code_fix": null,
+        "effort": "low",
+        "references": []
+      },
+      "standards": {
+        "masvs": [],
+        "mastg": [],
+        "cwe": []
+      },
+      "cves": [],
+      "reachability": {
+        "level": "unknown",
+        "example_path": []
+      },
+      "sources": [
+        "checksec"
+      ],
+      "tags": [],
+      "occurrences": []
+    },
+    {
+      "id": "un-2",
+      "rule_id": "native.suspicious_imports",
+      "title": "Suspicious native imports in libunity.so: dlopen, dlsym, mprotect",
+      "category": "native",
+      "severity": "info",
+      "confidence": "high",
+      "summary": "Suspicious native imports in libunity.so: dlopen, dlsym, mprotect",
+      "impact": "Regression corpus fixture impact.",
+      "evidence": [
+        {
+          "file": "lib/arm64-v8a/libunity.so",
+          "line_range": null,
+          "snippet": "dlopen, dlsym, mprotect",
+          "tool": "checksec",
+          "jadx_link": null,
+          "symbol": "imports"
+        }
+      ],
+      "remediation": {
+        "summary": "Fix fixture issue.",
+        "severity_justification": "Fixture.",
+        "code_fix": null,
+        "effort": "low",
+        "references": []
+      },
+      "standards": {
+        "masvs": [],
+        "mastg": [],
+        "cwe": []
+      },
+      "cves": [],
+      "reachability": {
+        "level": "unknown",
+        "example_path": []
+      },
+      "sources": [
+        "checksec"
+      ],
+      "tags": [],
+      "occurrences": []
+    }
+  ],
+  "hashes": {
+    "md5": "aca4d1eae9bb2a98efd3ca031559b750",
+    "sha1": "6f72b237588570e4ed0bd8e72972e1681641a4e4",
+    "sha256": "1ac9a8274ad80980a0dc84c29795c537dc7e18a84569e36919530d5d55c7ed7b",
+    "size_bytes": 11493
+  },
+  "input_file": "SampleUnity.apk",
+  "masvs": [
+    {
+      "category": "AUTH",
+      "control_id": "MASVS-AUTH-1",
+      "finding_ids": [],
+      "note": "Server-side authentication and session enforcement cannot be verified statically.",
+      "status": "not_tested",
+      "title": "Secure authentication and session management"
+    },
+    {
+      "category": "AUTH",
+      "control_id": "MASVS-AUTH-2",
+      "finding_ids": [],
+      "note": "Runtime biometric strength and CryptoObject binding require dynamic verification.",
+      "status": "not_tested",
+      "title": "Secure local authentication and biometrics"
+    },
+    {
+      "category": "AUTH",
+      "control_id": "MASVS-AUTH-3",
+      "finding_ids": [],
+      "note": "Requires functional and server-side testing.",
+      "status": "not_tested",
+      "title": "Step-up authentication for sensitive actions"
+    },
+    {
+      "category": "CODE",
+      "control_id": "MASVS-CODE-1",
+      "finding_ids": [],
+      "note": "Signing verification metadata was not available.",
+      "status": "not_tested",
+      "title": "App signing and build integrity"
+    },
+    {
+      "category": "CODE",
+      "control_id": "MASVS-CODE-2",
+      "finding_ids": [],
+      "note": "Target SDK enforcement and patch posture require manual review against current platform guidance.",
+      "status": "not_tested",
+      "title": "Up-to-date platform and SDK configuration"
+    },
+    {
+      "category": "CODE",
+      "control_id": "MASVS-CODE-3",
+      "finding_ids": [],
+      "note": "Dependency vulnerability status requires live SBOM/advisory coverage.",
+      "status": "not_tested",
+      "title": "Up-to-date third-party dependencies"
+    },
+    {
+      "category": "CODE",
+      "control_id": "MASVS-CODE-4",
+      "finding_ids": [],
+      "note": "Input validation and memory safety cannot be verified completely statically.",
+      "status": "not_tested",
+      "title": "Input validation and native binary hardening"
+    },
+    {
+      "category": "CRYPTO",
+      "control_id": "MASVS-CRYPTO-1",
+      "finding_ids": [],
+      "note": "No weak crypto findings detected statically; confirm runtime algorithms and modes.",
+      "status": "not_tested",
+      "title": "Strong cryptography for sensitive data"
+    },
+    {
+      "category": "CRYPTO",
+      "control_id": "MASVS-CRYPTO-2",
+      "finding_ids": [],
+      "note": "Key lifecycle and hardware-backed Keystore/StrongBox attestation require runtime verification.",
+      "status": "not_tested",
+      "title": "Proper cryptographic key management"
+    },
+    {
+      "category": "NETWORK",
+      "control_id": "MASVS-NETWORK-1",
+      "finding_ids": [
+        "635bbf9d61276bb542499720b5c6c39e94af784a3d8f4e8347612e84e5b4f03d"
+      ],
+      "note": "Mapped static network findings indicate insecure transport risk.",
+      "status": "fail",
+      "title": "Secure network communication"
+    },
+    {
+      "category": "NETWORK",
+      "control_id": "MASVS-NETWORK-2",
+      "finding_ids": [],
+      "note": "Certificate pinning and TrustManager behavior require dynamic verification.",
+      "status": "not_tested",
+      "title": "TLS verification and certificate pinning"
+    },
+    {
+      "category": "PLATFORM",
+      "control_id": "MASVS-PLATFORM-1",
+      "finding_ids": [],
+      "note": "0 unguarded exported component(s) present; intent validation requires manual/dynamic review.",
+      "status": "not_tested",
+      "title": "Secure IPC and exported components"
+    },
+    {
+      "category": "PLATFORM",
+      "control_id": "MASVS-PLATFORM-2",
+      "finding_ids": [],
+      "note": "No WebView findings mapped statically; verify WebView settings and JS bridges at runtime.",
+      "status": "not_tested",
+      "title": "Secure WebView configuration"
+    },
+    {
+      "category": "PLATFORM",
+      "control_id": "MASVS-PLATFORM-3",
+      "finding_ids": [],
+      "note": "UI security controls (FLAG_SECURE, tapjacking) require dynamic verification.",
+      "status": "not_tested",
+      "title": "Secure user interface and overlay protection"
+    },
+    {
+      "category": "PRIVACY",
+      "control_id": "MASVS-PRIVACY-1",
+      "finding_ids": [],
+      "note": "Data collection scope requires privacy policy and runtime traffic review.",
+      "status": "not_tested",
+      "title": "Minimize sensitive data collection"
+    },
+    {
+      "category": "PRIVACY",
+      "control_id": "MASVS-PRIVACY-2",
+      "finding_ids": [],
+      "note": "Backend data sharing and disclosures cannot be verified statically.",
+      "status": "not_tested",
+      "title": "Data minimization and sharing transparency"
+    },
+    {
+      "category": "PRIVACY",
+      "control_id": "MASVS-PRIVACY-3",
+      "finding_ids": [],
+      "note": "Consent UX flows require dynamic and manual verification.",
+      "status": "not_tested",
+      "title": "User consent and privacy controls"
+    },
+    {
+      "category": "PRIVACY",
+      "control_id": "MASVS-PRIVACY-4",
+      "finding_ids": [],
+      "note": "Tracking behavior requires runtime network and identifier inspection.",
+      "status": "not_tested",
+      "title": "Prevention of unauthorized tracking"
+    },
+    {
+      "category": "RESILIENCE",
+      "control_id": "MASVS-RESILIENCE-1",
+      "finding_ids": [],
+      "note": "Runtime root/tamper detection effectiveness requires dynamic verification.",
+      "status": "not_tested",
+      "title": "Device integrity and root detection"
+    },
+    {
+      "category": "RESILIENCE",
+      "control_id": "MASVS-RESILIENCE-2",
+      "finding_ids": [],
+      "note": "android:debuggable is disabled, but anti-tampering and repackaging defenses require dynamic/manual verification.",
+      "status": "not_tested",
+      "title": "Anti-tampering and debuggability controls"
+    },
+    {
+      "category": "RESILIENCE",
+      "control_id": "MASVS-RESILIENCE-3",
+      "finding_ids": [],
+      "note": "Obfuscation and anti-static-analysis effectiveness require manual review.",
+      "status": "not_tested",
+      "title": "Anti-static analysis and obfuscation"
+    },
+    {
+      "category": "RESILIENCE",
+      "control_id": "MASVS-RESILIENCE-4",
+      "finding_ids": [],
+      "note": "Anti-debugging and anti-instrumentation controls require runtime testing.",
+      "status": "not_tested",
+      "title": "Anti-dynamic analysis controls"
+    },
+    {
+      "category": "STORAGE",
+      "control_id": "MASVS-STORAGE-1",
+      "finding_ids": [],
+      "note": "Static analysis cannot prove all sensitive data is encrypted or stored safely at runtime.",
+      "status": "not_tested",
+      "title": "Secure storage of sensitive data"
+    },
+    {
+      "category": "STORAGE",
+      "control_id": "MASVS-STORAGE-2",
+      "finding_ids": [
+        "0b9e96ea9a7a826600adbde3c99672a943fc6318d54e0a53328bea3da87819e7"
+      ],
+      "note": "Mapped static findings indicate potential data leakage risk.",
+      "status": "fail",
+      "title": "Prevention of sensitive data leakage"
+    }
+  ],
+  "metadata": {
+    "abis": [],
+    "allow_backup": true,
+    "app_name": "@0x7f030001",
+    "components": [],
+    "debuggable": false,
+    "extract_native_libs": null,
+    "frameworks": [
+      "unity_il2_cpp"
+    ],
+    "min_sdk": 16,
+    "package_name": "com.example.game",
+    "permissions": [],
+    "target_sdk": 35,
+    "uses_cleartext_traffic": null,
+    "version_code": 2,
+    "version_name": ".2",
+    "exported_components": []
+  },
+  "native_libs": [
+    {
+      "path": "lib/arm64-v8a/libil2cpp.so",
+      "abi": "arm64-v8a",
+      "name": "libil2cpp.so",
+      "arch": "AArch64",
+      "size_bytes": 24000000,
+      "needed": [
+        "libc.so",
+        "libm.so",
+        "libdl.so"
+      ],
+      "soname": "libil2cpp.so",
+      "checksec": {
+        "relro": "partial",
+        "nx": true,
+        "pie": true,
+        "stack_canary": false,
+        "fortify": true,
+        "stripped": true,
+        "rpath": false,
+        "textrel": false
+      }
+    },
+    {
+      "path": "lib/arm64-v8a/libunity.so",
+      "abi": "arm64-v8a",
+      "name": "libunity.so",
+      "arch": "AArch64",
+      "size_bytes": 18000000,
+      "needed": [
+        "libc.so",
+        "liblog.so"
+      ],
+      "soname": "libunity.so",
+      "checksec": {
+        "relro": "partial",
+        "nx": true,
+        "pie": true,
+        "stack_canary": false,
+        "fortify": true,
+        "stripped": true,
+        "rpath": false,
+        "textrel": false
+      }
+    },
+    {
+      "path": "lib/arm64-v8a/libad_sdk.so",
+      "abi": "arm64-v8a",
+      "name": "libad_sdk.so",
+      "arch": "AArch64",
+      "size_bytes": 820000,
+      "needed": [
+        "libc.so"
+      ],
+      "soname": "libad_sdk.so",
+      "checksec": {
+        "relro": "full",
+        "nx": true,
+        "pie": true,
+        "stack_canary": false,
+        "fortify": true,
+        "stripped": true,
+        "rpath": false,
+        "textrel": false
+      }
+    }
+  ],
+  "packers": [],
+  "sbom": [],
+  "scan_finished_at": "2026-12-20T16:18:44.815419900Z",
+  "scan_started_at": "2026-12-20T16:18:44.599101400Z",
+  "schema_version": "1.0",
+  "score": {
+    "deductions": [
+      {
+        "points": 4.0,
+        "reason": "android:allowBackup is enabled",
+        "source": "hardening:allow_backup"
+      },
+      {
+        "points": 3.0,
+        "reason": "2 medium issues",
+        "source": "findings:medium"
+      }
+    ],
+    "grade": "A",
+    "score": 93.0
+  },
+  "secrets": [],
+  "signing": {
+    "certificates": [],
+    "errors": [],
+    "v1": false,
+    "v2": false,
+    "v3": false,
+    "v3_1": false,
+    "v4": false,
+    "verified": false,
+    "warnings": []
+  },
+  "stage_health": [
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "Install Android SDK Build-Tools and set ANDROID_HOME/ANDROID_SDK_ROOT",
+      "message": "tool 'aapt2' not found; fix: Install Android SDK Build-Tools and set ANDROID_HOME/ANDROID_SDK_ROOT",
+      "stage": "aapt2",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 108,
+      "fix_command": "pip install androguard",
+      "message": "androguard not installed",
+      "stage": "androguard",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "pip install apkid",
+      "message": "tool 'apkid' not found; fix: pip install apkid",
+      "stage": "apkid",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "pip install apkleaks",
+      "message": "tool 'apkleaks' not found; fix: pip install apkleaks",
+      "stage": "apkleaks",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "Install Android SDK Build-Tools and set ANDROID_HOME/ANDROID_SDK_ROOT",
+      "message": "tool 'apksigner' not found; fix: Install Android SDK Build-Tools and set ANDROID_HOME/ANDROID_SDK_ROOT",
+      "stage": "apksigner",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "Install Apktool (wrapper + jar) on PATH or in tools/apktool/",
+      "message": "tool 'apktool' not found; fix: Install Apktool (wrapper + jar) on PATH or in tools/apktool/",
+      "stage": "apktool",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "not applicable (no Flutter/libapp.so detected)",
+      "stage": "blutter",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "no native .so libraries found",
+      "stage": "checksec",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 41,
+      "message": "parsed 28 classes, 4 API categories, 0 unused permission(s)",
+      "stage": "dex_meta",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "skipped in quick/standard profile (enable --deep / --profile deep)",
+      "stage": "flowdroid",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "skipped in quick/standard profile (enable --deep / --profile deep)",
+      "stage": "ghidra",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "winget install Gitleaks.Gitleaks (or place binary in tools/gitleaks/)",
+      "message": "tool 'gitleaks' not found; fix: winget install Gitleaks.Gitleaks (or place binary in tools/gitleaks/)",
+      "stage": "gitleaks",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "not applicable (no React Native Hermes bundle detected)",
+      "stage": "hermes",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "not applicable (no capacitor.config.json or config.xml found)",
+      "stage": "hybrid.config",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "Install JADX via winget/scoop/choco or place release in tools/jadx/",
+      "message": "tool 'jadx' not found; fix: Install JADX via winget/scoop/choco or place release in tools/jadx/",
+      "stage": "jadx",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 41,
+      "message": "fingerprinted 0 library component(s)",
+      "stage": "lib_fingerprint",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 93,
+      "fix_command": "pip install lief",
+      "message": "lief not installed",
+      "stage": "lief",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "skipped in --offline mode",
+      "stage": "osv-scanner",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 90,
+      "fix_command": "pip install quark-engine",
+      "message": "quark-engine not installed",
+      "stage": "quark",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "skipped in quick/standard profile (enable --deep / --profile deep)",
+      "stage": "rizin",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 1,
+      "message": "found 0 secret(s), 0 endpoint(s)",
+      "stage": "secrets_native",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "pip install semgrep",
+      "message": "tool 'semgrep' not found; fix: pip install semgrep",
+      "stage": "semgrep",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 4,
+      "message": "extracted 7 entries (Apk)",
+      "stage": "stage0.intake",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "frameworks=[JavaKotlin], abis=0",
+      "stage": "stage1.framework",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 3,
+      "message": "parsed AndroidManifest.xml (just.trust.me)",
+      "stage": "stage1.manifest",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "correlated 2 -> 2 finding(s) (reachable=0, potentially_reachable=0, unreachable=0, unknown=2)",
+      "stage": "stage4.correlate",
+      "status": "ok"
+    },
+    {
+      "cache_hit": true,
+      "duration_ms": 0,
+      "message": "offline mode (cache date 2026-12-20): served 0 item(s)",
+      "stage": "stage5.intel",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "score=93.0/100 grade=A masvs(pass=0, fail=2, warn=0, not_assessed=22)",
+      "stage": "stage6.score",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 41,
+      "message": "scanned with 24 rule(s), 0 match(es)",
+      "stage": "starcy-rules",
+      "status": "ok"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "fix_command": "Install Syft from Anchore releases or scoop/choco into tools/syft/",
+      "message": "tool 'syft' not found; fix: Install Syft from Anchore releases or scoop/choco into tools/syft/",
+      "stage": "syft",
+      "status": "degraded"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 0,
+      "message": "not applicable (no Unity IL2CPP/Mono artifacts detected)",
+      "stage": "unity",
+      "status": "skipped"
+    },
+    {
+      "cache_hit": false,
+      "duration_ms": 17,
+      "message": "scanned with 1 rule file(s), 0 match(es)",
+      "stage": "yara-x",
+      "status": "ok"
+    }
+  ],
+  "taint_paths": [],
+  "tool_version": "0.1.0"
+}

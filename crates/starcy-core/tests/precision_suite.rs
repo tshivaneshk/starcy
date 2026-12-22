@@ -1,0 +1,202 @@
+//! WP0 regression corpus and precision contract suite.
+//!
+//! Loads the four golden `report.json` fixtures in `tests/corpus/`:
+//! - `moglog_flutter.report.json` (Flutter, 3 ABIs, SQLCipher, Firebase)
+//! - `java_kotlin.report.json` (Java/Kotlin + JNI)
+//! - `react_native_hermes.report.json` (React Native / Hermes)
+//! - `unity_il2cpp.report.json` (Unity IL2CPP)
+//!
+//! Moglog v3.2.0 baseline (WP0):
+//! - `findings.len() == 13`
+//! - `high_count == 1`
+//! - `behavior_chains.len() == 271`
+//!
+//! Target after WP10: `<= 5` actionable findings, `0` High from tooling noise,
+//! everything else grouped or suppressed with explicit reasons.
+
+use std::path::PathBuf;
+
+use starcy_model::{Report, Severity};
+
+fn corpus_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus")
+}
+
+fn load_corpus_report(filename: &str) -> Report {
+    let path = corpus_dir().join(filename);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read corpus file {}: {err}", path.display()));
+    serde_json::from_str::<Report>(&raw).unwrap_or_else(|err| {
+        panic!(
+            "failed to deserialize corpus file {}: {err}",
+            path.display()
+        )
+    })
+}
+
+fn normalize_file(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn finding_set(report: &Report) -> Vec<(String, String, Severity)> {
+    let mut set: Vec<(String, String, Severity)> = report
+        .findings
+        .iter()
+        .map(|f| {
+            let file = f
+                .evidence
+                .first()
+                .map(|e| normalize_file(&e.file))
+                .unwrap_or_default();
+            (f.rule_id.clone(), file, f.severity)
+        })
+        .collect();
+    set.sort();
+    set
+}
+
+fn summarize_report(name: &str, report: &Report) -> String {
+    let critical = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Critical)
+        .count();
+    let high = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::High)
+        .count();
+    let medium = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Medium)
+        .count();
+    let low = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Low)
+        .count();
+    let info = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Info)
+        .count();
+    format!(
+        "{name}: findings={} (C={critical} H={high} M={medium} L={low} I={info}), behavior_chains={}",
+        report.findings.len(),
+        report.behavior_chains.len(),
+    )
+}
+
+#[test]
+fn corpus_all_four_apps_deserialize_and_summarize() {
+    let apps = [
+        "moglog_flutter.report.json",
+        "java_kotlin.report.json",
+        "react_native_hermes.report.json",
+        "unity_il2cpp.report.json",
+    ];
+    for app in apps {
+        let report = load_corpus_report(app);
+        eprintln!("{}", summarize_report(app, &report));
+        assert!(!report.input_file.is_empty(), "{app} missing input_file");
+    }
+}
+
+#[test]
+fn moglog_flutter_baseline_contract() {
+    let report = load_corpus_report("moglog_flutter.report.json");
+    assert_eq!(report.findings.len(), 13, "baseline findings count");
+    assert_eq!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::High)
+            .count(),
+        1,
+        "baseline high findings count"
+    );
+    assert_eq!(
+        report.behavior_chains.len(),
+        271,
+        "baseline quark behavior chains count"
+    );
+
+    let rules: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
+    assert!(rules.contains(&"quark.behavior-chain"));
+    assert!(rules.contains(&"native.no_relro"));
+    assert!(rules.contains(&"android.network.cleartext_endpoint"));
+    assert!(rules.contains(&"androguard.unused-permission"));
+}
+
+#[test]
+fn java_kotlin_corpus_contract() {
+    let report = load_corpus_report("java_kotlin.report.json");
+    let set = finding_set(&report);
+    assert_eq!(set.len(), 5);
+    assert!(set.contains(&(
+        "manifest.exported_component".to_string(),
+        "AndroidManifest.xml".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "native.no_canary".to_string(),
+        "lib/arm64-v8a/libcrypto_jni.so".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "native.no_canary".to_string(),
+        "lib/armeabi-v7a/libcrypto_jni.so".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "android.network.cleartext_endpoint".to_string(),
+        "sources/com/example/app/NetClient.java".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "quark.behavior-chain".to_string(),
+        "classes.dex".to_string(),
+        Severity::High
+    )));
+    assert_eq!(report.behavior_chains.len(), 2);
+}
+
+#[test]
+fn react_native_hermes_corpus_contract() {
+    let report = load_corpus_report("react_native_hermes.report.json");
+    let set = finding_set(&report);
+    assert_eq!(set.len(), 3);
+    assert!(set.contains(&(
+        "native.no_canary".to_string(),
+        "lib/arm64-v8a/libhermes.so".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "native.no_canary".to_string(),
+        "lib/arm64-v8a/libfbjni.so".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "android.network.cleartext_endpoint".to_string(),
+        "lib/arm64-v8a/libhermes.so".to_string(),
+        Severity::Medium
+    )));
+}
+
+#[test]
+fn unity_il2cpp_corpus_contract() {
+    let report = load_corpus_report("unity_il2cpp.report.json");
+    let set = finding_set(&report);
+    assert_eq!(set.len(), 2);
+    assert!(set.contains(&(
+        "native.no_canary".to_string(),
+        "lib/arm64-v8a/libil2cpp.so".to_string(),
+        Severity::Medium
+    )));
+    assert!(set.contains(&(
+        "native.suspicious_imports".to_string(),
+        "lib/arm64-v8a/libunity.so".to_string(),
+        Severity::Info
+    )));
+}
