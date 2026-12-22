@@ -34,7 +34,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Scan an Android artifact (.apk, .aab, .xapk, .apks, .dex, .jar).
-    Scan(ScanArgs),
+    Scan(Box<ScanArgs>),
     /// Start local read-only report viewer server (127.0.0.1 only).
     Serve(ServeArgs),
     /// Open a generated scan report in the browser.
@@ -149,6 +149,9 @@ struct ScanArgs {
     /// GitHub token for authenticated API requests (e.g. GHSA/release lookups).
     #[arg(long = "github-token", env = "GITHUB_TOKEN")]
     github_token: Option<String>,
+    /// Write outputs directly into --out instead of creating an `<app>_<timestamp>` subfolder.
+    #[arg(long)]
+    no_timestamp_dir: bool,
 }
 
 #[derive(Debug, Args)]
@@ -314,7 +317,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Commands::Scan(args) => run_scan(args).await,
+        Commands::Scan(args) => run_scan(*args).await,
         Commands::Tools(args) => run_tools(args),
         Commands::Serve(args) => run_serve(args).await,
         Commands::Open(args) => run_open(args),
@@ -338,11 +341,49 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+fn sanitize_folder_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '_' | '.'));
+    if trimmed.is_empty() {
+        "app".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn resolve_scan_output_dir(
+    base_out: &std::path::Path,
+    input_file: &std::path::Path,
+    use_timestamp_dir: bool,
+) -> PathBuf {
+    if !use_timestamp_dir {
+        return base_out.to_path_buf();
+    }
+    let stem = input_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app");
+    let app_name = sanitize_folder_segment(stem);
+    let ts = chrono::Local::now().format("%Y-%m-%d_%H%M%S");
+    base_out.join(format!("{app_name}_{ts}"))
+}
+
 async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     let config = StarcyConfig::load_optional(args.config.as_deref())
         .context("failed to load Starcy configuration")?;
 
-    let mut options = ScanOptions::new(args.file.clone(), args.out.clone());
+    let run_out = resolve_scan_output_dir(&args.out, &args.file, !args.no_timestamp_dir);
+    let mut options = ScanOptions::new(args.file.clone(), run_out.clone());
     options.profile = if args.deep {
         ScanProfile::Deep
     } else {
@@ -442,7 +483,7 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     let mut diff_summary = None;
     if let Some(ref baseline) = baseline_report {
         let diff = compute_diff(baseline, report);
-        let diff_path = args.out.join("diff.json");
+        let diff_path = run_out.join("diff.json");
         write_diff_json(&diff, &diff_path)
             .with_context(|| format!("failed to write {}", diff_path.display()))?;
         written_outputs.push(diff_path);
@@ -450,7 +491,7 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
         if options.output_formats.iter().any(|f| f == "html") {
             let html = render_html_with_diff(report, Some(&diff))
                 .context("failed to render HTML report with diff view")?;
-            let html_path = args.out.join("report.html");
+            let html_path = run_out.join("report.html");
             std::fs::write(&html_path, html)
                 .with_context(|| format!("failed to write {}", html_path.display()))?;
             if !written_outputs.contains(&html_path) {
@@ -482,6 +523,7 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
                     .unwrap_or_else(|| "?".to_string()),
             );
         }
+        println!("Output:   {}", run_out.display());
         println!(
             "Score:    {:.1}/100 ({})",
             report.score.score, report.score.grade
@@ -1029,4 +1071,30 @@ fn print_feed_status(feed: &FeedStatus) {
         "  - {:<5}: {:>6} entries | updated: {} | ttl: {}s ({})",
         feed.name, feed.entry_count, last_updated, feed.ttl_secs, ttl_state
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn resolves_timestamped_app_output_dir_and_respects_opt_out() {
+        let base = Path::new("out/my-scan");
+        let apk = Path::new("C:/downloads/My Sample App v1.2.apk");
+
+        let dir = resolve_scan_output_dir(base, apk, true);
+        assert_eq!(dir.parent(), Some(base));
+        let leaf = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(
+            leaf.starts_with("My_Sample_App_v1.2_"),
+            "unexpected folder name: {leaf}"
+        );
+        // Suffix format: YYYY-MM-DD_HHMMSS (17 chars)
+        let suffix = &leaf["My_Sample_App_v1.2_".len()..];
+        assert_eq!(suffix.len(), 17, "unexpected timestamp suffix: {suffix}");
+
+        let flat = resolve_scan_output_dir(base, apk, false);
+        assert_eq!(flat, base);
+    }
 }

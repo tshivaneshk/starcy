@@ -64,6 +64,7 @@ fn fail_on_high_exits_nonzero_for_high_finding_and_writes_outputs(
             "json,sarif,cdx,html",
             "--fail-on",
             "high",
+            "--no-timestamp-dir",
             "--quiet",
         ])
         .output()?;
@@ -120,6 +121,7 @@ fn fail_on_high_exits_zero_when_no_high_findings_exist() -> Result<(), Box<dyn s
             "json,sarif,cdx",
             "--fail-on",
             "high",
+            "--no-timestamp-dir",
             "--quiet",
         ])
         .output()?;
