@@ -327,6 +327,96 @@ fn moglog_sbom_version_validation_rejects_gradle_placeholder_wp7() {
 }
 
 #[test]
+fn moglog_wp10_precision_target_met() {
+    let report = load_corpus_report("moglog_flutter.report.json");
+    let frameworks = [starcy_model::FrameworkKind::Flutter];
+
+    // 1. Quark chains through WP1 pipeline.
+    let quark_res = starcy_adapters::QuarkResult::Ok(report.behavior_chains.clone());
+    let q_out = starcy_adapters::normalize_quark_with_suppressed(
+        &quark_res,
+        "quark",
+        &starcy_adapters::QuarkCorroboration::default(),
+    );
+
+    // 2. Native libs through WP2 pipeline.
+    let mut analyses = Vec::new();
+    for lib in &report.native_libs {
+        let mut info = lib.clone();
+        info.role = Some(starcy_native::resolve_native_lib_role(
+            &info,
+            &frameworks,
+            &report.sbom,
+        ));
+        analyses.push(starcy_native::ElfAnalysis {
+            lib_info: info,
+            has_debug_info: false,
+            rpaths: Vec::new(),
+            runpaths: Vec::new(),
+            suspicious_imports: Vec::new(),
+            embedded_versions: Vec::new(),
+        });
+    }
+    let (native_findings, native_suppressed) = starcy_native::build_framework_aware_native_findings(
+        &analyses,
+        &frameworks,
+        report.metadata.target_sdk,
+        &report.sbom,
+    );
+
+    // 3. Endpoints through WP4 pipeline.
+    let scan = starcy_adapters::NativeScanResult {
+        secrets: Vec::new(),
+        endpoints: report.endpoints.clone(),
+    };
+    let (net_findings, net_suppressed) =
+        starcy_adapters::normalize_native_secrets_with_suppressed(&scan);
+
+    // Combine & apply WP3 origin attribution.
+    let mut all_findings = Vec::new();
+    all_findings.extend(q_out.findings);
+    all_findings.extend(native_findings);
+    all_findings.extend(net_findings);
+
+    let mut all_suppressed = Vec::new();
+    all_suppressed.extend(q_out.suppressed);
+    all_suppressed.extend(native_suppressed);
+    all_suppressed.extend(net_suppressed);
+
+    let resolver = starcy_core::origin::OriginResolver::new(
+        Some(&report.metadata.package_name),
+        &frameworks,
+        &report.sbom,
+        &report.native_libs,
+    );
+    starcy_core::origin::apply_origin_attribution(&mut all_findings, &resolver);
+
+    let high_count = all_findings
+        .iter()
+        .filter(|f| f.severity >= Severity::High)
+        .count();
+    let actionable_count = all_findings
+        .iter()
+        .filter(|f| f.severity >= Severity::Low)
+        .count();
+
+    eprintln!(
+        "Moglog WP10 result: high={high_count}, actionable={actionable_count}, info={}, suppressed={}",
+        all_findings.iter().filter(|f| f.severity == Severity::Info).count(),
+        all_suppressed.len()
+    );
+
+    assert_eq!(high_count, 0, "target: 0 High findings from tooling noise");
+    assert!(
+        actionable_count <= 5,
+        "target: <= 5 actionable findings, got {actionable_count}"
+    );
+    assert!(all_suppressed
+        .iter()
+        .all(|s| !s.reason.is_empty() && !s.applies_to.is_empty()));
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

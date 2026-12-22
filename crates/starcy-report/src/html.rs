@@ -606,6 +606,77 @@ fn render_executive_summary(out: &mut String, report: &Report) {
     out.push_str("<section id=\"sec-summary\" class=\"section\" aria-labelledby=\"h-summary\">\n");
     out.push_str("<h2 id=\"h-summary\" class=\"section-title\">Executive Summary</h2>\n");
 
+    let degraded_tools: Vec<&starcy_model::StageHealth> = report
+        .stage_health
+        .iter()
+        .filter(|s| matches!(s.status, StageStatus::Degraded | StageStatus::Failed))
+        .collect();
+    if !degraded_tools.is_empty() {
+        out.push_str("<div class=\"card mb-2\" id=\"degraded-tools-banner\" role=\"alert\" style=\"border-left:4px solid var(--sev-critical, #ff4d6d);\">\n");
+        let _ = writeln!(
+            out,
+            "<strong>Degraded / Failed Tools ({})</strong><ul class=\"perm-list\">",
+            degraded_tools.len()
+        );
+        for dt in degraded_tools {
+            let fix = dt
+                .fix_command
+                .as_deref()
+                .map(|c| {
+                    format!(
+                        " — Fix: <code class=\"mono small\">{}</code>",
+                        escape_html(c)
+                    )
+                })
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "<li><strong class=\"mono\">{}</strong>: {}{fix}</li>",
+                escape_html(&dt.stage),
+                escape_html(&dt.message)
+            );
+        }
+        out.push_str("</ul></div>\n");
+    }
+
+    // WP10: Senior-engineer Triage Queue (max 10 actionable findings).
+    let mut triage: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity >= Severity::Low)
+        .collect();
+    triage.sort_by(|a, b| {
+        b.severity
+            .rank()
+            .cmp(&a.severity.rank())
+            .then_with(|| b.confidence.rank().cmp(&a.confidence.rank()))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    triage.truncate(10);
+    out.push_str("<div class=\"card mb-2\" id=\"triage-queue\"><h3 class=\"card-title\">Triage Queue (Top 10)</h3>");
+    if triage.is_empty() {
+        out.push_str("<p class=\"muted\">No actionable findings queued for triage.</p>");
+    } else {
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Severity</th><th>Origin</th><th>Title</th><th>Why It Matters</th><th>Confidence</th><th>Verify</th></tr></thead><tbody>");
+        for f in triage {
+            let slug = severity_slug(f.severity);
+            let loc = f.evidence.first().map(|e| e.file.as_str()).unwrap_or("—");
+            let _ = writeln!(
+                out,
+                "<tr><td><span class=\"badge badge-{slug}\">{}</span></td><td>{}</td><td><a href=\"#finding-{id}\">{}</a></td><td class=\"small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
+                severity_label(f.severity),
+                escape_html(&f.origin.display_label()),
+                escape_html(&f.title),
+                escape_html(&f.impact),
+                confidence_label(f.confidence),
+                escape_html(loc),
+                id = escape_html(&f.id),
+            );
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    out.push_str("</div>\n");
+
     if report.score.low_confidence {
         out.push_str(
             "<div class=\"card low-confidence-banner\" role=\"alert\" style=\"border-left:4px solid var(--sev-high, #f59e0b);margin-bottom:1rem;padding:0.85rem 1rem;\">\n",
@@ -1625,7 +1696,8 @@ fn render_sbom(out: &mut String, report: &Report) {
     }
     out.push_str("</tr></thead><tbody>\n");
 
-    for comp in &report.sbom {
+    let sbom_total = report.sbom.len();
+    for comp in report.sbom.iter().take(50) {
         let matching_cves: Vec<&starcy_model::CveRef> = report
             .findings
             .iter()
@@ -1697,7 +1769,14 @@ fn render_sbom(out: &mut String, report: &Report) {
         );
     }
 
-    out.push_str("</tbody></table></div>\n</section>\n");
+    out.push_str("</tbody></table></div>\n");
+    if sbom_total > 50 {
+        let _ = writeln!(
+            out,
+            "<p class=\"muted small\">Showing 50 of {sbom_total} SBOM components. See <code>sbom.cdx.json</code> for the full list.</p>"
+        );
+    }
+    out.push_str("</section>\n");
 }
 
 fn render_permissions(out: &mut String, report: &Report) {
@@ -2259,7 +2338,8 @@ fn render_masvs(out: &mut String, report: &Report) {
             escape_html(m.note.as_deref().unwrap_or("—"))
         );
     }
-    out.push_str("</tbody></table></div>\n</section>\n");
+    out.push_str("</tbody></table></div>\n");
+    out.push_str("</section>\n");
 }
 
 fn render_metadata_and_health(out: &mut String, report: &Report) {
