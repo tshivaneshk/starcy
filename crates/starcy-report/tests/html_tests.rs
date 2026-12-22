@@ -427,5 +427,8 @@ fn wp3_origin_filters_sdk_rollup_and_suppressed_audit_table(
     assert!(html.contains("id=\"suppressed-audit\""));
     assert!(html.contains("Suppressed (1)"));
     assert!(html.contains("Partial NFC match"));
+    assert!(html.contains("Exported Components Table"));
+    assert!(html.contains("Verify (adb)"));
+    assert!(html.contains("adb shell am start -n"));
     Ok(())
 }

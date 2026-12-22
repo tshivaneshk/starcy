@@ -738,6 +738,11 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
 
     let mut app_line: Option<u32> = None;
     let mut perm_def_lines: Vec<(String, String, Option<u32>)> = Vec::new();
+    let mut has_data_extraction_rules = false;
+    let mut has_full_backup_content = false;
+    let mut test_only = false;
+    let mut request_legacy_external_storage = false;
+    let mut task_hijack_components: Vec<(String, Option<u32>)> = Vec::new();
 
     for event in events {
         match event {
@@ -821,6 +826,24 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
                     {
                         meta.extract_native_libs = Some(ext);
                     }
+                    if find_attr(attrs, "dataExtractionRules").is_some() {
+                        has_data_extraction_rules = true;
+                    }
+                    if find_attr(attrs, "fullBackupContent").is_some() {
+                        has_full_backup_content = true;
+                    }
+                    if find_attr(attrs, "testOnly")
+                        .and_then(parse_bool_attr)
+                        .unwrap_or(false)
+                    {
+                        test_only = true;
+                    }
+                    if find_attr(attrs, "requestLegacyExternalStorage")
+                        .and_then(parse_bool_attr)
+                        .unwrap_or(false)
+                    {
+                        request_legacy_external_storage = true;
+                    }
                 }
                 "activity" | "activity-alias" | "service" | "receiver" | "provider" => {
                     let kind = match name.as_str() {
@@ -832,6 +855,15 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
                     };
                     let raw_name = find_attr(attrs, "name").unwrap_or("");
                     let qualified = qualify_component_name(&meta.package_name, raw_name);
+                    if kind == ComponentKind::Activity {
+                        let has_affinity =
+                            find_attr(attrs, "taskAffinity").is_some_and(|a| !a.trim().is_empty());
+                        let is_single_task = find_attr(attrs, "launchMode")
+                            .is_some_and(|m| m.eq_ignore_ascii_case("singleTask") || m == "2");
+                        if has_affinity && is_single_task {
+                            task_hijack_components.push((qualified.clone(), *line));
+                        }
+                    }
                     let exported_opt = find_attr(attrs, "exported").and_then(parse_bool_attr);
                     let authorities = find_attr(attrs, "authorities")
                         .map(|s| {
@@ -933,6 +965,137 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
 
     let mut findings =
         build_manifest_findings(&meta, &pending_components, app_line, &perm_def_lines);
+
+    // WP6: additional API 31+ and attack-surface checks.
+    if meta.target_sdk.unwrap_or(0) >= 31
+        && meta.allow_backup != Some(false)
+        && !has_data_extraction_rules
+        && !has_full_backup_content
+    {
+        let ev = manifest_evidence(
+            app_line,
+            "<application ... /> (missing android:dataExtractionRules / android:fullBackupContent)"
+                .to_string(),
+            Some("application.dataExtractionRules".to_string()),
+        );
+        findings.push(simple_manifest_finding(
+            "manifest.missing_data_extraction_rules",
+            "Missing dataExtractionRules / fullBackupContent on API 31+ target".to_string(),
+            Category::Storage,
+            Severity::Low,
+            ev,
+            "Define `android:dataExtractionRules` (API 31+) or disable backups with `android:allowBackup=\"false\"`.",
+            "CWE-530",
+            "MASVS-STORAGE-2",
+        ));
+    }
+
+    if test_only {
+        let ev = manifest_evidence(
+            app_line,
+            "<application android:testOnly=\"true\" />".to_string(),
+            Some("application.testOnly".to_string()),
+        );
+        findings.push(simple_manifest_finding(
+            "manifest.test_only",
+            "Application has android:testOnly=\"true\"".to_string(),
+            Category::Manifest,
+            Severity::Low,
+            ev,
+            "Remove `android:testOnly=\"true\"` from release builds.",
+            "CWE-489",
+            "MASVS-RESILIENCE-1",
+        ));
+    }
+
+    if request_legacy_external_storage {
+        let ev = manifest_evidence(
+            app_line,
+            "<application android:requestLegacyExternalStorage=\"true\" />".to_string(),
+            Some("application.requestLegacyExternalStorage".to_string()),
+        );
+        findings.push(simple_manifest_finding(
+            "manifest.legacy_external_storage",
+            "Application requests legacy external storage".to_string(),
+            Category::Storage,
+            Severity::Low,
+            ev,
+            "Migrate to scoped storage APIs (MediaStore / SAF) and remove `android:requestLegacyExternalStorage`.",
+            "CWE-276",
+            "MASVS-STORAGE-2",
+        ));
+    }
+
+    for (cls, line) in task_hijack_components {
+        let ev = manifest_evidence(
+            line,
+            format!(
+                r#"<activity android:name="{cls}" android:launchMode="singleTask" android:taskAffinity="..." />"#
+            ),
+            Some(cls.clone()),
+        );
+        findings.push(simple_manifest_finding(
+            "manifest.task_hijack",
+            format!("Potential task-hijacking configuration on {cls}"),
+            Category::Components,
+            Severity::Medium,
+            ev,
+            "Set `android:taskAffinity=\"\"` on sensitive activities or avoid combining custom `taskAffinity` with `singleTask`.",
+            "CWE-1021",
+            "MASVS-PLATFORM-1",
+        ));
+    }
+
+    if meta
+        .permissions
+        .iter()
+        .any(|p| p.name == "android.permission.QUERY_ALL_PACKAGES")
+    {
+        let ev = manifest_evidence(
+            None,
+            r#"<uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />"#
+                .to_string(),
+            Some("android.permission.QUERY_ALL_PACKAGES".to_string()),
+        );
+        findings.push(simple_manifest_finding(
+            "manifest.query_all_packages",
+            "Over-broad package visibility permission (QUERY_ALL_PACKAGES)".to_string(),
+            Category::Privacy,
+            Severity::Info,
+            ev,
+            "Replace `QUERY_ALL_PACKAGES` with narrow `<queries>` entries where possible.",
+            "CWE-250",
+            "MASVS-PRIVACY-1",
+        ));
+    }
+
+    for pending in &pending_components {
+        let comp = &pending.component;
+        if comp.kind == ComponentKind::Provider && comp.exported && comp.grant_uri_permissions {
+            let ev = manifest_evidence(
+                pending.line,
+                format!(
+                    r#"<provider android:name="{}" android:exported="true" android:grantUriPermissions="true" />"#,
+                    comp.name
+                ),
+                Some(comp.name.clone()),
+            );
+            findings.push(simple_manifest_finding(
+                "manifest.provider_grant_uri_permissions",
+                format!(
+                    "Exported ContentProvider '{}' enables grantUriPermissions",
+                    comp.name
+                ),
+                Category::Components,
+                Severity::High,
+                ev,
+                "Set `android:exported=\"false\"` on FileProvider/ContentProvider or restrict URI grant paths tightly.",
+                "CWE-926",
+                "MASVS-PLATFORM-1",
+            ));
+        }
+    }
+
     sort_findings(&mut findings);
 
     let mut components: Vec<Component> = pending_components
@@ -1154,6 +1317,31 @@ fn build_manifest_findings(
         } else {
             "exported implicitly via <intent-filter>"
         };
+        let adb_verify = match comp.kind {
+            ComponentKind::Activity | ComponentKind::ActivityAlias => {
+                format!("adb shell am start -n {}/{}", meta.package_name, comp.name)
+            }
+            ComponentKind::Receiver => {
+                format!(
+                    "adb shell am broadcast -n {}/{}",
+                    meta.package_name, comp.name
+                )
+            }
+            ComponentKind::Service => {
+                format!(
+                    "adb shell am startservice -n {}/{}",
+                    meta.package_name, comp.name
+                )
+            }
+            ComponentKind::Provider => {
+                let auth = comp
+                    .authorities
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("<authority>");
+                format!("adb shell content query --uri content://{auth}/")
+            }
+        };
         let ev = manifest_evidence(
             pending.line,
             format!(
@@ -1174,14 +1362,14 @@ fn build_manifest_findings(
                 Confidence::High
             },
             summary: format!(
-                "The {kind_label} '{}' is exported to other apps without android:permission.",
+                "The {kind_label} '{}' is exported to other apps without android:permission. Verify: `{adb_verify}`",
                 comp.name
             ),
             impact: "Any installed app on the device can invoke this component directly, potentially triggering privileged actions or accessing sensitive data.".to_string(),
             evidence: vec![ev],
             remediation: Remediation {
                 summary: format!(
-                    "Set android:exported=\"false\" on '{}' if external access is unnecessary, or guard it with a signature-level permission.",
+                    "Set android:exported=\"false\" on '{}' if external access is unnecessary, or guard it with a signature-level permission. Quick verify: `{adb_verify}`",
                     comp.name
                 ),
                 severity_justification: if comp.kind == ComponentKind::Provider {
@@ -1270,4 +1458,172 @@ fn build_manifest_findings(
     }
 
     findings
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simple_manifest_finding(
+    rule_id: &str,
+    title: String,
+    category: Category,
+    severity: Severity,
+    ev: Evidence,
+    remediation_summary: &str,
+    cwe: &str,
+    masvs: &str,
+) -> Finding {
+    Finding {
+        id: compute_finding_id(rule_id, MANIFEST_FILE, ev.line_range, &title),
+        rule_id: rule_id.to_string(),
+        title: title.clone(),
+        category,
+        severity,
+        confidence: Confidence::Confirmed,
+        summary: title,
+        impact: "Increases the application's manifest-level attack surface or data exposure."
+            .to_string(),
+        evidence: vec![ev],
+        remediation: Remediation {
+            summary: remediation_summary.to_string(),
+            severity_justification: "Directly observed in AndroidManifest.xml.".to_string(),
+            code_fix: None,
+            effort: "low".to_string(),
+            references: Vec::new(),
+        },
+        standards: Standards {
+            masvs: vec![masvs.to_string()],
+            mastg: Vec::new(),
+            cwe: vec![cwe.to_string()],
+            ..Standards::default()
+        },
+        cves: Vec::new(),
+        reachability: Default::default(),
+        sources: vec![TOOL_ID.to_string()],
+        tags: vec!["manifest".to_string()],
+        occurrences: Vec::new(),
+        origin: starcy_model::Origin::FirstParty,
+        origin_reason: "App-level configuration file 'androidmanifest.xml'".to_string(),
+    }
+}
+
+/// Scans `res/xml/*paths*.xml` for overly broad `FileProvider` declarations
+/// (`<root-path>` or `<external-path>`) (WP6).
+pub fn scan_fileprovider_paths(extracted_dir: &Path) -> Vec<Finding> {
+    let xml_dir = extracted_dir.join("res/xml");
+    let Ok(entries) = fs::read_dir(&xml_dir) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if !lower.ends_with(".xml") || !lower.contains("path") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = format!("res/xml/{fname}");
+        for tag in ["<root-path", "<external-path"] {
+            if content.contains(tag) {
+                let rule_id = "manifest.fileprovider_broad_path";
+                let title = format!("Overly broad FileProvider path ({tag}>) in {rel}");
+                let id = compute_finding_id(rule_id, &rel, None, tag);
+                findings.push(Finding {
+                    id,
+                    rule_id: rule_id.to_string(),
+                    title: title.clone(),
+                    category: Category::Storage,
+                    severity: Severity::Medium,
+                    confidence: Confidence::High,
+                    summary: title,
+                    impact: "Allows temporary URI grants to expose broad filesystem locations outside app-private storage.".to_string(),
+                    evidence: vec![Evidence {
+                        file: rel.clone(),
+                        line_range: None,
+                        snippet: format!("{tag} ... />"),
+                        tool: TOOL_ID.to_string(),
+                        jadx_link: None,
+                        symbol: Some(tag.to_string()),
+                    }],
+                    remediation: Remediation {
+                        summary: "Replace `<root-path>` / `<external-path>` with narrow `<files-path>` or `<cache-path>` subdirectories.".to_string(),
+                        severity_justification: "Broad FileProvider roots expand risk of arbitrary file disclosure via intent URI grants.".to_string(),
+                        code_fix: None,
+                        effort: "low".to_string(),
+                        references: vec!["https://developer.android.com/reference/androidx/core/content/FileProvider".to_string()],
+                    },
+                    standards: Standards {
+                        masvs: vec!["MASVS-STORAGE-2".to_string()],
+                        mastg: Vec::new(),
+                        cwe: vec!["CWE-22".to_string()],
+                        ..Standards::default()
+                    },
+                    cves: Vec::new(),
+                    reachability: Default::default(),
+                    sources: vec![TOOL_ID.to_string()],
+                    tags: vec!["manifest".to_string(), "fileprovider".to_string()],
+                    occurrences: Vec::new(),
+                    origin: starcy_model::Origin::FirstParty,
+                    origin_reason: format!("App-level configuration file '{rel}'"),
+                });
+            }
+        }
+    }
+    findings
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod wp6_tests {
+    use super::*;
+
+    #[test]
+    fn emits_adb_verify_and_api31_manifest_findings_wp6() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+  <application android:testOnly="true" android:requestLegacyExternalStorage="true">
+    <activity android:name=".SyncActivity" android:exported="true" android:launchMode="singleTask" android:taskAffinity="com.other" />
+    <provider android:name=".LeakProvider" android:authorities="com.example.app.leak" android:exported="true" android:grantUriPermissions="true" />
+  </application>
+</manifest>"#;
+        let parsed = parse_manifest_bytes(xml.as_bytes()).expect("valid xml");
+        let rules: Vec<&str> = parsed.findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(rules.contains(&"manifest.exported_component_no_permission"));
+        assert!(rules.contains(&"manifest.missing_data_extraction_rules"));
+        assert!(rules.contains(&"manifest.test_only"));
+        assert!(rules.contains(&"manifest.legacy_external_storage"));
+        assert!(rules.contains(&"manifest.task_hijack"));
+        assert!(rules.contains(&"manifest.query_all_packages"));
+        assert!(rules.contains(&"manifest.provider_grant_uri_permissions"));
+        assert!(parsed.findings.iter().any(|f| {
+            f.rule_id == "manifest.exported_component_no_permission"
+                && f.remediation.summary.contains("adb shell am start -n")
+        }));
+        assert!(parsed.findings.iter().any(|f| {
+            f.rule_id == "manifest.exported_component_no_permission"
+                && f.remediation.summary.contains("adb shell content query")
+        }));
+    }
+
+    #[test]
+    fn detects_broad_fileprovider_paths_wp6() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xml_dir = dir.path().join("res/xml");
+        fs::create_dir_all(&xml_dir).expect("mkdir");
+        fs::write(
+            xml_dir.join("file_paths.xml"),
+            r#"<paths><root-path name="root" path="." /><external-path name="ext" path="." /></paths>"#,
+        )
+        .expect("write");
+        let findings = scan_fileprovider_paths(dir.path());
+        assert_eq!(findings.len(), 2);
+        assert!(findings
+            .iter()
+            .all(|f| f.rule_id == "manifest.fileprovider_broad_path"));
+    }
 }

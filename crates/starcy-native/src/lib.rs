@@ -37,7 +37,9 @@ pub use lib_fingerprint::{
     fingerprint_apk_zip, fingerprint_dir, fingerprint_metadata_entry, fingerprint_package_prefixes,
     merge_components,
 };
-pub use manifest::{is_axml, parse_manifest_bytes, parse_manifest_file, ParsedManifest};
+pub use manifest::{
+    is_axml, parse_manifest_bytes, parse_manifest_file, scan_fileprovider_paths, ParsedManifest,
+};
 pub use nsc::{parse_network_security_config_xml, parse_nsc_from_dir};
 pub use rules_engine::{
     detect_language_from_path, scan_dir_with_native_rules, test_rules_fixtures, FixtureReport,

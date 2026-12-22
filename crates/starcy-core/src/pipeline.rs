@@ -1025,6 +1025,9 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         report.metadata.nsc_summary = Some(nsc_summary);
         report.findings.extend(nsc_findings);
     }
+    report
+        .findings
+        .extend(starcy_native::scan_fileprovider_paths(&extracted_dir));
     let is_flutter = report
         .metadata
         .frameworks

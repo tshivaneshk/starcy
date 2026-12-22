@@ -1248,7 +1248,7 @@ fn render_attack_surface(out: &mut String, report: &Report) {
     out.push_str(
         "<section id=\"sec-attack-surface\" class=\"section\" aria-labelledby=\"h-attack\">\n",
     );
-    out.push_str("<h2 id=\"h-attack\" class=\"section-title\">Attack Surface Graph</h2>\n");
+    out.push_str("<h2 id=\"h-attack\" class=\"section-title\">Attack Surface</h2>\n");
     let exported: Vec<&Component> = report
         .metadata
         .components
@@ -1256,19 +1256,96 @@ fn render_attack_surface(out: &mut String, report: &Report) {
         .filter(|c| c.exported)
         .collect();
 
+    out.push_str("<div class=\"card\"><h3 class=\"card-title\">Exported Components Table</h3>");
+    if exported.is_empty() {
+        out.push_str("<p class=\"muted\">No exported components declared in manifest.</p>\n");
+    } else {
+        let pkg = &report.metadata.package_name;
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Component</th><th>Type</th><th>Exported</th><th>Guard</th><th>Intent Filters</th><th>Deep Links</th><th>Verify (adb)</th></tr></thead><tbody>");
+        for comp in &exported {
+            let kind_lbl = match comp.kind {
+                ComponentKind::Activity => "Activity",
+                ComponentKind::ActivityAlias => "Activity Alias",
+                ComponentKind::Service => "Service",
+                ComponentKind::Receiver => "Receiver",
+                ComponentKind::Provider => "Provider",
+            };
+            let exp_lbl = if comp.exported_explicit {
+                "Explicit"
+            } else {
+                "Implicit (intent-filter)"
+            };
+            let guard = comp
+                .permission
+                .as_deref()
+                .or(comp.read_permission.as_deref())
+                .or(comp.write_permission.as_deref())
+                .unwrap_or("None (unguarded)");
+            let filters = comp
+                .intent_filters
+                .iter()
+                .flat_map(|f| f.actions.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let deep_links = comp
+                .deep_links
+                .iter()
+                .map(|d| {
+                    if d.auto_verify {
+                        format!("{} (autoVerify)", format_deep_link(d))
+                    } else {
+                        format_deep_link(d)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let adb = match comp.kind {
+                ComponentKind::Activity | ComponentKind::ActivityAlias => {
+                    format!("adb shell am start -n {pkg}/{}", comp.name)
+                }
+                ComponentKind::Receiver => {
+                    format!("adb shell am broadcast -n {pkg}/{}", comp.name)
+                }
+                ComponentKind::Service => {
+                    format!("adb shell am startservice -n {pkg}/{}", comp.name)
+                }
+                ComponentKind::Provider => {
+                    let auth = comp
+                        .authorities
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("<authority>");
+                    format!("adb shell content query --uri content://{auth}/")
+                }
+            };
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono small\">{}</td><td>{kind_lbl}</td><td>{exp_lbl}</td><td>{}</td><td class=\"mono small\">{}</td><td class=\"mono small\">{}</td><td><code class=\"mono small\">{}</code></td></tr>",
+                escape_html(&comp.name),
+                escape_html(guard),
+                escape_html(if filters.is_empty() { "—" } else { &filters }),
+                escape_html(if deep_links.is_empty() { "—" } else { &deep_links }),
+                escape_html(&adb),
+            );
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    out.push_str("</div>\n");
+
+    out.push_str("<details class=\"card mt-2\"><summary class=\"card-title\">Attack Surface Graph (optional)</summary>\n");
     out.push_str("<div class=\"attack-layout\">\n");
-    out.push_str("<div class=\"card graph-card\">\n");
+    out.push_str("<div class=\"graph-card\">\n");
     if exported.is_empty() {
         out.push_str("<p class=\"muted\">No exported components declared in manifest.</p>\n");
     } else {
         out.push_str(&render_attack_surface_svg(report, &exported));
     }
     out.push_str("</div>\n");
-
-    out.push_str("<aside id=\"graph-detail\" class=\"card graph-detail\" aria-live=\"polite\">\n");
+    out.push_str("<aside id=\"graph-detail\" class=\"graph-detail\" aria-live=\"polite\">\n");
     out.push_str("<h3 class=\"card-title\">Node Details</h3>\n");
     out.push_str("<p class=\"muted\">Click or focus any node in the graph to inspect its permissions, deep links, and related findings.</p>\n");
-    out.push_str("</aside>\n</div>\n</section>\n");
+    out.push_str("</aside>\n</div>\n</details>\n</section>\n");
 }
 
 /// Pure-Rust deterministic SVG DAG layout mapping App -> Exported Components -> Deep Links / Permissions.
