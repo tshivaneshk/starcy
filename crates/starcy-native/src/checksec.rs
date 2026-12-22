@@ -1106,6 +1106,8 @@ fn make_finding(
         sources: vec![CHECKSEC_TOOL_NAME.to_string()],
         tags: vec!["native".to_string(), "checksec".to_string()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

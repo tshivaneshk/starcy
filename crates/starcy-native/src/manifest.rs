@@ -1010,6 +1010,8 @@ fn build_manifest_findings(
             sources: vec![TOOL_ID.to_string()],
             tags: vec!["manifest".to_string(), "debuggable".to_string()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -1056,6 +1058,8 @@ fn build_manifest_findings(
             sources: vec![TOOL_ID.to_string()],
             tags: vec!["manifest".to_string(), "backup".to_string()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -1114,6 +1118,8 @@ fn build_manifest_findings(
             sources: vec![TOOL_ID.to_string()],
             tags: vec!["manifest".to_string(), "network".to_string(), "cleartext".to_string()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -1203,6 +1209,8 @@ fn build_manifest_findings(
             sources: vec![TOOL_ID.to_string()],
             tags: vec!["manifest".to_string(), "ipc".to_string(), "exported".to_string()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -1255,6 +1263,8 @@ fn build_manifest_findings(
                 sources: vec![TOOL_ID.to_string()],
                 tags: vec!["manifest".to_string(), "permission".to_string()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         }
     }

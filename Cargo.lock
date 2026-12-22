@@ -3121,6 +3121,7 @@ dependencies = [
  "starcy-model",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
  "tracing",
  "walkdir",
  "yara-x",

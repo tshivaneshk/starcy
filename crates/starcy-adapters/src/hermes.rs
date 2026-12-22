@@ -253,6 +253,8 @@ pub fn normalize_hermes(summary: &HermesSummary) -> Vec<Finding> {
             sources: vec!["hermes".into()],
             tags: vec!["react-native".into(), "hermes".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

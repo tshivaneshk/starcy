@@ -280,6 +280,8 @@ pub fn normalize_flowdroid(paths: &[TaintPath]) -> Vec<Finding> {
             sources: vec!["flowdroid".into()],
             tags: vec!["deep".into(), "taint-analysis".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

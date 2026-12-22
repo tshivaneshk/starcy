@@ -84,6 +84,8 @@ fn make_finding(
         sources: vec![tool.to_string()],
         tags: vec![format!("src-{tool}")],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

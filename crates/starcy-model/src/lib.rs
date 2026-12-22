@@ -21,8 +21,8 @@ pub use component::{
 pub use context::{AppContext, FileInventoryEntry, Hashes, RawOutput, Requirement, Workdir};
 pub use error::ModelError;
 pub use finding::{
-    Category, CodeSnippetFix, Confidence, CveRef, Evidence, Finding, LineRange, Reachability,
-    ReachabilityLevel, Remediation, Severity, Standards,
+    Category, CodeSnippetFix, Confidence, CveRef, Evidence, Finding, LineRange, Origin,
+    Reachability, ReachabilityLevel, Remediation, Severity, Standards,
 };
 pub use hints::{CodeLocationHint, DynamicHints, WebViewBridgeHint};
 pub use id::{

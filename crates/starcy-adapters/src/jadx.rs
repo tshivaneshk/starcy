@@ -180,6 +180,8 @@ pub fn normalize_jadx(summary: &JadxSummary, tool_id: &str) -> Vec<Finding> {
         sources: vec![tool_id.into()],
         tags: vec!["jadx".into(), "degraded".into()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }]
 }
 

@@ -46,6 +46,65 @@ pub struct Finding {
     /// Collapsed duplicate occurrences when correlation merges repeated hits.
     #[serde(default)]
     pub occurrences: Vec<Evidence>,
+    /// Origin attribution (first-party vs library vs engine vs unknown) (WP3).
+    #[serde(default, skip_serializing_if = "Origin::is_unknown")]
+    pub origin: Origin,
+    /// Human-readable reason explaining how `origin` was determined.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_reason: String,
+}
+
+/// Code/component origin attribution used to prioritize first-party risk (WP3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Origin {
+    /// First-party application code, manifest, or resource.
+    FirstParty,
+    /// Third-party SDK or library.
+    Library {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    /// Cross-platform framework engine runtime (Flutter, React Native, Unity).
+    Engine { framework: String },
+    /// Unattributable or obfuscated code (NEVER treated as first-party).
+    #[default]
+    Unknown,
+}
+
+impl Origin {
+    /// Returns true when the origin is [`Origin::Unknown`].
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Short display label for UI badges and filtering.
+    pub fn kind_slug(&self) -> &'static str {
+        match self {
+            Self::FirstParty => "first_party",
+            Self::Library { .. } => "library",
+            Self::Engine { .. } => "engine",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Human-readable badge label.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::FirstParty => "First-party".to_string(),
+            Self::Library {
+                name,
+                version: Some(v),
+            } => format!("Library: {name} {v}"),
+            Self::Library {
+                name,
+                version: None,
+            } => format!("Library: {name}"),
+            Self::Engine { framework } => format!("Engine: {framework}"),
+            Self::Unknown => "Unknown".to_string(),
+        }
+    }
 }
 
 /// Top-level finding category.

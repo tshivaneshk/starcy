@@ -170,6 +170,8 @@ pub fn normalize_rizin(report: &RizinReport, binary_path: &str) -> Vec<Finding> 
                 sources: vec!["rizin".into()],
                 tags: vec!["deep".into(), "native".into(), "rizin".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         } else if WEAK_CRYPTO_IMPORTS.contains(&name) {
             let rule_id = "rizin.weak_crypto_import";
@@ -210,6 +212,8 @@ pub fn normalize_rizin(report: &RizinReport, binary_path: &str) -> Vec<Finding> 
                 sources: vec!["rizin".into()],
                 tags: vec!["deep".into(), "native".into(), "crypto".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         }
     }
@@ -277,6 +281,8 @@ pub fn normalize_rizin(report: &RizinReport, binary_path: &str) -> Vec<Finding> 
             sources: vec!["rizin".into()],
             tags: vec!["deep".into(), "native".into(), "jni".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

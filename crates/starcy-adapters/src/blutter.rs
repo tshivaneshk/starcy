@@ -230,6 +230,8 @@ pub fn normalize_blutter(summary: &BlutterSummary) -> Vec<Finding> {
             sources: vec!["blutter".into()],
             tags: vec!["flutter".into(), "dart-aot".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

@@ -340,6 +340,8 @@ pub fn normalize_osv_scanner(
                 sources: vec![tool_id.to_string()],
                 tags: vec!["supply-chain".into(), "osv".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             }
         })
         .collect()

@@ -5,7 +5,7 @@
 
 use starcy_model::{
     AppMetadata, CoverageSummary, CveRef, Finding, MasvsControlResult, MasvsStatus, NativeLibInfo,
-    ReachabilityLevel, ScoreBreakdown, ScoreDeduction, Severity, SigningInfo, StageHealth,
+    Origin, ReachabilityLevel, ScoreBreakdown, ScoreDeduction, Severity, SigningInfo, StageHealth,
     StageStatus,
 };
 
@@ -42,6 +42,25 @@ pub const REACHABILITY_FACTOR_POTENTIALLY_REACHABLE: f32 = 1.0;
 pub const REACHABILITY_FACTOR_UNKNOWN: f32 = 0.85;
 /// Reachability multiplier when a finding is proven unreachable from exported entry points.
 pub const REACHABILITY_FACTOR_UNREACHABLE: f32 = 0.4;
+
+/// Origin weight for first-party code, manifest, and resources (WP3).
+pub const ORIGIN_WEIGHT_FIRST_PARTY: f32 = 1.0;
+/// Origin weight for unattributable or obfuscated code (WP3).
+pub const ORIGIN_WEIGHT_UNKNOWN: f32 = 0.5;
+/// Origin weight for third-party libraries/SDKs (WP3).
+pub const ORIGIN_WEIGHT_LIBRARY: f32 = 0.2;
+/// Origin weight for framework engine runtimes (WP3).
+pub const ORIGIN_WEIGHT_ENGINE: f32 = 0.1;
+
+/// Returns the transparent origin weight multiplier for scoring (WP3).
+pub fn origin_weight(origin: &Origin) -> f32 {
+    match origin {
+        Origin::FirstParty => ORIGIN_WEIGHT_FIRST_PARTY,
+        Origin::Unknown => ORIGIN_WEIGHT_UNKNOWN,
+        Origin::Library { .. } => ORIGIN_WEIGHT_LIBRARY,
+        Origin::Engine { .. } => ORIGIN_WEIGHT_ENGINE,
+    }
+}
 
 /// Baseline exploit-intelligence multiplier when no KEV or elevated EPSS signal is present.
 pub const EXPLOIT_INTEL_BASE: f32 = 1.0;
@@ -185,12 +204,13 @@ pub fn exploit_intel_factor(cves: &[CveRef]) -> f32 {
 }
 
 /// Computes the transparent per-finding priority score:
-/// `severity_weight * confidence_factor * reachability_factor * exploit_intel_factor`.
+/// `severity_weight * confidence_factor * reachability_factor * exploit_intel_factor * origin_weight`.
 pub fn finding_priority(finding: &Finding) -> f32 {
     severity_weight(finding.severity)
         * confidence_factor(finding.confidence)
         * reachability_factor(finding.reachability.level)
         * exploit_intel_factor(&finding.cves)
+        * origin_weight(&finding.origin)
 }
 
 /// Sorts findings deterministically by priority descending, then stable `id` ascending.
@@ -617,4 +637,63 @@ pub fn apply_coverage(score: &mut ScoreBreakdown, coverage: CoverageSummary) {
         score.low_confidence = false;
     }
     score.coverage = Some(coverage);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starcy_model::{Category, Confidence, Evidence, Reachability, Remediation, Standards};
+
+    fn base_finding(origin: Origin) -> Finding {
+        Finding {
+            id: "o-1".to_string(),
+            rule_id: "test.origin".to_string(),
+            title: "Origin test".to_string(),
+            category: Category::Crypto,
+            severity: Severity::High,
+            confidence: Confidence::High,
+            summary: String::new(),
+            impact: String::new(),
+            evidence: vec![Evidence {
+                file: "a.java".to_string(),
+                line_range: None,
+                snippet: String::new(),
+                tool: "test".to_string(),
+                jadx_link: None,
+                symbol: None,
+            }],
+            remediation: Remediation {
+                summary: String::new(),
+                severity_justification: String::new(),
+                code_fix: None,
+                effort: "low".to_string(),
+                references: Vec::new(),
+            },
+            standards: Standards::default(),
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: Vec::new(),
+            tags: Vec::new(),
+            occurrences: Vec::new(),
+            origin,
+            origin_reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn finding_priority_respects_origin_weights_wp3() {
+        let p_fp = finding_priority(&base_finding(Origin::FirstParty));
+        let p_unk = finding_priority(&base_finding(Origin::Unknown));
+        let p_lib = finding_priority(&base_finding(Origin::Library {
+            name: "Firebase".to_string(),
+            version: Some("22.0.0".to_string()),
+        }));
+        let p_eng = finding_priority(&base_finding(Origin::Engine {
+            framework: "Flutter".to_string(),
+        }));
+        assert!(p_fp > p_unk && p_unk > p_lib && p_lib > p_eng);
+        assert!((p_lib / p_fp - ORIGIN_WEIGHT_LIBRARY).abs() < 1e-4);
+        assert!((p_eng / p_fp - ORIGIN_WEIGHT_ENGINE).abs() < 1e-4);
+        assert!((p_unk / p_fp - ORIGIN_WEIGHT_UNKNOWN).abs() < 1e-4);
+    }
 }

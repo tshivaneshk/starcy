@@ -609,6 +609,8 @@ mod tests {
             sources: vec![tool.to_string()],
             tags: Vec::new(),
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         }
     }
 

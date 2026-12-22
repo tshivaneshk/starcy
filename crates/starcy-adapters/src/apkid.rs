@@ -154,6 +154,8 @@ pub fn normalize_apkid(detections: &[PackerDetection], tool_id: &str) -> Vec<Fin
             sources: vec![tool_id.into()],
             tags: vec!["apkid".into(), det.kind.clone()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

@@ -4,6 +4,7 @@ pub mod call_graph;
 pub mod config;
 pub mod diff;
 pub mod error;
+pub mod origin;
 pub mod pipeline;
 
 pub use call_graph::{

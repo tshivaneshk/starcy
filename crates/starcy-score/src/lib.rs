@@ -72,6 +72,8 @@ mod tests {
             sources: vec!["unit-test".to_string()],
             tags: Vec::new(),
             occurrences: Vec::new(),
+            origin: starcy_model::Origin::FirstParty,
+            origin_reason: String::new(),
         }
     }
 

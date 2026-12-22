@@ -162,6 +162,8 @@ fn sample_report() -> Result<Report, &'static str> {
             sources: vec!["semgrep".to_string(), "mobsfscan".to_string()],
             tags: vec!["network".to_string(), "pinning".to_string()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         }],
         stage_health: vec![StageHealth {
             stage: "stage1.manifest".to_string(),
@@ -396,4 +398,31 @@ fn pdf_export_fails_gracefully_for_missing_input() {
         std::path::Path::new("does_not_exist_report.pdf"),
     );
     assert!(err.is_err());
+}
+
+#[test]
+fn wp3_origin_filters_sdk_rollup_and_suppressed_audit_table(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut report = sample_report()?;
+    report.findings[0].origin = starcy_model::Origin::Library {
+        name: "Firebase".to_string(),
+        version: Some("22.3.0".to_string()),
+    };
+    report.suppressed.push(starcy_model::SuppressedFinding {
+        rule_id: "quark.behavior-chain".to_string(),
+        title: "Partial NFC match".to_string(),
+        original_severity: Severity::High,
+        reason: "Quark partial match (1/5 stages, <80% confidence)".to_string(),
+        applies_to: "quark.behavior-chain".to_string(),
+        location: Some("classes.dex".to_string()),
+        source: Some("quark".to_string()),
+    });
+    let html = render_html(&report)?;
+    assert!(html.contains("class=\"flt-origin\""));
+    assert!(html.contains("Library Findings Rollup"));
+    assert!(html.contains("Firebase 22.3.0"));
+    assert!(html.contains("id=\"suppressed-audit\""));
+    assert!(html.contains("Suppressed (1)"));
+    assert!(html.contains("Partial NFC match"));
+    Ok(())
 }

@@ -203,6 +203,8 @@ pub fn normalize_signing(info: &SigningInfo, min_sdk: Option<u32>, tool_id: &str
             sources: vec![tool_id.into()],
             tags: vec!["signing".into(), "integrity".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -257,6 +259,8 @@ pub fn normalize_signing(info: &SigningInfo, min_sdk: Option<u32>, tool_id: &str
                 sources: vec![tool_id.into()],
                 tags: vec!["signing".into(), "debug-cert".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         }
     }
@@ -310,6 +314,8 @@ pub fn normalize_signing(info: &SigningInfo, min_sdk: Option<u32>, tool_id: &str
                     sources: vec![tool_id.into()],
                     tags: vec!["signing".into(), "janus".into(), "v1-only".into()],
                     occurrences: Vec::new(),
+                    origin: Default::default(),
+                    origin_reason: String::new(),
                 });
             }
         }

@@ -843,6 +843,8 @@ fn scan_with_single_rule(
             sources: vec![STARCY_RULES_TOOL_NAME.to_string()],
             tags,
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

@@ -110,6 +110,8 @@ mod tests {
             sources: vec![tool.to_string()],
             tags: vec![format!("tag-{tool}")],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         }
     }
 

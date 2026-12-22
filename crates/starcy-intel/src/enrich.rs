@@ -775,6 +775,8 @@ fn build_supply_chain_finding(comp: &SbomComponent, refs: &[CveRef]) -> Finding 
         sources,
         tags,
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     };
     finding.id = finding_id_from_primary(rule_id, &finding, &coord_version);
     finding
@@ -846,6 +848,8 @@ mod tests {
             sources: Vec::new(),
             tags: Vec::new(),
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         };
         assert!(!finding_matches_component(&token_finding, &short_comp));
 

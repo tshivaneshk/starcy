@@ -1,0 +1,118 @@
+# Known third-party SDK and framework engine package prefixes (WP3).
+# Used by starcy_core::origin::OriginResolver to attribute findings to
+# Library { name, version } or Engine { framework } instead of FirstParty.
+
+[[prefixes]]
+prefix = "io/flutter"
+name = "Flutter"
+kind = "engine"
+
+[[prefixes]]
+prefix = "com/facebook/react"
+name = "React Native"
+kind = "engine"
+
+[[prefixes]]
+prefix = "com/unity3d"
+name = "Unity"
+kind = "engine"
+
+[[prefixes]]
+prefix = "com/google/android/gms"
+name = "Google Play Services"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/google/firebase"
+name = "Firebase"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/google/android/play"
+name = "Google Play Core"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/google/android/material"
+name = "Material Components"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/google/crypto"
+name = "Google Tink"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/google/gson"
+name = "Gson"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/google/protobuf"
+name = "Protobuf"
+kind = "library"
+
+[[prefixes]]
+prefix = "androidx"
+name = "AndroidX"
+kind = "library"
+
+[[prefixes]]
+prefix = "android/support"
+name = "Android Support Library"
+kind = "library"
+
+[[prefixes]]
+prefix = "kotlin"
+name = "Kotlin stdlib"
+kind = "library"
+
+[[prefixes]]
+prefix = "kotlinx"
+name = "Kotlinx"
+kind = "library"
+
+[[prefixes]]
+prefix = "okhttp3"
+name = "OkHttp"
+kind = "library"
+
+[[prefixes]]
+prefix = "retrofit2"
+name = "Retrofit"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/squareup"
+name = "Square"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/bumptech/glide"
+name = "Glide"
+kind = "library"
+
+[[prefixes]]
+prefix = "com/facebook"
+name = "Meta / Facebook SDK"
+kind = "library"
+
+[[prefixes]]
+prefix = "net/sqlcipher"
+name = "SQLCipher"
+kind = "library"
+
+[[prefixes]]
+prefix = "org/bouncycastle"
+name = "Bouncy Castle"
+kind = "library"
+
+[[prefixes]]
+prefix = "io/reactivex"
+name = "RxJava"
+kind = "library"
+
+[[prefixes]]
+prefix = "io/ktor"
+name = "Ktor"
+kind = "library"

@@ -247,6 +247,42 @@ fn moglog_native_roles_suppress_flutter_aot_and_engine_wp2() {
 }
 
 #[test]
+fn moglog_origin_attribution_separates_engine_and_unknown_wp3() {
+    let mut report = load_corpus_report("moglog_flutter.report.json");
+    let frameworks = [starcy_model::FrameworkKind::Flutter];
+    for lib in &mut report.native_libs {
+        lib.role = Some(starcy_native::resolve_native_lib_role(
+            lib,
+            &frameworks,
+            &report.sbom,
+        ));
+    }
+    let resolver = starcy_core::origin::OriginResolver::new(
+        Some(&report.metadata.package_name),
+        &frameworks,
+        &report.sbom,
+        &report.native_libs,
+    );
+    starcy_core::origin::apply_origin_attribution(&mut report.findings, &resolver);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| matches!(f.origin, starcy_model::Origin::Engine { .. })),
+        "expected Flutter engine findings to be attributed as Engine"
+    );
+    for f in &report.findings {
+        if f.origin == starcy_model::Origin::Unknown {
+            assert!(
+                f.severity <= Severity::Low,
+                "unknown-origin finding {} must be capped at Low",
+                f.rule_id
+            );
+        }
+    }
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

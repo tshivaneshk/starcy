@@ -333,6 +333,8 @@ pub fn normalize_androguard(result: &AndroguardResult, tool_id: &str) -> Vec<Fin
                 sources: vec![tool_id.to_string()],
                 tags: vec!["permissions".into(), "androguard".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             }
         })
         .collect()

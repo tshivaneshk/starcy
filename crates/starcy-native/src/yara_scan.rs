@@ -363,6 +363,8 @@ fn match_to_finding(ymatch: YaraMatch, is_secret: bool) -> Finding {
         sources: vec![YARA_TOOL_NAME.to_string()],
         tags,
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

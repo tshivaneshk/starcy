@@ -78,6 +78,8 @@ fn sample_report(reversed: bool) -> Report {
         sources: vec!["semgrep".to_string(), "jadx".to_string()],
         tags: vec!["crypto".to_string(), "cipher".to_string()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     };
 
     let mut finding_webview = Finding {
@@ -120,6 +122,8 @@ fn sample_report(reversed: bool) -> Report {
         sources: vec!["tree-sitter".to_string()],
         tags: vec!["webview".to_string(), "js_bridge".to_string()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     };
 
     let finding_supply = Finding {
@@ -175,6 +179,8 @@ fn sample_report(reversed: bool) -> Report {
         sources: vec!["osv".to_string()],
         tags: vec!["pinning".to_string(), "ssl".to_string()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     };
 
     if reversed {

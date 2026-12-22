@@ -45,6 +45,8 @@ fn sample_finding(id: &str, title: &str, severity: Severity, advisory_ids: &[&st
         sources: vec!["native".to_string()],
         tags: Vec::new(),
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

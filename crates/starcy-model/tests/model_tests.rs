@@ -71,6 +71,8 @@ fn sample_finding(
         sources: vec!["tree-sitter".to_string(), "semgrep".to_string()],
         tags: vec!["ecb".to_string(), "crypto".to_string()],
         occurrences: vec![],
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

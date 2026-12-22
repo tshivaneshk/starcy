@@ -110,6 +110,8 @@ pub fn analyze_capacitor_config(json: &str, file: &str) -> Vec<Finding> {
                 sources: vec!["starcy.hybrid".into()],
                 tags: vec!["capacitor".into(), "cleartext".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         }
 
@@ -154,6 +156,8 @@ pub fn analyze_capacitor_config(json: &str, file: &str) -> Vec<Finding> {
                     sources: vec!["starcy.hybrid".into()],
                     tags: vec!["capacitor".into(), "cleartext".into()],
                     occurrences: Vec::new(),
+                    origin: Default::default(),
+                    origin_reason: String::new(),
                 });
             }
         }
@@ -202,6 +206,8 @@ pub fn analyze_capacitor_config(json: &str, file: &str) -> Vec<Finding> {
                         sources: vec!["starcy.hybrid".into()],
                         tags: vec!["capacitor".into(), "webview".into()],
                         occurrences: Vec::new(),
+                        origin: Default::default(),
+                        origin_reason: String::new(),
                     });
                 }
             }
@@ -251,6 +257,8 @@ pub fn analyze_capacitor_config(json: &str, file: &str) -> Vec<Finding> {
                 sources: vec!["starcy.hybrid".into()],
                 tags: vec!["capacitor".into(), "mixed-content".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         }
         if android
@@ -296,6 +304,8 @@ pub fn analyze_capacitor_config(json: &str, file: &str) -> Vec<Finding> {
                 sources: vec!["starcy.hybrid".into()],
                 tags: vec!["capacitor".into(), "webview".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             });
         }
     }
@@ -362,6 +372,8 @@ pub fn analyze_cordova_config_xml(xml: &str, file: &str) -> Vec<Finding> {
                         sources: vec!["starcy.hybrid".into()],
                         tags: vec!["cordova".into(), "whitelist".into()],
                         occurrences: Vec::new(),
+                        origin: Default::default(),
+                        origin_reason: String::new(),
                     });
                 }
             }
@@ -414,6 +426,8 @@ pub fn analyze_cordova_config_xml(xml: &str, file: &str) -> Vec<Finding> {
                         sources: vec!["starcy.hybrid".into()],
                         tags: vec!["cordova".into(), "webview".into()],
                         occurrences: Vec::new(),
+                        origin: Default::default(),
+                        origin_reason: String::new(),
                     });
                 }
             }
@@ -471,6 +485,8 @@ pub fn analyze_cordova_config_xml(xml: &str, file: &str) -> Vec<Finding> {
                         sources: vec!["starcy.hybrid".into()],
                         tags: vec!["cordova".into(), "cleartext".into()],
                         occurrences: Vec::new(),
+                        origin: Default::default(),
+                        origin_reason: String::new(),
                     });
                 }
             }
@@ -595,6 +611,8 @@ pub fn normalize_unity(summary: &UnitySummary) -> Vec<Finding> {
             sources: vec!["unity".into()],
             tags: vec!["unity".into(), summary.backend.clone()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

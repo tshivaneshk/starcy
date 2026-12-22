@@ -85,6 +85,8 @@ fn sample_finding(title: &str, cves: Vec<CveRef>) -> Finding {
         sources: vec!["test".to_string()],
         tags: vec!["dependency".to_string()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

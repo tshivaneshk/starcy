@@ -329,6 +329,8 @@ pub fn normalize_semgrep(results: &[SemgrepResult], tool_id: &str) -> Vec<Findin
                 sources: vec![tool_id.to_string()],
                 tags: vec!["sast".into(), "semgrep".into()],
                 occurrences: Vec::new(),
+                origin: Default::default(),
+                origin_reason: String::new(),
             }
         })
         .collect()

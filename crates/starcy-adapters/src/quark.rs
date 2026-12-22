@@ -571,6 +571,8 @@ pub fn normalize_quark_with_suppressed(
             sources: vec![tool_id.to_string()],
             tags,
             occurrences,
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

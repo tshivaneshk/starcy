@@ -129,6 +129,8 @@ pub fn normalize_ghidra(report: &GhidraReport) -> Vec<Finding> {
             sources: vec!["ghidra".into()],
             tags: vec!["deep".into(), "native".into(), "ghidra".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -177,6 +179,8 @@ pub fn normalize_ghidra(report: &GhidraReport) -> Vec<Finding> {
             sources: vec!["ghidra".into()],
             tags: vec!["deep".into(), "native".into(), "crypto".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -229,6 +233,8 @@ pub fn normalize_ghidra(report: &GhidraReport) -> Vec<Finding> {
             sources: vec!["ghidra".into()],
             tags: vec!["deep".into(), "native".into(), "ghidra".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
@@ -278,6 +284,8 @@ pub fn normalize_ghidra(report: &GhidraReport) -> Vec<Finding> {
             sources: vec!["ghidra".into()],
             tags: vec!["deep".into(), "native".into(), "jni".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 

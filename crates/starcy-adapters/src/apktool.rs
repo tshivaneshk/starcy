@@ -148,6 +148,8 @@ pub fn normalize_apktool(summary: &ApktoolSummary, tool_id: &str) -> Vec<Finding
         sources: vec![tool_id.into()],
         tags: vec!["apktool".into(), "degraded".into()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }]
 }
 

@@ -615,6 +615,8 @@ pub fn secret_to_finding(secret: &SecretFinding, tool_id: &str) -> Finding {
         sources: vec![tool_id.into()],
         tags: vec!["secrets".into(), secret.rule_id.clone()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 
@@ -666,6 +668,8 @@ pub fn cleartext_endpoint_to_finding(ep: &NetworkEndpoint, tool_id: &str) -> Fin
         sources: vec![tool_id.into()],
         tags: vec!["network".into(), "cleartext".into()],
         occurrences: Vec::new(),
+        origin: Default::default(),
+        origin_reason: String::new(),
     }
 }
 

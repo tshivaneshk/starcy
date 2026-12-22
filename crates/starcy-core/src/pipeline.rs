@@ -1019,6 +1019,15 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     // Part C5: strip local absolute paths before Stage 6/7.
     sanitize_report_paths(&mut report, &extracted_dir, &options.input_path);
 
+    // WP3: apply data-driven origin attribution and severity ceilings before scoring.
+    let origin_resolver = crate::origin::OriginResolver::new(
+        Some(&report.metadata.package_name),
+        &report.metadata.frameworks,
+        &report.sbom,
+        &report.native_libs,
+    );
+    crate::origin::apply_origin_attribution(&mut report.findings, &origin_resolver);
+
     // -----------------------------------------------------------------------
     // Stage 6: Score (priority sorting, 0-100 posture score, MASVS v2 matrix)
     // -----------------------------------------------------------------------
@@ -2657,6 +2666,8 @@ async fn run_dex_meta_stage(
                         sources: vec![ID.to_string()],
                         tags: vec!["permissions".into(), "dex_meta".into()],
                         occurrences: Vec::new(),
+                        origin: Default::default(),
+                        origin_reason: String::new(),
                     }
                 })
                 .collect();

@@ -897,6 +897,21 @@ fn render_findings_explorer(out: &mut String, report: &Report, scan_id: &str) {
     }
     out.push_str("</fieldset>\n");
 
+    out.push_str("<fieldset class=\"filter-group\"><legend>Origin</legend>");
+    for (val, label, checked) in [
+        ("first_party", "First-party", true),
+        ("unknown", "Unknown", true),
+        ("library", "Library / SDK", false),
+        ("engine", "Engine", false),
+    ] {
+        let chk = if checked { " checked" } else { "" };
+        let _ = writeln!(
+            out,
+            "<label class=\"check-label\"><input type=\"checkbox\" class=\"flt-origin\" value=\"{val}\"{chk}> {label}</label>"
+        );
+    }
+    out.push_str("</fieldset>\n");
+
     out.push_str("<label class=\"filter-field\"><span>Category</span><select id=\"flt-category\"><option value=\"\">All categories</option>");
     for c in categories {
         let _ = writeln!(
@@ -943,6 +958,30 @@ fn render_findings_explorer(out: &mut String, report: &Report, scan_id: &str) {
 
     // Right list
     out.push_str("<div id=\"findings-list\" class=\"findings-list\">\n");
+    let mut lib_rollup: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for f in &report.findings {
+        if let starcy_model::Origin::Library { name, version } = &f.origin {
+            let key = match version {
+                Some(v) => format!("{name} {v}"),
+                None => name.clone(),
+            };
+            *lib_rollup.entry(key).or_insert(0) += 1;
+        }
+    }
+    if !lib_rollup.is_empty() {
+        out.push_str("<div class=\"card mb-2\"><h3 class=\"card-title\">Library Findings Rollup (hidden by default)</h3><ul class=\"perm-list\">");
+        for (sdk, count) in lib_rollup {
+            let _ = writeln!(
+                out,
+                "<li><strong>{}</strong> — {} item{}</li>",
+                escape_html(&sdk),
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+        }
+        out.push_str("</ul></div>\n");
+    }
     if report.findings.is_empty() {
         out.push_str("<div class=\"card\"><p class=\"muted\">No security findings were emitted for this scan.</p></div>\n");
     }
@@ -996,9 +1035,11 @@ fn render_finding_card(out: &mut String, f: &Finding, scan_id: &str) {
         search_blob.push_str(m);
     }
 
+    let origin_slug = f.origin.kind_slug();
+    let origin_lbl = f.origin.display_label();
     let _ = writeln!(
         out,
-        "<article id=\"finding-{id}\" class=\"card finding-card\" data-severity=\"{sev_slug}\" data-category=\"{cat_low}\" data-confidence=\"{conf_low}\" data-reachability=\"{reach_low}\" data-tools=\"{tools}\" data-masvs=\"{masvs}\" data-has-cve=\"{has_cve}\" data-kev=\"{is_kev}\" data-search=\"{search}\">",
+        "<article id=\"finding-{id}\" class=\"card finding-card\" data-severity=\"{sev_slug}\" data-origin=\"{origin_slug}\" data-category=\"{cat_low}\" data-confidence=\"{conf_low}\" data-reachability=\"{reach_low}\" data-tools=\"{tools}\" data-masvs=\"{masvs}\" data-has-cve=\"{has_cve}\" data-kev=\"{is_kev}\" data-search=\"{search}\">",
         id = escape_html(&f.id),
         cat_low = escape_html(&cat_lbl.to_lowercase()),
         conf_low = escape_html(&conf_lbl.to_lowercase()),
@@ -1023,7 +1064,8 @@ fn render_finding_card(out: &mut String, f: &Finding, scan_id: &str) {
     out.push_str("</div>\n<div class=\"finding-summary-meta\">\n");
     let _ = writeln!(
         out,
-        "<span class=\"chip\">{}</span><span class=\"chip\">{}</span><span class=\"chip\">{}</span><span class=\"mono small muted\">{}</span>",
+        "<span class=\"chip\">{}</span><span class=\"chip\">{}</span><span class=\"chip\">{}</span><span class=\"chip\">{}</span><span class=\"mono small muted\">{}</span>",
+        escape_html(&origin_lbl),
         escape_html(cat_lbl),
         escape_html(conf_lbl),
         escape_html(reach_lbl),
@@ -1471,7 +1513,33 @@ fn render_sbom(out: &mut String, report: &Report) {
         );
     }
 
-    out.push_str("</tbody></table></div></section>\n");
+    out.push_str("</tbody></table></div>\n");
+
+    let _ = writeln!(
+        out,
+        "<details class=\"card mt-2\" id=\"suppressed-audit\"><summary class=\"card-title\">Suppressed ({})</summary>",
+        report.suppressed.len()
+    );
+    if report.suppressed.is_empty() {
+        out.push_str("<p class=\"muted\">No findings or signals were suppressed by policy.</p>");
+    } else {
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Rule</th><th>Title</th><th>Orig. Severity</th><th>Applies To</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
+        for s in &report.suppressed {
+            let loc = s.location.as_deref().unwrap_or("—");
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono small\">{}</td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
+                escape_html(&s.rule_id),
+                escape_html(&s.title),
+                severity_label(s.original_severity),
+                escape_html(&s.applies_to),
+                escape_html(&s.reason),
+                escape_html(loc),
+            );
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    out.push_str("</details>\n</section>\n");
 }
 
 fn render_permissions(out: &mut String, report: &Report) {
@@ -1666,7 +1734,33 @@ fn render_native_code(out: &mut String, report: &Report) {
             lib.needed.len(),
         );
     }
-    out.push_str("</tbody></table></div></section>\n");
+    out.push_str("</tbody></table></div>\n");
+
+    let _ = writeln!(
+        out,
+        "<details class=\"card mt-2\" id=\"suppressed-audit\"><summary class=\"card-title\">Suppressed ({})</summary>",
+        report.suppressed.len()
+    );
+    if report.suppressed.is_empty() {
+        out.push_str("<p class=\"muted\">No findings or signals were suppressed by policy.</p>");
+    } else {
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Rule</th><th>Title</th><th>Orig. Severity</th><th>Applies To</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
+        for s in &report.suppressed {
+            let loc = s.location.as_deref().unwrap_or("—");
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono small\">{}</td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
+                escape_html(&s.rule_id),
+                escape_html(&s.title),
+                severity_label(s.original_severity),
+                escape_html(&s.applies_to),
+                escape_html(&s.reason),
+                escape_html(loc),
+            );
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    out.push_str("</details>\n</section>\n");
 }
 
 fn render_behavior(out: &mut String, report: &Report) {
@@ -1895,7 +1989,33 @@ fn render_masvs(out: &mut String, report: &Report) {
             escape_html(m.note.as_deref().unwrap_or("—"))
         );
     }
-    out.push_str("</tbody></table></div></section>\n");
+    out.push_str("</tbody></table></div>\n");
+
+    let _ = writeln!(
+        out,
+        "<details class=\"card mt-2\" id=\"suppressed-audit\"><summary class=\"card-title\">Suppressed ({})</summary>",
+        report.suppressed.len()
+    );
+    if report.suppressed.is_empty() {
+        out.push_str("<p class=\"muted\">No findings or signals were suppressed by policy.</p>");
+    } else {
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Rule</th><th>Title</th><th>Orig. Severity</th><th>Applies To</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
+        for s in &report.suppressed {
+            let loc = s.location.as_deref().unwrap_or("—");
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono small\">{}</td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
+                escape_html(&s.rule_id),
+                escape_html(&s.title),
+                severity_label(s.original_severity),
+                escape_html(&s.applies_to),
+                escape_html(&s.reason),
+                escape_html(loc),
+            );
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    out.push_str("</details>\n</section>\n");
 }
 
 fn render_metadata_and_health(out: &mut String, report: &Report) {
@@ -1950,7 +2070,33 @@ fn render_metadata_and_health(out: &mut String, report: &Report) {
             escape_html(&sh.message)
         );
     }
-    out.push_str("</tbody></table></div></section>\n");
+    out.push_str("</tbody></table></div>\n");
+
+    let _ = writeln!(
+        out,
+        "<details class=\"card mt-2\" id=\"suppressed-audit\"><summary class=\"card-title\">Suppressed ({})</summary>",
+        report.suppressed.len()
+    );
+    if report.suppressed.is_empty() {
+        out.push_str("<p class=\"muted\">No findings or signals were suppressed by policy.</p>");
+    } else {
+        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Rule</th><th>Title</th><th>Orig. Severity</th><th>Applies To</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
+        for s in &report.suppressed {
+            let loc = s.location.as_deref().unwrap_or("—");
+            let _ = writeln!(
+                out,
+                "<tr><td class=\"mono small\">{}</td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
+                escape_html(&s.rule_id),
+                escape_html(&s.title),
+                severity_label(s.original_severity),
+                escape_html(&s.applies_to),
+                escape_html(&s.reason),
+                escape_html(loc),
+            );
+        }
+        out.push_str("</tbody></table></div>");
+    }
+    out.push_str("</details>\n</section>\n");
 }
 
 fn render_diff(out: &mut String, diff: Option<&DiffReport>) {
@@ -2380,6 +2526,7 @@ const REPORT_JS: &str = r##"(function () {
   // Findings filtering & global search
   const searchInput = document.getElementById("global-search");
   const sevBoxes = Array.from(document.querySelectorAll(".flt-sev"));
+  const originBoxes = Array.from(document.querySelectorAll(".flt-origin"));
   const catSel = document.getElementById("flt-category");
   const confSel = document.getElementById("flt-confidence");
   const reachSel = document.getElementById("flt-reachability");
@@ -2395,6 +2542,7 @@ const REPORT_JS: &str = r##"(function () {
   function applyFilters() {
     const q = (searchInput && searchInput.value || "").trim().toLowerCase();
     const activeSevs = sevBoxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+    const activeOrigins = originBoxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
     const cat = catSel ? catSel.value : "";
     const conf = confSel ? confSel.value : "";
     const reach = reachSel ? reachSel.value : "";
@@ -2407,6 +2555,7 @@ const REPORT_JS: &str = r##"(function () {
     cards.forEach(function (card) {
       let show = true;
       if (activeSevs.length > 0 && activeSevs.indexOf(card.getAttribute("data-severity")) === -1) show = false;
+      if (show && activeOrigins.length > 0 && activeOrigins.indexOf(card.getAttribute("data-origin") || "unknown") === -1) show = false;
       if (show && cat && card.getAttribute("data-category") !== cat) show = false;
       if (show && conf && card.getAttribute("data-confidence") !== conf) show = false;
       if (show && reach && card.getAttribute("data-reachability") !== reach) show = false;
@@ -2428,11 +2577,14 @@ const REPORT_JS: &str = r##"(function () {
     el.addEventListener("change", applyFilters);
   });
   sevBoxes.forEach(function (b) { b.addEventListener("change", applyFilters); });
+  originBoxes.forEach(function (b) { b.addEventListener("change", applyFilters); });
+  applyFilters();
 
   if (clearBtn) {
     clearBtn.addEventListener("click", function () {
       if (searchInput) searchInput.value = "";
       sevBoxes.forEach(function (b) { b.checked = false; });
+      originBoxes.forEach(function (b) { b.checked = b.value === "first_party" || b.value === "unknown"; });
       [catSel, confSel, reachSel, toolSel, masvsSel].forEach(function (s) { if (s) s.value = ""; });
       if (cveBox) cveBox.checked = false;
       if (kevBox) kevBox.checked = false;

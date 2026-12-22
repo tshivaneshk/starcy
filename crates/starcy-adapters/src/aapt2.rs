@@ -252,6 +252,8 @@ pub fn normalize_badging(badging: &Aapt2Badging, tool_id: &str) -> Vec<Finding> 
             sources: vec![tool_id.into()],
             tags: vec!["manifest".into(), "debuggable".into()],
             occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
         });
     }
 
