@@ -3006,6 +3006,7 @@ dependencies = [
  "chrono",
  "hex",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

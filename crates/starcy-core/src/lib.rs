@@ -21,4 +21,5 @@ pub use error::CoreError;
 pub use pipeline::{
     run_stage0_stage1, write_outputs, write_report_json, ScanOptions, ScanProfile, Stage01Output,
 };
+pub use starcy_adapters::validate_mobsf_url;
 pub use starcy_report::render_html_with_diff;

@@ -268,7 +268,14 @@ def _extract_permission_map(apk: Any, dx: Any) -> tuple[dict[str, list[dict[str,
         perm: [{"api": api, "method": method} for method, api in sorted(pairs)]
         for perm, pairs in sorted(perm_map.items())
     }
-    unused = sorted(perm for perm in declared if perm not in normalized_map or not normalized_map[perm])
+    # If permission mapping returned empty (e.g. Androguard version mismatch or
+    # missing API mapping), never claim every declared permission is unused.
+    if not normalized_map:
+        unused: list[str] = []
+    else:
+        unused = sorted(
+            perm for perm in declared if perm not in normalized_map or not normalized_map[perm]
+        )
     return normalized_map, unused
 
 

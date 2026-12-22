@@ -285,6 +285,7 @@ pub fn apply_origin_attribution(findings: &mut [Finding], resolver: &OriginResol
         let (origin, reason) = resolver.resolve(f);
         let is_quark = f.rule_id.starts_with("quark.") || f.sources.iter().any(|s| s == "quark");
 
+        let prev_sev = f.severity;
         match &origin {
             Origin::Library { .. } | Origin::Engine { .. } if is_quark => {
                 if f.severity > Severity::Info {
@@ -295,6 +296,25 @@ pub fn apply_origin_attribution(findings: &mut [Finding], resolver: &OriginResol
                 f.severity = Severity::Low;
             }
             _ => {}
+        }
+
+        if f.severity != prev_sev {
+            let old_label = format!("{prev_sev:?}");
+            let new_label = format!("{:?}", f.severity);
+            let old_prefix = format!("{old_label} binary hardening posture finding.");
+            if f.remediation.severity_justification.trim() == old_prefix {
+                f.remediation.severity_justification = format!(
+                    "{new_label} binary hardening posture finding (capped from {old_label}: {reason})."
+                );
+            } else if !f.remediation.severity_justification.is_empty() {
+                f.remediation.severity_justification = format!(
+                    "{} [Severity capped from {old_label} to {new_label}: {reason}]",
+                    f.remediation.severity_justification
+                );
+            } else {
+                f.remediation.severity_justification =
+                    format!("Severity capped from {old_label} to {new_label}: {reason}");
+            }
         }
 
         f.origin = origin;
@@ -350,6 +370,25 @@ mod tests {
             origin: Origin::Unknown,
             origin_reason: String::new(),
         }
+    }
+
+    #[test]
+    fn severity_justification_stays_in_sync_when_capped() {
+        let resolver = OriginResolver::new(Some("com.example.app"), &[], &[], &[]);
+        let mut f = make_test_finding("checksec.no_canary", "p000a/b.java", None, Severity::Medium);
+        f.remediation.severity_justification =
+            "Medium binary hardening posture finding.".to_string();
+        apply_origin_attribution(std::slice::from_mut(&mut f), &resolver);
+        assert_eq!(f.severity, Severity::Low);
+        assert!(
+            f.remediation.severity_justification.starts_with("Low "),
+            "expected justification to match capped severity Low, got: {}",
+            f.remediation.severity_justification
+        );
+        assert!(!f
+            .remediation
+            .severity_justification
+            .starts_with("Medium binary"));
     }
 
     #[test]

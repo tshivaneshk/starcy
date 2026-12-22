@@ -92,8 +92,15 @@ def _normalize_crime(entry: Any) -> dict[str, Any]:
     }
 
 
-def _extract_call_graph_info(data: Any, rule_checker: Any) -> dict[str, Any]:
-    """Extract caller method, API call sites, dex file, and registers from Quark analysis."""
+def _extract_call_graph_info(
+    data: Any, rule_checker: Any, start_index: int = 0
+) -> dict[str, Any]:
+    """Extract caller method, API call sites, dex file, and registers for the current rule.
+
+    Uses ``start_index`` so entries accumulated by earlier rules in
+    ``data.quark_analysis.call_graph_analysis_list`` are never misattributed to
+    this rule.
+    """
     info: dict[str, Any] = {
         "caller": None,
         "file": "classes.dex",
@@ -105,7 +112,8 @@ def _extract_call_graph_info(data: Any, rule_checker: Any) -> dict[str, Any]:
         if qa is None:
             return info
         cg_list = getattr(qa, "call_graph_analysis_list", None) or []
-        for item in cg_list:
+        rule_entries = cg_list[start_index:] if start_index < len(cg_list) else []
+        for item in rule_entries:
             if not isinstance(item, dict):
                 continue
             parent = item.get("parent")
@@ -185,8 +193,20 @@ def analyze_apk(apk_path: Path) -> dict[str, Any]:
 
     with contextlib.redirect_stdout(buf):
         data = Quark(str(apk_path))
+        declared_perms: set[str] = set()
+        try:
+            apkinfo = getattr(data, "apkinfo", None)
+            if apkinfo is not None:
+                for p in getattr(apkinfo, "permissions", None) or []:
+                    if p:
+                        declared_perms.add(str(p))
+        except Exception:
+            pass
+        qa = getattr(data, "quark_analysis", None)
         for rule_file in sorted(rules_dir.glob("*.json")):
             rule_checker = RuleObject(str(rule_file))
+            cg_list = getattr(qa, "call_graph_analysis_list", None) or [] if qa is not None else []
+            cg_start = len(cg_list)
             data.run(rule_checker)
             check_items = list(getattr(rule_checker, "check_item", None) or [])
             stages_passed = sum(1 for item in check_items if item)
@@ -199,7 +219,13 @@ def analyze_apk(apk_path: Path) -> dict[str, Any]:
                     suppressed_partial_crimes.append(f"{crime_name} ({stages_passed}/5 stages)")
                 continue
 
+            req_perms = _normalize_string_list(getattr(rule_checker, "permission", None))
+            missing_req_perm = bool(req_perms) and bool(declared_perms) and any(
+                p not in declared_perms for p in req_perms
+            )
             confidence_pct = min(stages_passed * 20, 100)
+            if missing_req_perm and confidence_pct > 60:
+                confidence_pct = 60
             confidence = f"{confidence_pct}%"
             raw_score = getattr(rule_checker, "score", 0)
             try:
@@ -209,7 +235,7 @@ def analyze_apk(apk_path: Path) -> dict[str, Any]:
             api_list = getattr(rule_checker, "api", None) or []
             first_api = _normalize_api(api_list[0]) if len(api_list) >= 1 else None
             second_api = _normalize_api(api_list[1]) if len(api_list) >= 2 else None
-            cg_info = _extract_call_graph_info(data, rule_checker)
+            cg_info = _extract_call_graph_info(data, rule_checker, start_index=cg_start)
             crime_results.append(
                 _normalize_crime(
                     {
@@ -220,7 +246,7 @@ def analyze_apk(apk_path: Path) -> dict[str, Any]:
                         "first_api": first_api,
                         "line": None,
                         "native_api": cg_info["api_calls"] or getattr(rule_checker, "native_api", None),
-                        "permissions": getattr(rule_checker, "permission", None),
+                        "permissions": req_perms,
                         "register": cg_info["register"],
                         "score": score,
                         "second_api": second_api,

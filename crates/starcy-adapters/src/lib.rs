@@ -19,6 +19,7 @@ pub mod gitleaks;
 pub mod hermes;
 pub mod jadx;
 pub mod lief;
+pub mod mobsf;
 pub mod osv_scanner;
 pub mod quark;
 pub mod rizin;
@@ -58,6 +59,10 @@ pub use jadx::{normalize_jadx, parse_jadx_output, Dex2JarAdapter, JadxAdapter, J
 pub use lief::{
     lief_health, lief_to_native_lib_info, normalize_lief, parse_lief, LiefAdapter, LiefDexMetadata,
     LiefMetadata, LiefResult, LiefSection, LiefSecurityFlags,
+};
+pub use mobsf::{
+    map_mobsf_severity, normalize_mobsf_report, validate_mobsf_url, MobsfClient, MobsfConfig,
+    MobsfScanOutput, DEFAULT_MOBSF_URL, PINNED_MOBSF_IMAGE,
 };
 pub use osv_scanner::{
     advisory_to_cve_ref, normalize_osv_scanner, parse_osv_scanner, OsvAdvisory, OsvScannerAdapter,

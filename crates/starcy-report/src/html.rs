@@ -723,9 +723,17 @@ fn render_executive_summary(out: &mut String, report: &Report) {
     out.push_str("<div class=\"score-meta\">\n<div class=\"score-label\">Posture Score</div>\n");
     let _ = writeln!(
         out,
-        "<p class=\"muted\">{:.1} / 100 &middot; Grade {}</p>",
-        report.score.score.clamp(0.0, 100.0),
-        escape_html(&report.score.grade)
+        "{}",
+        if report.score.low_confidence || report.score.grade == "Incomplete" {
+            "<p class=\"muted\">Not scored &middot; Grade Incomplete (insufficient coverage)</p>"
+                .to_string()
+        } else {
+            format!(
+                "<p class=\"muted\">{:.1} / 100 &middot; Grade {}</p>",
+                report.score.score.clamp(0.0, 100.0),
+                escape_html(&report.score.grade)
+            )
+        }
     );
     out.push_str("<details class=\"breakdown-details\"><summary>Score breakdown</summary>");
     if report.score.deductions.is_empty() {
@@ -810,28 +818,41 @@ fn render_executive_summary(out: &mut String, report: &Report) {
     out.push_str("</tbody></table></div></div>\n");
 
     // WP9: Positive Controls section.
-    let mut positives: Vec<&str> = Vec::new();
+    let mut positives: Vec<String> = Vec::new();
     if !report.metadata.debuggable {
-        positives.push("Not debuggable (android:debuggable=\"false\")");
+        positives.push("Not debuggable (android:debuggable=\"false\")".to_string());
     }
     if report.metadata.allow_backup == Some(false) {
-        positives.push("Backups disabled (android:allowBackup=\"false\")");
+        positives.push("Backups disabled (android:allowBackup=\"false\")".to_string());
     }
-    if report.signing.v3 || report.signing.v3_1 {
-        positives.push("APK Signature Scheme v3/v3.1 present");
+    let mut modern_schemes: Vec<&str> = Vec::new();
+    if report.signing.v2 {
+        modern_schemes.push("v2");
+    }
+    if report.signing.v3 {
+        modern_schemes.push("v3");
+    }
+    if report.signing.v3_1 {
+        modern_schemes.push("v3.1");
+    }
+    if !modern_schemes.is_empty() {
+        positives.push(format!(
+            "APK Signature Scheme {} present",
+            modern_schemes.join("/")
+        ));
     }
     if report.metadata.uses_cleartext_traffic == Some(false) {
-        positives.push("TLS-only manifest (android:usesCleartextTraffic=\"false\")");
+        positives.push("TLS-only manifest (android:usesCleartextTraffic=\"false\")".to_string());
     }
     if report.metadata.network_security_config.is_some() {
-        positives.push("Network Security Config present");
+        positives.push("Network Security Config present".to_string());
     }
     if report
         .sbom
         .iter()
         .any(|c| c.name.to_ascii_lowercase().contains("sqlcipher"))
     {
-        positives.push("SQLCipher present (key source unverified)");
+        positives.push("SQLCipher present (key source unverified)".to_string());
     }
     if report
         .metadata
@@ -839,17 +860,17 @@ fn render_executive_summary(out: &mut String, report: &Report) {
         .iter()
         .any(|p| p.name == "android.permission.USE_BIOMETRIC")
     {
-        positives.push("Biometric API permission declared");
+        positives.push("Biometric API permission declared".to_string());
     }
     if !report.packers.is_empty() {
-        positives.push("Code obfuscation / anti-static controls present");
+        positives.push("Code obfuscation / anti-static controls present".to_string());
     }
     out.push_str("<div class=\"card mb-2\" id=\"positive-controls\"><h3 class=\"card-title\">Positive Controls</h3>");
     if positives.is_empty() {
         out.push_str("<p class=\"muted\">No positive hardening controls detected.</p>");
     } else {
         out.push_str("<ul class=\"perm-list\">");
-        for p in positives {
+        for p in &positives {
             let _ = writeln!(out, "<li>{}</li>", escape_html(p));
         }
         out.push_str("</ul>");
@@ -992,6 +1013,9 @@ fn render_executive_summary(out: &mut String, report: &Report) {
 }
 
 fn render_score_ring(score: f32, grade: &str) -> String {
+    if grade.eq_ignore_ascii_case("incomplete") {
+        return "<svg class=\"score-ring\" viewBox=\"0 0 100 100\" role=\"img\" aria-label=\"Posture score incomplete due to limited analysis coverage\"><circle cx=\"50\" cy=\"50\" r=\"42.0\" fill=\"none\" stroke=\"var(--surface-2)\" stroke-width=\"8\"/><circle cx=\"50\" cy=\"50\" r=\"42.0\" fill=\"none\" stroke=\"var(--sev-medium)\" stroke-width=\"8\" stroke-dasharray=\"6 6\" transform=\"rotate(-90 50 50)\"/><text x=\"50\" y=\"49\" text-anchor=\"middle\" class=\"ring-score\">&mdash;</text><text x=\"50\" y=\"65\" text-anchor=\"middle\" class=\"ring-grade\">Incomplete</text></svg>".to_string();
+    }
     let clamped = score.clamp(0.0, 100.0);
     let r = 42.0_f32;
     let circumference = 2.0 * std::f32::consts::PI * r;
@@ -1437,12 +1461,22 @@ fn render_attack_surface(out: &mut String, report: &Report) {
             } else {
                 "Implicit (intent-filter)"
             };
+            let is_launcher = comp.intent_filters.iter().any(|f| {
+                f.actions.iter().any(|a| a == "android.intent.action.MAIN")
+                    && f.categories
+                        .iter()
+                        .any(|c| c == "android.intent.category.LAUNCHER")
+            });
             let guard = comp
                 .permission
                 .as_deref()
                 .or(comp.read_permission.as_deref())
                 .or(comp.write_permission.as_deref())
-                .unwrap_or("None (unguarded)");
+                .unwrap_or(if is_launcher {
+                    "None (launcher activity)"
+                } else {
+                    "None (unguarded)"
+                });
             let filters = comp
                 .intent_filters
                 .iter()
@@ -1750,20 +1784,28 @@ fn render_sbom(out: &mut String, report: &Report) {
             .map(|v| format!("{:.1}%", v * 100.0))
             .unwrap_or_else(|| "—".to_string());
 
+        let cve_not_checked =
+            matches!(
+                &comp.cve_status,
+                Some(starcy_model::CveCheckStatus::NotChecked { .. })
+                    | Some(starcy_model::CveCheckStatus::Error { .. })
+            ) || (comp.cve_status.is_none() && matching_cves.is_empty() && intel_offline);
+        let kev_text = if has_kev {
+            "<span class=\"badge badge-critical\">KEV</span>"
+        } else if cve_not_checked {
+            "Not checked"
+        } else {
+            "No"
+        };
         let _ = writeln!(
             out,
-            "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td data-val=\"{}\">{cve_ids}</td><td data-val=\"{}\">{epss_text}</td><td>{}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
+            "<tr><td class=\"mono\">{}</td><td class=\"mono\">{}</td><td>{}</td><td>{}</td><td data-val=\"{}\">{cve_ids}</td><td data-val=\"{}\">{epss_text}</td><td>{kev_text}</td><td class=\"mono\">{}</td><td>{}</td></tr>",
             escape_html(&comp.name),
             escape_html(comp.version.as_deref().unwrap_or("unknown")),
             escape_html(comp.ecosystem.as_deref().unwrap_or("—")),
             escape_html(&licenses),
             matching_cves.len(),
             max_epss.unwrap_or(0.0),
-            if has_kev {
-                "<span class=\"badge badge-critical\">KEV</span>"
-            } else {
-                "No"
-            },
             escape_html(fixed_in),
             escape_html(reachability_label(reach))
         );
@@ -1814,6 +1856,7 @@ fn render_permissions(out: &mut String, report: &Report) {
         groups.entry(level).or_default().push(p);
     }
 
+    let perm_mapping_available = !used_perms.is_empty();
     out.push_str("<div class=\"perm-grid\">");
     for (level, perms) in groups {
         out.push_str("<div class=\"card\">");
@@ -1825,12 +1868,14 @@ fn render_permissions(out: &mut String, report: &Report) {
         );
         for p in perms {
             let is_used = used_perms.contains(p.name.as_str());
-            let flag = if !p.is_definition && !is_used {
-                "<span class=\"chip chip-warn\">Declared-but-unused</span>"
+            let flag = if p.is_definition {
+                "<span class=\"chip\">Definition</span>"
             } else if is_used {
                 "<span class=\"chip chip-accent\">Observed in chain</span>"
+            } else if !perm_mapping_available {
+                "<span class=\"chip\">Unknown (mapping unavailable)</span>"
             } else {
-                "<span class=\"chip\">Definition</span>"
+                "<span class=\"chip chip-warn\">Declared-but-unused</span>"
             };
             let _ = writeln!(
                 out,

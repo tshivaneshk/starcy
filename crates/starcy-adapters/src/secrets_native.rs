@@ -387,6 +387,18 @@ fn is_so_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("so"))
 }
 
+fn is_scannable_binary_asset(path: &Path) -> bool {
+    if is_so_extension(path) {
+        return true;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name == "resources.arsc" || (name.starts_with("classes") && name.ends_with(".dex"))
+}
+
 fn is_probably_binary(bytes: &[u8]) -> bool {
     let sample = bytes.get(..512).unwrap_or(bytes);
     sample.contains(&0)
@@ -606,7 +618,7 @@ pub fn scan_directory(
                 stack.push(path);
                 continue;
             }
-            if is_so_extension(&path) {
+            if is_scannable_binary_asset(&path) {
                 let Ok(meta) = std::fs::metadata(&path) else {
                     continue;
                 };

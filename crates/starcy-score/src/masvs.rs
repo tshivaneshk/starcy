@@ -36,20 +36,30 @@ fn sorted_ids(findings: &[&Finding]) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn is_manual_verification_item(finding: &Finding) -> bool {
+    finding.tags.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == "manual_verify" || tl == "needs_review" || tl == "manual_verification"
+    })
+}
+
 fn status_from_findings(findings: &[&Finding]) -> Option<MasvsStatus> {
     if findings.is_empty() {
         return None;
     }
     let has_fail = findings.iter().any(|f| {
-        matches!(
-            f.severity,
-            Severity::Critical | Severity::High | Severity::Medium
-        )
+        !is_manual_verification_item(f)
+            && matches!(
+                f.severity,
+                Severity::Critical | Severity::High | Severity::Medium
+            )
     });
     if has_fail {
         return Some(MasvsStatus::Fail);
     }
-    let has_warn = findings.iter().any(|f| f.severity == Severity::Low);
+    let has_warn = findings
+        .iter()
+        .any(|f| f.severity == Severity::Low || is_manual_verification_item(f));
     if has_warn {
         return Some(MasvsStatus::Warning);
     }
@@ -582,6 +592,86 @@ mod tests {
         AppMetadata, CacheMode, Confidence, EndpointKind, Evidence, FrameworkKind, Hashes,
         NetworkEndpoint, Origin, Reachability, Remediation, SigningInfo, Standards,
     };
+
+    #[test]
+    fn manual_verify_item_never_raises_fail() {
+        let now = chrono::Utc::now();
+        let report = Report {
+            schema_version: "1.0".to_string(),
+            tool_version: "0.1.0".to_string(),
+            scan_started_at: now,
+            scan_finished_at: now,
+            input_file: "app.apk".to_string(),
+            hashes: Hashes::default(),
+            metadata: AppMetadata {
+                uses_cleartext_traffic: Some(false),
+                frameworks: vec![FrameworkKind::Flutter],
+                ..AppMetadata::default()
+            },
+            signing: SigningInfo::default(),
+            packers: Vec::new(),
+            findings: vec![Finding {
+                id: "mv1".to_string(),
+                rule_id: "network.flutter_dart_nsc_bypass".to_string(),
+                title: "Flutter Dart HTTP stack ignores network_security_config.xml — manual pinning verification required".to_string(),
+                category: Category::Network,
+                severity: Severity::Medium,
+                confidence: Confidence::High,
+                summary: String::new(),
+                impact: String::new(),
+                evidence: vec![Evidence {
+                    file: "AndroidManifest.xml".to_string(),
+                    line_range: None,
+                    snippet: String::new(),
+                    tool: "starcy-native".to_string(),
+                    jadx_link: None,
+                    symbol: None,
+                }],
+                remediation: Remediation::default(),
+                standards: Standards {
+                    masvs: vec!["MASVS-NETWORK-1".to_string(), "MASVS-NETWORK-2".to_string()],
+                    mastg: Vec::new(),
+                    cwe: vec!["CWE-295".to_string()],
+                    cvss_score: None,
+                    cvss_vector: None,
+                },
+                cves: Vec::new(),
+                reachability: Reachability::default(),
+                sources: vec!["starcy-native".to_string()],
+                tags: vec!["manual_verify".to_string()],
+                occurrences: Vec::new(),
+                origin: Origin::FirstParty,
+                origin_reason: String::new(),
+            }],
+            suppressed: Vec::new(),
+            stage_health: Vec::new(),
+            native_libs: Vec::new(),
+            sbom: Vec::new(),
+            endpoints: Vec::new(),
+            secrets: Vec::new(),
+            behavior_chains: Vec::new(),
+            taint_paths: Vec::new(),
+            call_graph: Vec::new(),
+            call_graph_meta: None,
+            call_graph_index: None,
+            cache_mode: CacheMode::default(),
+            score: Default::default(),
+            masvs: Vec::new(),
+            dynamic_hints: None,
+        };
+        let matrix = build_masvs_matrix(&report);
+        for cid in ["MASVS-NETWORK-1", "MASVS-NETWORK-2"] {
+            let c = matrix
+                .iter()
+                .find(|m| m.control_id == cid)
+                .expect("control present");
+            assert_eq!(
+                c.status,
+                MasvsStatus::Warning,
+                "manual_verify item must map to Warning, not Fail, for {cid}"
+            );
+        }
+    }
 
     #[test]
     fn network1_ignores_embedded_so_and_adds_flutter_caveat_wp4() {

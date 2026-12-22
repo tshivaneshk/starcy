@@ -1388,14 +1388,89 @@ fn canonicalize_packers(packers: &mut Vec<PackerDetection>) {
     });
 }
 
+fn normalize_native_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" | "arm64-v8a" | "em_aarch64" => "AArch64".to_string(),
+        "arm" | "armv7" | "armeabi" | "armeabi-v7a" | "em_arm" => "ARM".to_string(),
+        "x86_64" | "x86-64" | "amd64" | "em_x86_64" => "x86_64".to_string(),
+        "x86" | "i386" | "i686" | "386" | "em_386" => "x86".to_string(),
+        "riscv" | "riscv64" | "em_riscv" => "RISC-V".to_string(),
+        "mips" | "mips64" | "em_mips" => "MIPS".to_string(),
+        "" => String::new(),
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn normalize_native_lib_path(raw: &str, abi: &str, name: &str) -> String {
+    let slash = raw.replace('\\', "/");
+    if let Some(pos) = slash.rfind("/lib/") {
+        return slash[pos + 1..].to_string();
+    }
+    if slash.starts_with("lib/") {
+        return slash;
+    }
+    if !abi.is_empty() && !name.is_empty() {
+        return format!("lib/{abi}/{name}");
+    }
+    slash
+}
+
 fn canonicalize_native_libs(libs: &mut Vec<NativeLibInfo>) {
+    for lib in libs.iter_mut() {
+        lib.arch = normalize_native_arch(&lib.arch);
+        lib.path = normalize_native_lib_path(&lib.path, &lib.abi, &lib.name);
+        if lib.abi.is_empty() {
+            let parts: Vec<&str> = lib.path.split('/').collect();
+            if parts.len() >= 3 && parts[0] == "lib" {
+                lib.abi = parts[1].to_string();
+            }
+        }
+    }
     libs.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
             .then_with(|| a.abi.cmp(&b.abi))
             .then_with(|| a.name.cmp(&b.name))
+            // Prefer entries with size_bytes > 0 / checksec populated (goblin checksec over LIEF metadata).
+            .then_with(|| (b.size_bytes > 0).cmp(&(a.size_bytes > 0)))
+            .then_with(|| b.checksec.is_some().cmp(&a.checksec.is_some()))
     });
-    libs.dedup_by(|a, b| a.path == b.path && a.abi == b.abi && a.name == b.name);
+
+    let mut merged: Vec<NativeLibInfo> = Vec::with_capacity(libs.len());
+    for lib in libs.drain(..) {
+        if let Some(existing) = merged
+            .last_mut()
+            .filter(|e| e.abi == lib.abi && e.path == lib.path)
+        {
+            if existing.arch.is_empty() && !lib.arch.is_empty() {
+                existing.arch = lib.arch;
+            }
+            if existing.size_bytes == 0 && lib.size_bytes > 0 {
+                existing.size_bytes = lib.size_bytes;
+            }
+            if existing.needed.is_empty() && !lib.needed.is_empty() {
+                existing.needed = lib.needed;
+            }
+            if existing.soname.is_none() && lib.soname.is_some() {
+                existing.soname = lib.soname;
+            }
+            if existing.role.is_none() && lib.role.is_some() {
+                existing.role = lib.role;
+            }
+            if existing.page_size_16k_aligned.is_none() && lib.page_size_16k_aligned.is_some() {
+                existing.page_size_16k_aligned = lib.page_size_16k_aligned;
+            }
+            if existing.zip_aligned_16k.is_none() && lib.zip_aligned_16k.is_some() {
+                existing.zip_aligned_16k = lib.zip_aligned_16k;
+            }
+            if existing.checksec.is_none() && lib.checksec.is_some() {
+                existing.checksec = lib.checksec;
+            }
+        } else {
+            merged.push(lib);
+        }
+    }
+    *libs = merged;
 }
 
 fn canonicalize_secrets(secrets: &mut Vec<SecretFinding>) {

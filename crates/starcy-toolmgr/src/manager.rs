@@ -492,7 +492,12 @@ fn probe_tool_execution(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(err) => return (false, Some(format!("failed to execute: {err}"))),
+        Err(err) => {
+            if let Some(mismatch) = diagnose_binary_mismatch(resolved_path, &err) {
+                return (false, Some(mismatch));
+            }
+            return (false, Some(format!("failed to execute: {err}")));
+        }
     };
 
     let start = Instant::now();
@@ -505,7 +510,10 @@ fn probe_tool_execution(
                     let _ = child.wait();
                     return (
                         false,
-                        Some(format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs())),
+                        Some(format!(
+                            "probe timed out after {}s",
+                            PROBE_TIMEOUT.as_secs()
+                        )),
                     );
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -523,11 +531,9 @@ fn probe_tool_execution(
         let _ = stderr.read_to_end(&mut err_buf);
     }
 
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out_buf),
-        String::from_utf8_lossy(&err_buf)
-    );
+    let stdout_text = String::from_utf8_lossy(&out_buf);
+    let stderr_text = String::from_utf8_lossy(&err_buf);
+    let combined = format!("{stdout_text}\n{stderr_text}");
     let first_line = combined
         .lines()
         .map(str::trim)
@@ -541,18 +547,93 @@ fn probe_tool_execution(
         );
     }
 
-    if status.success() || first_line.is_some() {
+    let combined_lower = combined.to_ascii_lowercase();
+    let looks_fatal = combined_lower.contains("traceback (most recent call last)")
+        || combined_lower.contains("modulenotfounderror")
+        || combined_lower.contains("no module named")
+        || combined_lower.contains("not a valid win32 application")
+        || combined_lower.contains("cannot execute binary file");
+
+    if status.success() && !looks_fatal {
         (true, first_line)
+    } else if !status.success() {
+        let diag = if let Some(hint) = classify_probe_error(&combined_lower) {
+            match first_line {
+                Some(line) => format!("{line} — {hint}"),
+                None => hint.to_string(),
+            }
+        } else {
+            first_line.unwrap_or_else(|| {
+                format!(
+                    "exited with status {}",
+                    status
+                        .code()
+                        .map_or_else(|| "signal".to_string(), |c| c.to_string())
+                )
+            })
+        };
+        (false, Some(diag))
     } else {
-        (
-            false,
-            Some(format!(
-                "exited with status {}",
-                status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |c| c.to_string())
-            )),
+        (false, first_line)
+    }
+}
+
+/// Inspects a binary's header bytes when spawning fails to give an accurate
+/// host-OS mismatch diagnosis (e.g., ELF/Mach-O/script on Windows, os error 193).
+fn diagnose_binary_mismatch(path: &Path, err: &std::io::Error) -> Option<String> {
+    #[cfg(windows)]
+    let is_exec_format_err = err.raw_os_error() == Some(193);
+    #[cfg(not(windows))]
+    let is_exec_format_err = err.raw_os_error() == Some(8);
+
+    if !is_exec_format_err {
+        return None;
+    }
+
+    let mut header = [0u8; 4];
+    let read_len = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut header))
+        .unwrap_or(0);
+
+    let kind = if read_len >= 4 && header == [0x7f, b'E', b'L', b'F'] {
+        "Linux ELF binary"
+    } else if read_len >= 4
+        && matches!(
+            header,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
         )
+    {
+        "macOS Mach-O binary"
+    } else if read_len >= 2 && header[0] == b'#' && header[1] == b'!' {
+        "POSIX shell script (shebang)"
+    } else {
+        "incompatible binary format"
+    };
+
+    Some(format!(
+        "cannot run {kind} on {} — rebuild natively or run via WSL/Docker",
+        std::env::consts::OS
+    ))
+}
+
+fn classify_probe_error(stderr_lower: &str) -> Option<&'static str> {
+    if stderr_lower.contains("modulenotfounderror") || stderr_lower.contains("no module named") {
+        Some("missing Python dependency; install into the active Python environment")
+    } else if stderr_lower.contains("invalid config")
+        || stderr_lower.contains("no such file")
+        || stderr_lower.contains("rule") && stderr_lower.contains("not found")
+    {
+        Some("check rule/config path before reinstalling")
+    } else if stderr_lower.contains("permission denied") {
+        Some("check executable permissions on the tool binary")
+    } else if stderr_lower.contains("out of memory") || stderr_lower.contains("outofmemoryerror") {
+        Some("tool ran out of memory during probe")
+    } else {
+        None
     }
 }
 
