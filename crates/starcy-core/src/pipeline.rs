@@ -16,16 +16,16 @@ use starcy_adapters::{
     has_hermes_magic, health_from_result, inspect_hermes_bundle, lief_health,
     lief_to_native_lib_info, normalize_androguard, normalize_apkleaks, normalize_apktool,
     normalize_gitleaks, normalize_hermes, normalize_jadx, normalize_lief, normalize_native_secrets,
-    normalize_osv_scanner, normalize_quark, normalize_semgrep, ok_health, parse_androguard,
-    parse_apkid, parse_apkleaks, parse_apksigner, parse_apktool_output, parse_badging,
-    parse_flowdroid_output, parse_gitleaks, parse_jadx_output, parse_lief, parse_osv_scanner,
-    parse_quark, parse_semgrep, parse_syft_cyclonedx, quark_health, scan_directory, Aapt2Adapter,
-    AndroguardAdapter, AndroguardResult, ApkidAdapter, ApkleaksAdapter, ApksignerAdapter,
-    ApktoolAdapter, BaksmaliAdapter, BlutterAdapter, Dex2JarAdapter, DiskCache, FlowdroidAdapter,
-    GhidraAdapter, GitleaksAdapter, HermesAdapter, HermesSummary, JadxAdapter, LiefAdapter,
-    LiefResult, OsvScannerAdapter, QuarkAdapter, QuarkResult, RizinAdapter, SemgrepAdapter,
-    SyftAdapter, ToolAdapter, UnityAdapter, DEEP_SEMAPHORE_WEIGHT, DEFAULT_MAX_FILES,
-    DEFAULT_MAX_FILE_BYTES,
+    normalize_osv_scanner, normalize_quark_with_suppressed, normalize_semgrep, ok_health,
+    parse_androguard, parse_apkid, parse_apkleaks, parse_apksigner, parse_apktool_output,
+    parse_badging, parse_flowdroid_output, parse_gitleaks, parse_jadx_output, parse_lief,
+    parse_osv_scanner, parse_quark, parse_semgrep, parse_syft_cyclonedx, quark_health,
+    scan_directory, Aapt2Adapter, AndroguardAdapter, AndroguardResult, ApkidAdapter,
+    ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter, BaksmaliAdapter, BlutterAdapter,
+    Dex2JarAdapter, DiskCache, FlowdroidAdapter, GhidraAdapter, GitleaksAdapter, HermesAdapter,
+    HermesSummary, JadxAdapter, LiefAdapter, LiefResult, OsvScannerAdapter, QuarkAdapter,
+    QuarkCorroboration, RizinAdapter, SemgrepAdapter, SyftAdapter, ToolAdapter, UnityAdapter,
+    DEEP_SEMAPHORE_WEIGHT, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
 };
 use starcy_correlate::correlate_and_enrich_reachability;
 use starcy_intel::{IntelCache, IntelClients, IntelEngine};
@@ -34,7 +34,7 @@ use starcy_model::{
     BehaviorChain, CacheMode, CallEdge, Category, Confidence, Evidence, ExportedComponent, Finding,
     MasvsStatus, NativeLibInfo, NetworkEndpoint, PackerDetection, Reachability, ReachabilityLevel,
     Remediation, Report, SbomComponent, ScoreBreakdown, SecretFinding, Severity, SigningInfo,
-    StageHealth, StageStatus, Standards, TaintPath, Workdir,
+    StageHealth, StageStatus, Standards, SuppressedFinding, TaintPath, Workdir,
 };
 use starcy_native::{
     analyze_elf_file, compute_unused_permissions, detect_abis, detect_frameworks, detect_packers,
@@ -318,6 +318,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let mut secrets: Vec<SecretFinding> = Vec::new();
     let mut endpoints: Vec<NetworkEndpoint> = Vec::new();
     let mut behavior_chains: Vec<BehaviorChain> = Vec::new();
+    let mut suppressed: Vec<SuppressedFinding> = Vec::new();
     let mut taint_paths: Vec<TaintPath> = Vec::new();
     let mut call_graph: Vec<CallEdge> = Vec::new();
 
@@ -734,6 +735,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         stage_health.push(normalize_duration(quark_res.health, deterministic));
         findings.extend(quark_res.findings);
         behavior_chains.extend(quark_res.behavior_chains);
+        suppressed.extend(quark_res.suppressed);
     } else {
         for stage in [
             "starcy-rules",
@@ -995,6 +997,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         signing,
         packers,
         findings,
+        suppressed,
         stage_health,
         native_libs,
         sbom,
@@ -3212,6 +3215,18 @@ struct QuarkStageResult {
     health: StageHealth,
     findings: Vec<Finding>,
     behavior_chains: Vec<BehaviorChain>,
+    suppressed: Vec<SuppressedFinding>,
+}
+
+impl QuarkStageResult {
+    fn empty(health: StageHealth) -> Self {
+        Self {
+            health,
+            findings: Vec::new(),
+            behavior_chains: Vec::new(),
+            suppressed: Vec::new(),
+        }
+    }
 }
 
 async fn run_quark_stage(
@@ -3225,45 +3240,29 @@ async fn run_quark_stage(
 ) -> QuarkStageResult {
     const ID: &str = "quark";
     if options.is_quick() {
-        return QuarkStageResult {
-            health: skipped_health(ID, "skipped in quick profile"),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
-        };
+        return QuarkStageResult::empty(skipped_health(ID, "skipped in quick profile"));
     }
     if options.is_tool_skipped(ID) {
-        return QuarkStageResult {
-            health: skipped_health(ID, "skipped via --skip flag"),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
-        };
+        return QuarkStageResult::empty(skipped_health(ID, "skipped via --skip flag"));
     }
 
     let Some(python) = python_path else {
-        return QuarkStageResult {
-            health: degraded_health(
-                ID,
-                "Python 3.10+ not available for quark sidecar",
-                Some("Install Python 3.10+ and `pip install quark-engine`".to_string()),
-                0,
-            ),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
-        };
+        return QuarkStageResult::empty(degraded_health(
+            ID,
+            "Python 3.10+ not available for quark sidecar",
+            Some("Install Python 3.10+ and `pip install quark-engine`".to_string()),
+            0,
+        ));
     };
 
     let script = absolutize_path(&sidecars_dir.join("quark_worker.py"));
     if !script.is_file() {
-        return QuarkStageResult {
-            health: degraded_health(
-                ID,
-                format!("sidecar script not found: {}", script.display()),
-                Some("Ensure sidecars/python/quark_worker.py exists".to_string()),
-                0,
-            ),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
-        };
+        return QuarkStageResult::empty(degraded_health(
+            ID,
+            format!("sidecar script not found: {}", script.display()),
+            Some("Ensure sidecars/python/quark_worker.py exists".to_string()),
+            0,
+        ));
     }
 
     let mut abs_ctx = ctx.clone();
@@ -3273,11 +3272,10 @@ async fn run_quark_stage(
         adapter = adapter.with_cache(c.clone());
     }
     if !adapter.applies(&abs_ctx) {
-        return QuarkStageResult {
-            health: skipped_health(ID, format!("not applicable for {:?}", abs_ctx.format)),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
-        };
+        return QuarkStageResult::empty(skipped_health(
+            ID,
+            format!("not applicable for {:?}", abs_ctx.format),
+        ));
     }
 
     let _permit = acquire_heavy_permits(semaphore, options.effective_threads()).await;
@@ -3286,51 +3284,47 @@ async fn run_quark_stage(
     let _ = std::fs::create_dir_all(&tool_wd.root);
     let res = adapter.run(&abs_ctx, &tool_wd).await;
     match res {
-        Ok(raw) if raw.stdout.trim().is_empty() => QuarkStageResult {
-            health: degraded_health(
-                ID,
-                empty_sidecar_message(ID, raw.exit_code, &raw.stderr),
-                Some("pip install quark-engine".to_string()),
-                raw.duration_ms,
-            ),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
-        },
+        Ok(raw) if raw.stdout.trim().is_empty() => QuarkStageResult::empty(degraded_health(
+            ID,
+            empty_sidecar_message(ID, raw.exit_code, &raw.stderr),
+            Some("pip install quark-engine".to_string()),
+            raw.duration_ms,
+        )),
         Ok(raw) => match parse_quark(&raw.stdout) {
             Ok(parsed) => {
                 let health = quark_health(&parsed, raw.duration_ms, raw.cache_hit);
-                let findings = normalize_quark(&parsed, ID);
-                let behavior_chains = match parsed {
-                    QuarkResult::Ok(chains) => chains,
-                    _ => Vec::new(),
+                let declared_permissions = ctx
+                    .metadata
+                    .permissions
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect();
+                let corroboration = QuarkCorroboration {
+                    declared_permissions,
+                    reachable_from_exported_or_boot: false,
+                    non_first_party_origin: false,
                 };
+                let normalized = normalize_quark_with_suppressed(&parsed, ID, &corroboration);
                 QuarkStageResult {
                     health,
-                    findings,
-                    behavior_chains,
+                    findings: normalized.findings,
+                    behavior_chains: normalized.retained_chains,
+                    suppressed: normalized.suppressed,
                 }
             }
-            Err(err) => QuarkStageResult {
-                health: degraded_health(
-                    ID,
-                    format!("failed to parse {ID} output: {err}"),
-                    Some("pip install quark-engine".to_string()),
-                    raw.duration_ms,
-                ),
-                findings: Vec::new(),
-                behavior_chains: Vec::new(),
-            },
-        },
-        Err(err) => QuarkStageResult {
-            health: degraded_health(
+            Err(err) => QuarkStageResult::empty(degraded_health(
                 ID,
-                err.to_string(),
+                format!("failed to parse {ID} output: {err}"),
                 Some("pip install quark-engine".to_string()),
-                0,
-            ),
-            findings: Vec::new(),
-            behavior_chains: Vec::new(),
+                raw.duration_ms,
+            )),
         },
+        Err(err) => QuarkStageResult::empty(degraded_health(
+            ID,
+            err.to_string(),
+            Some("pip install quark-engine".to_string()),
+            0,
+        )),
     }
 }
 

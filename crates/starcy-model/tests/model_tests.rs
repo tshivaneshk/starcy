@@ -428,6 +428,7 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             "com/example/Crypto.java",
             42,
         )],
+        suppressed: Vec::new(),
         stage_health: vec![StageHealth {
             stage: "stage0.intake".to_string(),
             status: StageStatus::Ok,
@@ -489,6 +490,9 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             permissions: vec!["android.permission.READ_SMS".to_string()],
             api_calls: vec!["SmsManager.getDefault".to_string()],
             locations: vec!["com/example/Sms.java".to_string()],
+            stages_passed: Some(4),
+            caller: Some("Lcom/example/Sms;->send()V".to_string()),
+            capability: Some("SMS / Telephony".to_string()),
         }],
         taint_paths: vec![TaintPath {
             source: "getDeviceId".to_string(),

@@ -1684,35 +1684,56 @@ fn render_behavior(out: &mut String, report: &Report) {
         })
         .collect();
 
-    out.push_str("<div class=\"card\"><h3 class=\"card-title\">Quark Behavior Chains</h3>");
+    out.push_str("<div class=\"card\"><h3 class=\"card-title\">Capability Matrix (Quark)</h3>");
     if report.behavior_chains.is_empty() {
-        out.push_str("<p class=\"muted\">No behavior chains reported.</p>");
+        out.push_str("<p class=\"muted\">No high-confidence behavior chains (&ge;80% / 4+ stages) reported.</p>");
     } else {
-        out.push_str("<ul class=\"chain-list\">");
+        let mut by_cap: std::collections::BTreeMap<&str, Vec<&starcy_model::BehaviorChain>> =
+            std::collections::BTreeMap::new();
         for bc in &report.behavior_chains {
+            let cap = bc.capability.as_deref().unwrap_or("Other behavior");
+            by_cap.entry(cap).or_default().push(bc);
+        }
+        out.push_str("<table class=\"data-table\"><thead><tr><th>Capability</th><th>Call Sites</th><th>Max Confidence</th><th>Permissions</th><th>Sample Callers</th></tr></thead><tbody>");
+        for (cap, items) in by_cap {
+            let max_conf = items
+                .iter()
+                .map(|b| b.confidence.as_str())
+                .max()
+                .unwrap_or("unknown");
+            let mut perms: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            let mut callers: Vec<&str> = Vec::new();
+            for b in &items {
+                for p in &b.permissions {
+                    perms.insert(p.as_str());
+                }
+                if let Some(c) = b.caller.as_deref() {
+                    if !callers.contains(&c) && callers.len() < 3 {
+                        callers.push(c);
+                    }
+                }
+            }
+            let perm_text = if perms.is_empty() {
+                "—".to_string()
+            } else {
+                perms.into_iter().collect::<Vec<_>>().join(", ")
+            };
+            let caller_text = if callers.is_empty() {
+                "—".to_string()
+            } else {
+                callers.join(", ")
+            };
             let _ = writeln!(
                 out,
-                "<li class=\"chain-item\"><div><strong>{}</strong> <span class=\"chip\">Confidence: {}</span></div>",
-                escape_html(&bc.crime),
-                escape_html(&bc.confidence)
+                "<tr><td><strong>{}</strong></td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td class=\"mono small\">{}</td></tr>",
+                escape_html(cap),
+                items.len(),
+                escape_html(max_conf),
+                escape_html(&perm_text),
+                escape_html(&caller_text),
             );
-            if !bc.api_calls.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "<p class=\"mono small muted\">APIs: {}</p>",
-                    escape_html(&bc.api_calls.join(" -> "))
-                );
-            }
-            if !bc.permissions.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "<p class=\"small\">Permissions: {}</p>",
-                    escape_html(&bc.permissions.join(", "))
-                );
-            }
-            out.push_str("</li>");
         }
-        out.push_str("</ul>");
+        out.push_str("</tbody></table>");
     }
     out.push_str("</div>\n");
 

@@ -79,6 +79,7 @@ fn sample_report(
         signing: SigningInfo::default(),
         packers: Vec::new(),
         findings,
+        suppressed: Vec::new(),
         stage_health: Vec::new(),
         native_libs: Vec::new(),
         sbom,

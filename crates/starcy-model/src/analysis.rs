@@ -178,6 +178,15 @@ pub struct BehaviorChain {
     /// Relative method/class locations where the behavior occurs.
     #[serde(default)]
     pub locations: Vec<String>,
+    /// Number of Quark detection stages passed (`0..=5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages_passed: Option<u8>,
+    /// Caller method (`Lpkg/Class;->method()Desc`) when resolved via call graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    /// Canonical capability bucket used to collapse behavior chains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<String>,
 }
 
 /// Dataflow taint path from deep analysis (e.g., FlowDroid).

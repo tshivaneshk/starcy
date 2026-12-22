@@ -9,7 +9,7 @@ use crate::analysis::{
 };
 use crate::component::{AppMetadata, PackerDetection, SigningInfo};
 use crate::context::Hashes;
-use crate::finding::Finding;
+use crate::finding::{Finding, Severity};
 use crate::hints::DynamicHints;
 
 /// Top-level Starcy scan report serialized to `report.json`.
@@ -39,6 +39,9 @@ pub struct Report {
     /// Correlated, deduplicated, deterministically sorted findings.
     #[serde(default)]
     pub findings: Vec<Finding>,
+    /// Findings/signals suppressed by data-driven policy (never silently deleted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<SuppressedFinding>,
     /// Health record for every pipeline stage and adapter.
     #[serde(default)]
     pub stage_health: Vec<StageHealth>,
@@ -201,6 +204,28 @@ pub struct ScoreDeduction {
     pub reason: String,
     /// Points subtracted from the score.
     pub points: f32,
+}
+
+/// Record of a finding or signal suppressed by data-driven policy.
+/// Suppressed items are never silently discarded; they remain auditable in reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressedFinding {
+    /// Original rule identifier.
+    pub rule_id: String,
+    /// Human-readable title or description of the suppressed item.
+    pub title: String,
+    /// Original severity prior to suppression.
+    pub original_severity: Severity,
+    /// Data-driven reason why this item was suppressed.
+    pub reason: String,
+    /// Rule family or scope this suppression rule applies to.
+    pub applies_to: String,
+    /// Optional artifact location (relative file path / dex / manifest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Optional tool or adapter that produced the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Comparison report between a baseline scan and a current scan.

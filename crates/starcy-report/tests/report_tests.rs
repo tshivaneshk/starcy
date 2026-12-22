@@ -322,6 +322,7 @@ fn sample_report(reversed: bool) -> Report {
             stderr: None,
         }],
         native_libs,
+        suppressed: Vec::new(),
         sbom,
         endpoints: Vec::new(),
         secrets: Vec::new(),

@@ -56,6 +56,8 @@ def _normalize_crime(entry: Any) -> dict[str, Any]:
         second_api = _normalize_api(entry.get("second_api"))
         file_path = entry.get("file")
         line = entry.get("line")
+        stages_passed = entry.get("stages_passed")
+        caller = entry.get("caller")
     else:
         crime = str(getattr(entry, "crime", "") or "")
         confidence = str(getattr(entry, "confidence", "") or "")
@@ -71,8 +73,11 @@ def _normalize_crime(entry: Any) -> dict[str, Any]:
         second_api = _normalize_api(getattr(entry, "api", None) and entry.api[1] if len(getattr(entry, "api", [])) >= 2 else None)
         file_path = getattr(entry, "file", None)
         line = getattr(entry, "line", None)
+        stages_passed = getattr(entry, "stages_passed", None)
+        caller = getattr(entry, "caller", None)
 
     return {
+        "caller": str(caller) if caller else None,
         "confidence": confidence,
         "crime": crime,
         "file": str(file_path) if file_path is not None else None,
@@ -83,7 +88,62 @@ def _normalize_crime(entry: Any) -> dict[str, Any]:
         "register": register if register is not None else [],
         "score": score,
         "second_api": second_api,
+        "stages_passed": int(stages_passed) if isinstance(stages_passed, int) else None,
     }
+
+
+def _extract_call_graph_info(data: Any, rule_checker: Any) -> dict[str, Any]:
+    """Extract caller method, API call sites, dex file, and registers from Quark analysis."""
+    info: dict[str, Any] = {
+        "caller": None,
+        "file": "classes.dex",
+        "register": [],
+        "api_calls": [],
+    }
+    try:
+        qa = getattr(data, "quark_analysis", None)
+        if qa is None:
+            return info
+        cg_list = getattr(qa, "call_graph_analysis_list", None) or []
+        for item in cg_list:
+            if not isinstance(item, dict):
+                continue
+            parent = item.get("parent")
+            if parent is not None:
+                class_name = str(getattr(parent, "class_name", "") or "")
+                method_name = str(getattr(parent, "name", "") or "")
+                desc = str(getattr(parent, "descriptor", "") or "")
+                if class_name and method_name:
+                    info["caller"] = f"{class_name}->{method_name}{desc}"
+                dex_file = getattr(parent, "dex_file", None)
+                if dex_file:
+                    info["file"] = str(dex_file)
+            for key in ("first_call", "second_call"):
+                call_obj = item.get(key)
+                if call_obj is not None:
+                    call_cls = str(getattr(call_obj, "class_name", "") or "")
+                    call_name = str(getattr(call_obj, "name", "") or "")
+                    if call_cls and call_name:
+                        info["api_calls"].append(f"{call_cls}->{call_name}")
+            # Capture parameter/register flow strings when present
+            params = item.get("first_params") or item.get("second_params") or item.get("register")
+            if params:
+                if isinstance(params, (list, tuple, set)):
+                    info["register"] = [str(p) for p in params]
+                else:
+                    info["register"] = [str(params)]
+            if info["caller"]:
+                break
+        if not info["caller"]:
+            method_list = getattr(qa, "method_to_find", None) or []
+            if method_list:
+                m = method_list[0]
+                if isinstance(m, (list, tuple)) and len(m) >= 2:
+                    info["caller"] = f"{m[0]}->{m[1]}"
+        _ = rule_checker
+    except Exception:
+        pass
+    return info
 
 
 def _find_rules_dir() -> Path | None:
@@ -120,38 +180,54 @@ def analyze_apk(apk_path: Path) -> dict[str, Any]:
             "crime_results": [],
         }
 
+    suppressed_partial_count = 0
+    suppressed_partial_crimes: list[str] = []
+
     with contextlib.redirect_stdout(buf):
         data = Quark(str(apk_path))
         for rule_file in sorted(rules_dir.glob("*.json")):
             rule_checker = RuleObject(str(rule_file))
             data.run(rule_checker)
-            if rule_checker.check_item and any(rule_checker.check_item):
-                raw_score = getattr(rule_checker, "score", 0)
-                try:
-                    score = float(raw_score)
-                except Exception:
-                    score = 0.0
-                raw_confidence = getattr(rule_checker, "get_confidence", None)
-                confidence = str(raw_confidence()) if callable(raw_confidence) else str(raw_confidence or "")
-                api_list = getattr(rule_checker, "api", None) or []
-                first_api = _normalize_api(api_list[0]) if len(api_list) >= 1 else None
-                second_api = _normalize_api(api_list[1]) if len(api_list) >= 2 else None
-                crime_results.append(
-                    _normalize_crime(
-                        {
-                            "confidence": confidence,
-                            "crime": getattr(rule_checker, "crime", ""),
-                            "file": None,
-                            "first_api": first_api,
-                            "line": None,
-                            "native_api": getattr(rule_checker, "native_api", None),
-                            "permissions": getattr(rule_checker, "permission", None),
-                            "register": [],
-                            "score": score,
-                            "second_api": second_api,
-                        }
-                    )
+            check_items = list(getattr(rule_checker, "check_item", None) or [])
+            stages_passed = sum(1 for item in check_items if item)
+            if stages_passed == 0:
+                continue
+            crime_name = str(getattr(rule_checker, "crime", "") or "")
+            if stages_passed < 4:
+                suppressed_partial_count += 1
+                if crime_name and len(suppressed_partial_crimes) < 50:
+                    suppressed_partial_crimes.append(f"{crime_name} ({stages_passed}/5 stages)")
+                continue
+
+            confidence_pct = min(stages_passed * 20, 100)
+            confidence = f"{confidence_pct}%"
+            raw_score = getattr(rule_checker, "score", 0)
+            try:
+                score = float(raw_score)
+            except Exception:
+                score = 0.0
+            api_list = getattr(rule_checker, "api", None) or []
+            first_api = _normalize_api(api_list[0]) if len(api_list) >= 1 else None
+            second_api = _normalize_api(api_list[1]) if len(api_list) >= 2 else None
+            cg_info = _extract_call_graph_info(data, rule_checker)
+            crime_results.append(
+                _normalize_crime(
+                    {
+                        "caller": cg_info["caller"],
+                        "confidence": confidence,
+                        "crime": crime_name,
+                        "file": cg_info["file"],
+                        "first_api": first_api,
+                        "line": None,
+                        "native_api": cg_info["api_calls"] or getattr(rule_checker, "native_api", None),
+                        "permissions": getattr(rule_checker, "permission", None),
+                        "register": cg_info["register"],
+                        "score": score,
+                        "second_api": second_api,
+                        "stages_passed": stages_passed,
+                    }
                 )
+            )
 
     crime_results.sort(
         key=lambda item: (
@@ -163,6 +239,8 @@ def analyze_apk(apk_path: Path) -> dict[str, Any]:
     return {
         "crime_results": crime_results,
         "status": "ok",
+        "suppressed_partial_count": suppressed_partial_count,
+        "suppressed_partial_crimes": suppressed_partial_crimes,
     }
 
 

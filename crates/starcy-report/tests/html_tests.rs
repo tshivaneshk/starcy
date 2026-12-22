@@ -106,6 +106,7 @@ fn sample_report() -> Result<Report, &'static str> {
             name: "R8".to_string(),
             source: "apkid".to_string(),
         }],
+        suppressed: Vec::new(),
         findings: vec![Finding {
             id: "f-001".to_string(),
             rule_id: "net.cleartext".to_string(),
@@ -223,6 +224,9 @@ fn sample_report() -> Result<Report, &'static str> {
             permissions: vec!["android.permission.INTERNET".to_string()],
             api_calls: vec!["getDeviceId".to_string(), "openConnection".to_string()],
             locations: vec!["com.example.bank.Tracker".to_string()],
+            stages_passed: Some(4),
+            caller: Some("Lcom/example/bank/Tracker;->run()V".to_string()),
+            capability: Some("Device identifiers".to_string()),
         }],
         taint_paths: vec![TaintPath {
             source: "Intent.getStringExtra".to_string(),

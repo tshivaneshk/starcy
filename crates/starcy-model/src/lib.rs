@@ -30,5 +30,5 @@ pub use id::{
 };
 pub use report::{
     CacheMode, CoverageSummary, DiffReport, MasvsControlResult, MasvsStatus, Report,
-    ScoreBreakdown, ScoreDeduction,
+    ScoreBreakdown, ScoreDeduction, SuppressedFinding,
 };

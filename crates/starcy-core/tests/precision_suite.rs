@@ -185,6 +185,28 @@ fn react_native_hermes_corpus_contract() {
 }
 
 #[test]
+fn moglog_quark_chains_partial_matches_suppressed_wp1() {
+    let report = load_corpus_report("moglog_flutter.report.json");
+    let quark_res = starcy_adapters::QuarkResult::Ok(report.behavior_chains.clone());
+    let out = starcy_adapters::normalize_quark_with_suppressed(
+        &quark_res,
+        "quark",
+        &starcy_adapters::QuarkCorroboration::default(),
+    );
+    assert_eq!(
+        out.findings.len(),
+        0,
+        "Moglog partial/empty-confidence Quark chains must yield 0 findings"
+    );
+    assert_eq!(out.retained_chains.len(), 0);
+    assert_eq!(out.suppressed.len(), report.behavior_chains.len());
+    assert!(out
+        .suppressed
+        .iter()
+        .all(|s| s.applies_to == "quark.behavior-chain" && !s.reason.is_empty()));
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

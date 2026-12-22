@@ -2,7 +2,19 @@
 //!
 //! Invokes `sidecars/python/quark_worker.py` and gracefully handles
 //! `status: "unavailable"` payloads as [`StageStatus::Degraded`].
+//!
+//! Precision contract (WP1):
+//! - Computes stages from `stages_passed` (or infers from `confidence` percentage).
+//! - Drops partial matches (`stages < 4`, i.e., `< 80%`) into `SuppressedFinding`
+//!   with explicit reason and `applies_to = "quark.behavior-chain"`.
+//! - Emits 4-stage (`80%`) matches as `Severity::Info` / `Confidence::Low` tagged `"weak_signal"`.
+//! - Emits 5-stage (`100%`) matches capped at `Severity::Medium` unless corroborated
+//!   by both (a) declared dangerous permission actually used AND (b) reachable from an
+//!   exported component or boot receiver.
+//! - Collapses retained chains into one finding per canonical capability with at most
+//!   5 representative call sites in `evidence` and the remainder in `occurrences`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,13 +25,16 @@ use serde::Deserialize;
 use starcy_model::{
     compute_finding_id, AppContext, BehaviorChain, Category, Confidence, Evidence, Finding,
     InputFormat, RawOutput, Reachability, Remediation, Requirement, Severity, StageHealth,
-    StageStatus, Workdir,
+    StageStatus, SuppressedFinding, Workdir,
 };
 use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::adapter::{AdapterError, ToolAdapter};
 use crate::runner::{run_command, DiskCache, RunRequest};
+
+/// Maximum representative call sites placed directly in `Finding.evidence`.
+const MAX_EVIDENCE_SITES: usize = 5;
 
 /// Top-level result returned by [`parse_quark`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +50,27 @@ pub enum QuarkResult {
     Error { error: String },
 }
 
+/// Optional corroboration signals used to decide whether a 5-stage Quark chain
+/// may be elevated above `Severity::Medium` to `Severity::High`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuarkCorroboration {
+    /// Permissions declared in `AndroidManifest.xml`.
+    pub declared_permissions: BTreeSet<String>,
+    /// True when the call chain is reachable from an exported component or boot receiver.
+    pub reachable_from_exported_or_boot: bool,
+    /// Optional hint indicating the chains originated in a library or engine rather than first-party code.
+    pub non_first_party_origin: bool,
+}
+
+/// Normalized Quark output separating retained findings, suppressed partial matches,
+/// and retained behavior chains (`>= 4` stages).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuarkNormalizedOutput {
+    pub findings: Vec<Finding>,
+    pub suppressed: Vec<SuppressedFinding>,
+    pub retained_chains: Vec<BehaviorChain>,
+}
+
 #[derive(Debug, Deserialize)]
 struct RawQuarkPayload {
     #[serde(default)]
@@ -46,6 +82,12 @@ struct RawQuarkPayload {
     #[serde(default)]
     #[allow(dead_code)]
     total_score: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    suppressed_partial_count: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
+    suppressed_partial_crimes: Vec<String>,
     #[serde(default, alias = "crimes")]
     crime_results: Vec<RawCrimeEntry>,
 }
@@ -64,24 +106,152 @@ struct RawCrimeEntry {
     api_calls: Vec<String>,
     #[serde(default, alias = "register")]
     locations: Vec<String>,
+    #[serde(default)]
+    stages_passed: Option<u8>,
+    #[serde(default)]
+    caller: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
 }
 
-fn severity_from_confidence(confidence: &str, score: Option<u32>) -> Severity {
-    let pct = confidence.trim().trim_end_matches('%').parse::<u32>().ok();
-    if let Some(p) = pct {
-        if p >= 100 {
-            return Severity::High;
-        }
-        if p >= 60 {
-            return Severity::Medium;
-        }
-        return Severity::Low;
+/// Infers stage count (`0..=5`) from a Quark confidence string (e.g., `"100%"` -> `5`).
+pub fn infer_stages_from_confidence(confidence: &str) -> u8 {
+    let trimmed = confidence.trim().trim_end_matches('%');
+    match trimmed.parse::<u32>() {
+        Ok(100) => 5,
+        Ok(80..=99) => 4,
+        Ok(60..=79) => 3,
+        Ok(40..=59) => 2,
+        Ok(1..=39) => 1,
+        _ => 0,
     }
-    match score {
-        Some(s) if s >= 4 => Severity::High,
+}
+
+/// Maps a Quark behavior crime description and API calls to a canonical capability label.
+pub fn classify_capability(crime: &str, api_calls: &[String]) -> &'static str {
+    let lower = format!("{} {}", crime, api_calls.join(" ")).to_ascii_lowercase();
+    if lower.contains("imei")
+        || lower.contains("imsi")
+        || lower.contains("device id")
+        || lower.contains("deviceid")
+        || lower.contains("android_id")
+        || lower.contains("mac address")
+        || lower.contains("subscriber")
+        || lower.contains("telephonymanager")
+    {
+        "Device identifiers"
+    } else if lower.contains("screen")
+        || lower.contains("mediaprojection")
+        || lower.contains("screenshot")
+    {
+        "Screen capture"
+    } else if lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("runtime;->exec")
+        || lower.contains("processbuilder")
+        || lower.contains("su ")
+    {
+        "Shell exec"
+    } else if lower.contains("nfc")
+        || lower.contains("isodep")
+        || lower.contains("card communication")
+    {
+        "NFC / Card communication"
+    } else if lower.contains("location") || lower.contains("gps") || lower.contains("latitude") {
+        "Location tracking"
+    } else if lower.contains("sms")
+        || lower.contains("mms")
+        || lower.contains("call log")
+        || lower.contains("phone call")
+    {
+        "SMS / Telephony"
+    } else if lower.contains("camera")
+        || lower.contains("audio")
+        || lower.contains("microphone")
+        || lower.contains("record")
+    {
+        "Camera / Audio"
+    } else if lower.contains("dexclassloader")
+        || lower.contains("dynamic")
+        || lower.contains("loadclass")
+    {
+        "Dynamic code loading"
+    } else if lower.contains("encrypt")
+        || lower.contains("cipher")
+        || lower.contains("keystore")
+        || lower.contains("decrypt")
+    {
+        "Crypto / Keystore"
+    } else if lower.contains("upload")
+        || lower.contains("send")
+        || lower.contains("http")
+        || lower.contains("socket")
+        || lower.contains("urlconnection")
+    {
+        "Network / Exfiltration"
+    } else if lower.contains("file")
+        || lower.contains("storage")
+        || lower.contains("sdcard")
+        || lower.contains("external")
+    {
+        "File / Storage"
+    } else {
+        "Other behavior"
+    }
+}
+
+fn severity_for_chain(
+    stages: u8,
+    chain: &BehaviorChain,
+    corroboration: &QuarkCorroboration,
+) -> (Severity, Confidence) {
+    if stages < 4 {
+        return (Severity::Info, Confidence::Low);
+    }
+    if stages == 4 {
+        return (Severity::Info, Confidence::Low);
+    }
+    if corroboration.non_first_party_origin {
+        return (Severity::Info, Confidence::Medium);
+    }
+
+    let base = match chain.score {
         Some(s) if s >= 2 => Severity::Medium,
         _ => Severity::Low,
+    };
+
+    let has_declared_perm = !chain.permissions.is_empty()
+        && chain
+            .permissions
+            .iter()
+            .any(|p| corroboration.declared_permissions.contains(p));
+
+    if has_declared_perm && corroboration.reachable_from_exported_or_boot {
+        (Severity::High, Confidence::High)
+    } else {
+        (base, Confidence::Medium)
     }
+}
+
+fn primary_dex_and_caller(chain: &BehaviorChain) -> (String, String) {
+    let dex = chain
+        .locations
+        .iter()
+        .find(|loc| loc.ends_with(".dex"))
+        .cloned()
+        .unwrap_or_else(|| "classes.dex".to_string());
+    let caller = chain
+        .caller
+        .clone()
+        .or_else(|| {
+            chain
+                .locations
+                .iter()
+                .find(|loc| loc.contains("->") || (loc.starts_with('L') && loc.contains(';')))
+                .cloned()
+        })
+        .unwrap_or_else(|| chain.crime.clone());
+    (dex, caller)
 }
 
 /// Parses JSON stdout from `sidecars/python/quark_worker.py`.
@@ -142,22 +312,54 @@ pub fn parse_quark(json_output: &str) -> Result<QuarkResult, AdapterError> {
             api_calls.sort();
             api_calls.dedup();
 
-            let mut locations: Vec<String> = entry
-                .locations
-                .into_iter()
-                .map(|l| l.trim().replace('\\', "/"))
-                .filter(|l| !l.is_empty())
-                .collect();
+            let mut locations: Vec<String> = Vec::new();
+            if let Some(file) = entry.file.as_deref() {
+                let norm = file.trim().replace('\\', "/");
+                if !norm.is_empty() {
+                    locations.push(norm);
+                }
+            }
+            for loc in entry.locations {
+                let norm = loc.trim().replace('\\', "/");
+                if !norm.is_empty() {
+                    locations.push(norm);
+                }
+            }
             locations.sort();
             locations.dedup();
 
+            let confidence_raw = entry.confidence.trim().to_string();
+            let stages = entry.stages_passed.or_else(|| {
+                if confidence_raw.is_empty() {
+                    None
+                } else {
+                    Some(infer_stages_from_confidence(&confidence_raw))
+                }
+            });
+            let confidence = if !confidence_raw.is_empty() {
+                confidence_raw
+            } else if let Some(s) = stages {
+                format!("{}%", (s.min(5)) * 20)
+            } else {
+                String::new()
+            };
+
+            let caller = entry
+                .caller
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            let capability = Some(classify_capability(&crime, &api_calls).to_string());
+
             Some(BehaviorChain {
                 crime,
-                confidence: entry.confidence.trim().to_string(),
+                confidence,
                 score: entry.score.map(|s| s.round().max(0.0) as u32),
                 permissions,
                 api_calls,
                 locations,
+                stages_passed: stages,
+                caller,
+                capability,
             })
         })
         .collect();
@@ -203,80 +405,186 @@ pub fn quark_health(result: &QuarkResult, duration_ms: u64, cache_hit: bool) -> 
     }
 }
 
-/// Normalizes parsed Quark behavior chains into [`Category::Malware`] [`Finding`] values.
-pub fn normalize_quark(result: &QuarkResult, tool_id: &str) -> Vec<Finding> {
+/// Normalizes parsed Quark behavior chains with stage gating, caller attribution,
+/// corroboration-based severity ceilings, capability collapsing, and auditable suppression.
+pub fn normalize_quark_with_suppressed(
+    result: &QuarkResult,
+    tool_id: &str,
+    corroboration: &QuarkCorroboration,
+) -> QuarkNormalizedOutput {
     let QuarkResult::Ok(chains) = result else {
-        return Vec::new();
+        return QuarkNormalizedOutput::default();
     };
 
-    chains
-        .iter()
-        .map(|chain| {
-            let rule_id = "quark.behavior-chain".to_string();
-            let primary_file = chain
-                .locations
-                .first()
-                .map(String::as_str)
-                .unwrap_or("classes.dex");
-            let id = compute_finding_id(&rule_id, primary_file, None, &chain.crime);
-            let severity = severity_from_confidence(&chain.confidence, chain.score);
-            let confidence = if chain.confidence.trim() == "100%" {
-                Confidence::High
-            } else {
-                Confidence::Medium
-            };
-            let snippet = if !chain.api_calls.is_empty() {
-                chain.api_calls.join(" -> ")
-            } else {
-                chain.crime.clone()
-            };
+    let mut suppressed = Vec::new();
+    let mut retained_chains = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<(BehaviorChain, u8, Severity, Confidence)>> =
+        BTreeMap::new();
 
-            Finding {
-                id,
-                rule_id: rule_id.clone(),
-                title: format!("Suspicious behavior: {}", chain.crime),
-                category: Category::Malware,
-                severity,
-                confidence,
-                summary: format!(
-                    "Quark Engine matched behavior '{}' with confidence {}.",
-                    chain.crime,
-                    if chain.confidence.is_empty() {
-                        "unknown"
-                    } else {
-                        &chain.confidence
-                    }
-                ),
-                impact: "Combined API and permission usage indicates potentially malicious or unwanted behavior."
-                    .into(),
-                evidence: vec![Evidence {
-                    file: primary_file.to_string(),
-                    line_range: None,
-                    snippet,
-                    tool: tool_id.to_string(),
-                    jadx_link: None,
-                    symbol: Some(chain.crime.clone()),
-                }],
-                remediation: Remediation {
-                    summary: "Inspect the referenced methods and verify whether this behavior is legitimate and disclosed to users."
-                        .into(),
-                    severity_justification: format!(
-                        "Quark reported confidence '{}'.",
-                        chain.confidence
-                    ),
-                    code_fix: None,
-                    effort: "medium".into(),
-                    references: Vec::new(),
-                },
-                standards: Default::default(),
-                cves: Vec::new(),
-                reachability: Reachability::default(),
-                sources: vec![tool_id.to_string()],
-                tags: vec!["malware".into(), "behavior".into(), "quark".into()],
-                occurrences: Vec::new(),
+    for chain in chains {
+        let stages = chain
+            .stages_passed
+            .unwrap_or_else(|| infer_stages_from_confidence(&chain.confidence));
+
+        if stages < 4 {
+            let (dex, caller) = primary_dex_and_caller(chain);
+            let orig_sev = match chain.score {
+                Some(s) if s >= 4 => Severity::High,
+                Some(s) if s >= 2 => Severity::Medium,
+                _ => Severity::Low,
+            };
+            suppressed.push(SuppressedFinding {
+                rule_id: "quark.behavior-chain".to_string(),
+                title: chain.crime.clone(),
+                original_severity: orig_sev,
+                reason: format!("Quark partial match ({}/5 stages, <80% confidence)", stages),
+                applies_to: "quark.behavior-chain".to_string(),
+                location: Some(format!("{dex} ({caller})")),
+                source: Some(tool_id.to_string()),
+            });
+            continue;
+        }
+
+        let (sev, conf) = severity_for_chain(stages, chain, corroboration);
+        let cap = chain
+            .capability
+            .clone()
+            .unwrap_or_else(|| classify_capability(&chain.crime, &chain.api_calls).to_string());
+
+        let mut retained = chain.clone();
+        retained.stages_passed = Some(stages);
+        retained.capability = Some(cap.clone());
+        if retained.confidence.is_empty() {
+            retained.confidence = format!("{}%", stages.min(5) * 20);
+        }
+        retained_chains.push(retained.clone());
+
+        grouped
+            .entry(cap)
+            .or_default()
+            .push((retained, stages, sev, conf));
+    }
+
+    let mut findings = Vec::new();
+    for (capability, items) in grouped {
+        let rule_id = "quark.behavior-chain".to_string();
+        let max_sev = items
+            .iter()
+            .map(|(_, _, s, _)| *s)
+            .max()
+            .unwrap_or(Severity::Info);
+        let max_conf = items
+            .iter()
+            .map(|(_, _, _, c)| *c)
+            .max()
+            .unwrap_or(Confidence::Low);
+        let max_stages = items.iter().map(|(_, st, _, _)| *st).max().unwrap_or(4);
+        let all_weak = items.iter().all(|(_, st, _, _)| *st == 4);
+
+        let mut evidence = Vec::new();
+        let mut occurrences = Vec::new();
+        let mut unique_crimes = BTreeSet::new();
+
+        for (idx, (chain, stages, _, _)) in items.iter().enumerate() {
+            unique_crimes.insert(chain.crime.clone());
+            let (dex, caller) = primary_dex_and_caller(chain);
+            let snippet = if !chain.api_calls.is_empty() {
+                format!("{} ({}/5 stages)", chain.api_calls.join(" -> "), stages)
+            } else {
+                format!("{} ({}/5 stages)", chain.crime, stages)
+            };
+            let ev = Evidence {
+                file: dex,
+                line_range: None,
+                snippet,
+                tool: tool_id.to_string(),
+                jadx_link: None,
+                symbol: Some(caller),
+            };
+            if idx < MAX_EVIDENCE_SITES {
+                evidence.push(ev);
+            } else {
+                occurrences.push(ev);
             }
-        })
-        .collect()
+        }
+
+        let primary_file = evidence
+            .first()
+            .map(|e| e.file.as_str())
+            .unwrap_or("classes.dex");
+        let id = compute_finding_id(&rule_id, primary_file, None, &capability);
+        let mut tags = vec![
+            "malware".to_string(),
+            "behavior".to_string(),
+            "quark".to_string(),
+        ];
+        if all_weak {
+            tags.push("weak_signal".to_string());
+        }
+
+        let title = if items.len() == 1 {
+            format!("{capability}: {}", items[0].0.crime)
+        } else {
+            format!("{capability} ({} behavior call sites)", items.len())
+        };
+
+        let summary = if all_weak {
+            format!(
+                "Quark Engine reported {} 4/5-stage (80%) weak-signal match(es) under capability '{capability}'. Manual verification required.",
+                items.len()
+            )
+        } else {
+            format!(
+                "Quark Engine matched {} high-confidence ({}/5 stages) behavior chain(s) under capability '{capability}': {}.",
+                items.len(),
+                max_stages,
+                unique_crimes.into_iter().take(3).collect::<Vec<_>>().join("; ")
+            )
+        };
+
+        findings.push(Finding {
+            id,
+            rule_id,
+            title,
+            category: Category::Malware,
+            severity: max_sev,
+            confidence: max_conf,
+            summary,
+            impact: "Combined API and permission usage indicates potentially sensitive or unwanted behavior."
+                .into(),
+            evidence,
+            remediation: Remediation {
+                summary: "Inspect the caller methods and verify whether this capability is legitimate, first-party, and disclosed to users."
+                    .into(),
+                severity_justification: format!(
+                    "Max Quark stage confidence: {}/5 ({}%). High severity requires declared dangerous permission and exported/boot reachability.",
+                    max_stages,
+                    max_stages.min(5) * 20
+                ),
+                code_fix: None,
+                effort: "medium".into(),
+                references: Vec::new(),
+            },
+            standards: Default::default(),
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec![tool_id.to_string()],
+            tags,
+            occurrences,
+        });
+    }
+
+    QuarkNormalizedOutput {
+        findings,
+        suppressed,
+        retained_chains,
+    }
+}
+
+/// Normalizes parsed Quark behavior chains into [`Category::Malware`] [`Finding`] values
+/// using default corroboration settings (partial `< 80%` matches dropped).
+pub fn normalize_quark(result: &QuarkResult, tool_id: &str) -> Vec<Finding> {
+    normalize_quark_with_suppressed(result, tool_id, &QuarkCorroboration::default()).findings
 }
 
 /// Stage 3 adapter invoking `python sidecars/python/quark_worker.py`.
@@ -391,16 +699,17 @@ impl ToolAdapter for QuarkAdapter {
 mod tests {
     use super::*;
 
-    const SAMPLE_QUARK_OK: &str = r#"{
+    const SAMPLE_QUARK_PARTIAL_ONLY: &str = r#"{
   "status": "ok",
   "crime_results": [
     {
-      "crime": "Send SMS message containing location data",
-      "confidence": "100%",
-      "score": 5,
-      "permissions": ["android.permission.SEND_SMS", "android.permission.ACCESS_FINE_LOCATION"],
-      "api_calls": ["LocationManager.getLastKnownLocation", "SmsManager.sendTextMessage"],
-      "locations": ["Lcom/example/Tracker;->send()V"]
+      "crime": "Configure custom timeout for IsoDep card communication",
+      "confidence": "",
+      "score": 4,
+      "stages_passed": 1,
+      "permissions": [],
+      "api_calls": ["IsoDep.setTimeout"],
+      "locations": []
     },
     {
       "crime": "Read installed package list",
@@ -409,6 +718,42 @@ mod tests {
       "permissions": [],
       "api_calls": ["PackageManager.getInstalledPackages"],
       "locations": []
+    },
+    {
+      "crime": "Empty confidence partial rule",
+      "confidence": "",
+      "score": 5,
+      "permissions": [],
+      "api_calls": [],
+      "locations": []
+    }
+  ]
+}"#;
+
+    const SAMPLE_QUARK_FIVE_STAGE_GROUPED: &str = r#"{
+  "status": "ok",
+  "crime_results": [
+    {
+      "crime": "Get device ID and send over network",
+      "confidence": "100%",
+      "stages_passed": 5,
+      "score": 5,
+      "file": "classes2.dex",
+      "caller": "Lcom/example/app/Telemetry;->collect()V",
+      "permissions": ["android.permission.READ_PHONE_STATE"],
+      "api_calls": ["TelephonyManager.getDeviceId", "URLConnection.connect"],
+      "locations": ["classes2.dex"]
+    },
+    {
+      "crime": "Read subscriber IMSI value",
+      "confidence": "100%",
+      "stages_passed": 5,
+      "score": 4,
+      "file": "classes2.dex",
+      "caller": "Lcom/example/app/Telemetry;->readImsi()V",
+      "permissions": ["android.permission.READ_PHONE_STATE"],
+      "api_calls": ["TelephonyManager.getSubscriberId"],
+      "locations": ["classes2.dex"]
     }
   ]
 }"#;
@@ -420,22 +765,79 @@ mod tests {
 }"#;
 
     #[test]
-    fn parses_and_normalizes_quark_behavior_chains() -> Result<(), AdapterError> {
-        let parsed = parse_quark(SAMPLE_QUARK_OK)?;
-        let QuarkResult::Ok(chains) = &parsed else {
-            panic!("expected Ok behavior chains");
-        };
-        assert_eq!(chains.len(), 2);
-        assert_eq!(chains[0].crime, "Read installed package list");
-        assert_eq!(chains[1].crime, "Send SMS message containing location data");
-        assert_eq!(chains[1].permissions.len(), 2);
+    fn partial_matches_yield_zero_findings_and_are_suppressed() -> Result<(), AdapterError> {
+        let parsed = parse_quark(SAMPLE_QUARK_PARTIAL_ONLY)?;
+        let out = normalize_quark_with_suppressed(&parsed, "quark", &QuarkCorroboration::default());
+        assert!(
+            out.findings.is_empty(),
+            "partial matches must yield 0 findings"
+        );
+        assert!(out.retained_chains.is_empty());
+        assert_eq!(out.suppressed.len(), 3);
+        assert!(out
+            .suppressed
+            .iter()
+            .all(|s| s.applies_to == "quark.behavior-chain" && !s.reason.is_empty()));
+        Ok(())
+    }
 
-        let findings = normalize_quark(&parsed, "quark");
-        assert_eq!(findings.len(), 2);
-        assert_eq!(findings[0].category, Category::Malware);
-        assert_eq!(findings[0].severity, Severity::Medium);
-        assert_eq!(findings[1].category, Category::Malware);
-        assert_eq!(findings[1].severity, Severity::High);
+    #[test]
+    fn four_stage_match_is_weak_signal_info() -> Result<(), AdapterError> {
+        let payload = r#"{
+  "status": "ok",
+  "crime_results": [
+    {
+      "crime": "Dynamic code loading",
+      "confidence": "80%",
+      "stages_passed": 4,
+      "score": 4,
+      "file": "classes.dex",
+      "caller": "Lcom/example/Loader;->run()V",
+      "permissions": [],
+      "api_calls": ["DexClassLoader.loadClass"]
+    }
+  ]
+}"#;
+        let parsed = parse_quark(payload)?;
+        let out = normalize_quark_with_suppressed(&parsed, "quark", &QuarkCorroboration::default());
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].severity, Severity::Info);
+        assert_eq!(out.findings[0].confidence, Confidence::Low);
+        assert!(out.findings[0].tags.iter().any(|t| t == "weak_signal"));
+        assert_eq!(
+            out.findings[0].evidence[0].symbol.as_deref(),
+            Some("Lcom/example/Loader;->run()V")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn five_stage_matches_collapse_by_capability_and_cap_severity() -> Result<(), AdapterError> {
+        let parsed = parse_quark(SAMPLE_QUARK_FIVE_STAGE_GROUPED)?;
+
+        // Without corroboration: capped at Medium.
+        let out = normalize_quark_with_suppressed(&parsed, "quark", &QuarkCorroboration::default());
+        assert_eq!(out.findings.len(), 1, "must collapse into 1 capability");
+        assert_eq!(out.findings[0].category, Category::Malware);
+        assert_eq!(out.findings[0].severity, Severity::Medium);
+        assert_eq!(out.findings[0].evidence.len(), 2);
+        assert_eq!(out.findings[0].evidence[0].file, "classes2.dex");
+        assert_eq!(
+            out.findings[0].evidence[0].symbol.as_deref(),
+            Some("Lcom/example/app/Telemetry;->collect()V")
+        );
+
+        // With declared dangerous permission + exported/boot reachability: High allowed.
+        let mut perms = BTreeSet::new();
+        perms.insert("android.permission.READ_PHONE_STATE".to_string());
+        let corrob = QuarkCorroboration {
+            declared_permissions: perms,
+            reachable_from_exported_or_boot: true,
+            non_first_party_origin: false,
+        };
+        let out_hi = normalize_quark_with_suppressed(&parsed, "quark", &corrob);
+        assert_eq!(out_hi.findings.len(), 1);
+        assert_eq!(out_hi.findings[0].severity, Severity::High);
         Ok(())
     }
 

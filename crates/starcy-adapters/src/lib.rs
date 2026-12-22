@@ -62,7 +62,11 @@ pub use lief::{
 pub use osv_scanner::{
     advisory_to_cve_ref, normalize_osv_scanner, parse_osv_scanner, OsvAdvisory, OsvScannerAdapter,
 };
-pub use quark::{normalize_quark, parse_quark, quark_health, QuarkAdapter, QuarkResult};
+pub use quark::{
+    classify_capability, infer_stages_from_confidence, normalize_quark,
+    normalize_quark_with_suppressed, parse_quark, quark_health, QuarkAdapter, QuarkCorroboration,
+    QuarkNormalizedOutput, QuarkResult,
+};
 pub use rizin::{
     normalize_rizin, parse_rizin_json, RizinAdapter, RizinBinInfo, RizinReport, RizinString,
     RizinSymbol,
