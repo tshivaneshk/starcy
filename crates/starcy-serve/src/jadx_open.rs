@@ -1,6 +1,7 @@
 //! `starcy://` URI validation, JADX GUI capability detection/launch, and
 //! Windows `HKCU` protocol handler registration.
 
+#[cfg(windows)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
