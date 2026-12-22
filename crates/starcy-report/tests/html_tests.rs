@@ -431,5 +431,7 @@ fn wp3_origin_filters_sdk_rollup_and_suppressed_audit_table(
     assert!(html.contains("Exported Components Table"));
     assert!(html.contains("Verify (adb)"));
     assert!(html.contains("adb shell am start -n"));
+    assert!(html.contains("id=\"posture-by-area\""));
+    assert!(html.contains("id=\"positive-controls\""));
     Ok(())
 }

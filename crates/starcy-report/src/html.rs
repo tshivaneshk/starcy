@@ -694,6 +694,97 @@ fn render_executive_summary(out: &mut String, report: &Report) {
     }
     out.push_str("</div>\n</div>\n");
 
+    // WP9: Posture by Area panel.
+    out.push_str("<div class=\"card mb-2\" id=\"posture-by-area\"><h3 class=\"card-title\">Posture by Area</h3><div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Area</th><th>State</th><th>Summary</th></tr></thead><tbody>");
+    let areas: [(&str, &[Category]); 6] = [
+        (
+            "Manifest / IPC",
+            &[Category::Manifest, Category::Components],
+        ),
+        ("Network", &[Category::Network]),
+        (
+            "Storage / Crypto",
+            &[Category::Storage, Category::Crypto, Category::Secrets],
+        ),
+        ("Native", &[Category::Native]),
+        ("Dependencies", &[Category::SupplyChain]),
+        ("Resilience", &[Category::Resilience]),
+    ];
+    for (area_name, cats) in areas {
+        let issues = report
+            .findings
+            .iter()
+            .filter(|f| cats.contains(&f.category) && f.severity >= Severity::Low)
+            .count();
+        let state = if issues > 0 {
+            "Issues"
+        } else if report.score.low_confidence && area_name != "Manifest / IPC" {
+            "Not fully assessed"
+        } else {
+            "Pass"
+        };
+        let note = if issues > 0 {
+            format!("{issues} actionable finding(s) in area")
+        } else if state == "Not fully assessed" {
+            "Coverage below threshold; verify dynamically".to_string()
+        } else {
+            "No actionable static issues detected".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "<tr><td><strong>{area_name}</strong></td><td>{state}</td><td class=\"small muted\">{}</td></tr>",
+            escape_html(&note)
+        );
+    }
+    out.push_str("</tbody></table></div></div>\n");
+
+    // WP9: Positive Controls section.
+    let mut positives: Vec<&str> = Vec::new();
+    if !report.metadata.debuggable {
+        positives.push("Not debuggable (android:debuggable=\"false\")");
+    }
+    if report.metadata.allow_backup == Some(false) {
+        positives.push("Backups disabled (android:allowBackup=\"false\")");
+    }
+    if report.signing.v3 || report.signing.v3_1 {
+        positives.push("APK Signature Scheme v3/v3.1 present");
+    }
+    if report.metadata.uses_cleartext_traffic == Some(false) {
+        positives.push("TLS-only manifest (android:usesCleartextTraffic=\"false\")");
+    }
+    if report.metadata.network_security_config.is_some() {
+        positives.push("Network Security Config present");
+    }
+    if report
+        .sbom
+        .iter()
+        .any(|c| c.name.to_ascii_lowercase().contains("sqlcipher"))
+    {
+        positives.push("SQLCipher present (key source unverified)");
+    }
+    if report
+        .metadata
+        .permissions
+        .iter()
+        .any(|p| p.name == "android.permission.USE_BIOMETRIC")
+    {
+        positives.push("Biometric API permission declared");
+    }
+    if !report.packers.is_empty() {
+        positives.push("Code obfuscation / anti-static controls present");
+    }
+    out.push_str("<div class=\"card mb-2\" id=\"positive-controls\"><h3 class=\"card-title\">Positive Controls</h3>");
+    if positives.is_empty() {
+        out.push_str("<p class=\"muted\">No positive hardening controls detected.</p>");
+    } else {
+        out.push_str("<ul class=\"perm-list\">");
+        for p in positives {
+            let _ = writeln!(out, "<li>{}</li>", escape_html(p));
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</div>\n");
+
     // Fix these first (Top 5)
     let mut ranked: Vec<&Finding> = report.findings.iter().collect();
     ranked.sort_by(|a, b| {
@@ -2136,6 +2227,10 @@ fn render_masvs(out: &mut String, report: &Report) {
         return;
     }
 
+    let mut title_map: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for f in &report.findings {
+        title_map.insert(f.id.as_str(), f.title.as_str());
+    }
     out.push_str("<div class=\"card table-wrap\"><table class=\"data-table\"><thead><tr><th>Control</th><th>Category</th><th>Title</th><th>Status</th><th>Findings</th><th>Note</th></tr></thead><tbody>");
     for m in &report.masvs {
         let (slug, label) = masvs_status_meta(m.status);
@@ -2145,11 +2240,15 @@ fn render_masvs(out: &mut String, report: &Report) {
             m.finding_ids
                 .iter()
                 .map(|id| {
-                    let esc = escape_html(id);
-                    format!("<a class=\"mono small\" href=\"#finding-{esc}\">{esc}</a>")
+                    let esc_id = escape_html(id);
+                    let display = title_map.get(id.as_str()).copied().unwrap_or(id.as_str());
+                    format!(
+                        "<a class=\"small\" href=\"#finding-{esc_id}\">{}</a>",
+                        escape_html(display)
+                    )
                 })
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join("<br>")
         };
         let _ = writeln!(
             out,
@@ -2160,33 +2259,7 @@ fn render_masvs(out: &mut String, report: &Report) {
             escape_html(m.note.as_deref().unwrap_or("—"))
         );
     }
-    out.push_str("</tbody></table></div>\n");
-
-    let _ = writeln!(
-        out,
-        "<details class=\"card mt-2\" id=\"suppressed-audit\"><summary class=\"card-title\">Suppressed ({})</summary>",
-        report.suppressed.len()
-    );
-    if report.suppressed.is_empty() {
-        out.push_str("<p class=\"muted\">No findings or signals were suppressed by policy.</p>");
-    } else {
-        out.push_str("<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Rule</th><th>Title</th><th>Orig. Severity</th><th>Applies To</th><th>Reason</th><th>Location</th></tr></thead><tbody>");
-        for s in &report.suppressed {
-            let loc = s.location.as_deref().unwrap_or("—");
-            let _ = writeln!(
-                out,
-                "<tr><td class=\"mono small\">{}</td><td>{}</td><td>{}</td><td class=\"mono small\">{}</td><td>{}</td><td class=\"mono small\">{}</td></tr>",
-                escape_html(&s.rule_id),
-                escape_html(&s.title),
-                severity_label(s.original_severity),
-                escape_html(&s.applies_to),
-                escape_html(&s.reason),
-                escape_html(loc),
-            );
-        }
-        out.push_str("</tbody></table></div>");
-    }
-    out.push_str("</details>\n</section>\n");
+    out.push_str("</tbody></table></div>\n</section>\n");
 }
 
 fn render_metadata_and_health(out: &mut String, report: &Report) {

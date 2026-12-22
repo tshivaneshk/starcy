@@ -95,8 +95,8 @@ pub const GRADE_C_MIN: f32 = 60.0;
 /// Minimum score required for grade `D`.
 pub const GRADE_D_MIN: f32 = 40.0;
 
-/// Minimum applicable stage `ok` percentage before the scan is marked low confidence.
-pub const STAGE_COVERAGE_LOW_THRESHOLD: f32 = 50.0;
+/// Minimum applicable stage `ok` percentage before the scan is marked low confidence (WP9).
+pub const STAGE_COVERAGE_LOW_THRESHOLD: f32 = 70.0;
 /// Minimum assessed MASVS control percentage before the scan is marked low confidence.
 pub const MASVS_COVERAGE_LOW_THRESHOLD: f32 = 40.0;
 
@@ -521,21 +521,10 @@ pub fn compute_posture_score(
             DEDUCTION_ALLOW_BACKUP,
         );
     }
-    let weak_libs = count_weak_native_libs(native_libs);
-    if weak_libs > 0 {
-        let pts = (weak_libs as f32 * DEDUCTION_NATIVE_HARDENING_PER_LIB)
-            .min(DEDUCTION_NATIVE_HARDENING_CAP);
-        push_capped(
-            &mut deductions,
-            &mut remaining,
-            "hardening:native_checksec",
-            format!(
-                "{weak_libs} native librar{} with checksec hardening gaps",
-                if weak_libs == 1 { "y" } else { "ies" }
-            ),
-            pts,
-        );
-    }
+    // WP9: remove `hardening:native_checksec` aggregate double-deduction —
+    // individual native findings already deduct once per root cause.
+    let _ = native_libs;
+    let _ = count_weak_native_libs;
 
     let total_deducted: f32 = deductions.iter().map(|d| d.points).sum();
     let score = ((BASE_POSTURE_SCORE - total_deducted) * 10.0).round() / 10.0;
@@ -594,21 +583,41 @@ pub fn compute_coverage(
         (((masvs_assessed as f32 / masvs_total as f32) * 100.0) * 10.0).round() / 10.0
     };
 
+    let critical_degraded: Vec<&str> = stage_health
+        .iter()
+        .filter(|s| {
+            matches!(s.stage.as_str(), "jadx" | "androguard" | "manifest")
+                && matches!(s.status, StageStatus::Degraded | StageStatus::Failed)
+        })
+        .map(|s| s.stage.as_str())
+        .collect();
+
     let low_stage = stage_coverage_pct < STAGE_COVERAGE_LOW_THRESHOLD;
     let low_masvs = masvs_coverage_pct < MASVS_COVERAGE_LOW_THRESHOLD;
-    let low_confidence = low_stage || low_masvs;
+    let has_critical_degraded = !critical_degraded.is_empty();
+    let low_confidence = low_stage || low_masvs || has_critical_degraded;
 
-    let low_confidence_reason = match (low_stage, low_masvs) {
-        (true, true) => Some(format!(
-            "Low stage coverage ({stage_coverage_pct:.1}% ok) and low MASVS coverage ({masvs_assessed}/{masvs_total}, {masvs_coverage_pct:.1}%)"
-        )),
-        (true, false) => Some(format!(
-            "Low stage coverage ({stage_coverage_pct:.1}% ok; {stages_ok}/{applicable_stages} applicable stages succeeded)"
-        )),
-        (false, true) => Some(format!(
-            "Low MASVS coverage ({masvs_assessed}/{masvs_total} controls assessed, {masvs_coverage_pct:.1}%)"
-        )),
-        (false, false) => None,
+    let mut reasons = Vec::new();
+    if low_stage {
+        reasons.push(format!(
+            "low stage coverage ({stage_coverage_pct:.1}% ok; {stages_ok}/{applicable_stages})"
+        ));
+    }
+    if low_masvs {
+        reasons.push(format!(
+            "low MASVS coverage ({masvs_assessed}/{masvs_total}, {masvs_coverage_pct:.1}%)"
+        ));
+    }
+    if has_critical_degraded {
+        reasons.push(format!(
+            "critical stage(s) degraded/failed: {}",
+            critical_degraded.join(", ")
+        ));
+    }
+    let low_confidence_reason = if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
     };
 
     CoverageSummary {
@@ -625,14 +634,12 @@ pub fn compute_coverage(
     }
 }
 
-/// Attaches `coverage` to `score`, propagates `low_confidence`, and caps
-/// `A`/`B` letter grades at `C` when `coverage.low_confidence` is true.
+/// Attaches `coverage` to `score` and marks the grade `"Incomplete"` when
+/// coverage is below thresholds or a critical stage is degraded (WP9).
 pub fn apply_coverage(score: &mut ScoreBreakdown, coverage: CoverageSummary) {
     if coverage.low_confidence {
         score.low_confidence = true;
-        if matches!(score.grade.as_str(), "A" | "B") {
-            score.grade = "C".to_string();
-        }
+        score.grade = "Incomplete".to_string();
     } else {
         score.low_confidence = false;
     }

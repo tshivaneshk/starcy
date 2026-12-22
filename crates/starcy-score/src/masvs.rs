@@ -142,8 +142,8 @@ pub fn build_masvs_matrix(report: &Report) -> Vec<MasvsControlResult> {
             )
         } else if meta.allow_backup == Some(false) {
             (
-                MasvsStatus::Pass,
-                "android:allowBackup is disabled and no mapped data-leakage findings were detected.",
+                MasvsStatus::Warning,
+                "android:allowBackup=false only (weak evidence — runtime storage, clipboard, and log leakage not verified).",
             )
         } else {
             (

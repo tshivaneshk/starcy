@@ -349,7 +349,7 @@ mod tests {
         let by_id = |id: &str| report.masvs.iter().find(|m| m.control_id == id);
         assert_eq!(
             by_id("MASVS-STORAGE-2").map(|c| c.status),
-            Some(MasvsStatus::Pass)
+            Some(MasvsStatus::Warning)
         );
         assert_eq!(
             by_id("MASVS-NETWORK-1").map(|c| c.status),
@@ -449,12 +449,12 @@ mod tests {
         assert!(cov.low_confidence);
         assert!(cov.low_confidence_reason.is_some());
 
-        // Grade A (100.0) should be capped at C.
+        // Grade A (100.0) should become Incomplete under low coverage (WP9).
         let mut score_a =
             compute_posture_score(&[], &SigningInfo::default(), &AppMetadata::default(), &[]);
         assert_eq!(score_a.grade, "A");
         apply_coverage(&mut score_a, cov.clone());
-        assert_eq!(score_a.grade, "C");
+        assert_eq!(score_a.grade, "Incomplete");
         assert!(score_a.low_confidence);
         assert_eq!(score_a.coverage, Some(cov.clone()));
 
@@ -470,7 +470,7 @@ mod tests {
         );
         assert_eq!(score_b.grade, "B");
         apply_coverage(&mut score_b, cov);
-        assert_eq!(score_b.grade, "C");
+        assert_eq!(score_b.grade, "Incomplete");
         assert!(score_b.low_confidence);
     }
 
