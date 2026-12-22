@@ -207,6 +207,46 @@ fn moglog_quark_chains_partial_matches_suppressed_wp1() {
 }
 
 #[test]
+fn moglog_native_roles_suppress_flutter_aot_and_engine_wp2() {
+    let report = load_corpus_report("moglog_flutter.report.json");
+    let frameworks = [starcy_model::FrameworkKind::Flutter];
+    let mut analyses = Vec::new();
+    for lib in &report.native_libs {
+        let mut info = lib.clone();
+        info.role = Some(starcy_native::resolve_native_lib_role(
+            &info,
+            &frameworks,
+            &report.sbom,
+        ));
+        analyses.push(starcy_native::ElfAnalysis {
+            lib_info: info,
+            has_debug_info: false,
+            rpaths: Vec::new(),
+            runpaths: Vec::new(),
+            suspicious_imports: Vec::new(),
+            embedded_versions: Vec::new(),
+        });
+    }
+    let (findings, suppressed) = starcy_native::build_framework_aware_native_findings(
+        &analyses,
+        &frameworks,
+        report.metadata.target_sdk,
+        &report.sbom,
+    );
+    assert!(
+        findings
+            .iter()
+            .all(|f| !f.title.contains("libapp.so") || f.rule_id == "native.flutter_aot_snapshot"),
+        "libapp.so must not emit hardening findings: {findings:?}"
+    );
+    assert!(
+        findings.iter().all(|f| !f.title.contains("libflutter.so")),
+        "libflutter.so must not emit hardening/import findings: {findings:?}"
+    );
+    assert!(!suppressed.is_empty());
+}
+
+#[test]
 fn unity_il2cpp_corpus_contract() {
     let report = load_corpus_report("unity_il2cpp.report.json");
     let set = finding_set(&report);

@@ -37,9 +37,10 @@ use starcy_model::{
     StageHealth, StageStatus, Standards, SuppressedFinding, TaintPath, Workdir,
 };
 use starcy_native::{
-    analyze_elf_file, compute_unused_permissions, detect_abis, detect_frameworks, detect_packers,
-    fingerprint_dir, merge_components, parse_dex_dir, parse_manifest_file, run_intake, RulesEngine,
-    YaraScanner,
+    analyze_elf_file, build_framework_aware_native_findings, check_apk_so_zip_alignment_16k,
+    compute_unused_permissions, detect_abis, detect_frameworks, detect_packers, fingerprint_dir,
+    merge_components, parse_dex_dir, parse_manifest_file, resolve_native_lib_role, run_intake,
+    RulesEngine, YaraScanner,
 };
 use starcy_report::{
     build_dynamic_hints, export_pdf_via_browser, render_cyclonedx, render_dynamic_hints,
@@ -580,6 +581,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         stage_health.push(normalize_duration(checksec_res.health, deterministic));
         native_libs.extend(checksec_res.native_libs);
         findings.extend(checksec_res.findings);
+        suppressed.extend(checksec_res.suppressed);
     } else {
         for stage in ["jadx", "apktool", "checksec"] {
             stage_health.push(skipped_health(stage, "excluded by --only filter"));
@@ -1911,6 +1913,7 @@ struct ChecksecStageResult {
     health: StageHealth,
     native_libs: Vec<NativeLibInfo>,
     findings: Vec<Finding>,
+    suppressed: Vec<SuppressedFinding>,
 }
 
 async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> ChecksecStageResult {
@@ -1920,6 +1923,7 @@ async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> Checksec
             health: skipped_health(ID, "skipped via --skip flag"),
             native_libs: Vec::new(),
             findings: Vec::new(),
+            suppressed: Vec::new(),
         };
     }
 
@@ -1928,6 +1932,7 @@ async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> Checksec
             health: skipped_health(ID, "no extracted directory available"),
             native_libs: Vec::new(),
             findings: Vec::new(),
+            suppressed: Vec::new(),
         };
     };
 
@@ -1945,13 +1950,18 @@ async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> Checksec
             health: ok_health(ID, "no native .so libraries found", 0, false),
             native_libs: Vec::new(),
             findings: Vec::new(),
+            suppressed: Vec::new(),
         };
     }
 
+    let frameworks = ctx.metadata.frameworks.clone();
+    let target_sdk = ctx.metadata.target_sdk;
+    let input_path = ctx.input_path.clone();
+
     let t0 = Instant::now();
     let join_res = tokio::task::spawn_blocking(move || {
-        let mut native_libs = Vec::new();
-        let mut findings = Vec::new();
+        let zip_align = check_apk_so_zip_alignment_16k(&input_path);
+        let mut analyses = Vec::new();
         let mut skipped = 0usize;
 
         for rel in so_paths {
@@ -1960,9 +1970,13 @@ async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> Checksec
                 continue;
             }
             match analyze_elf_file(&full, &rel) {
-                Ok((analysis, elf_findings)) => {
-                    native_libs.push(analysis.lib_info);
-                    findings.extend(elf_findings);
+                Ok((mut analysis, _raw_findings)) => {
+                    if let Some(&aligned) = zip_align.get(&analysis.lib_info.path) {
+                        analysis.lib_info.zip_aligned_16k = Some(aligned);
+                    }
+                    let role = resolve_native_lib_role(&analysis.lib_info, &frameworks, &[]);
+                    analysis.lib_info.role = Some(role);
+                    analyses.push(analysis);
                 }
                 Err(err) => {
                     debug!(path = %rel, error = %err, "skipping unparseable ELF file");
@@ -1970,31 +1984,42 @@ async fn run_checksec_stage(ctx: &AppContext, options: &ScanOptions) -> Checksec
                 }
             }
         }
-        (native_libs, findings, skipped)
+
+        let (findings, suppressed) =
+            build_framework_aware_native_findings(&analyses, &frameworks, target_sdk, &[]);
+        let native_libs: Vec<NativeLibInfo> = analyses.into_iter().map(|a| a.lib_info).collect();
+        (native_libs, findings, suppressed, skipped)
     })
     .await;
 
     let ms = t0.elapsed().as_millis() as u64;
     match join_res {
-        Ok((native_libs, findings, skipped)) => {
+        Ok((native_libs, findings, suppressed, skipped)) => {
             let msg = if skipped > 0 {
                 format!(
-                    "analyzed {} ELF libraries ({skipped} skipped/invalid)",
-                    native_libs.len()
+                    "analyzed {} ELF libraries ({skipped} skipped/invalid, {} suppressed)",
+                    native_libs.len(),
+                    suppressed.len()
                 )
             } else {
-                format!("analyzed {} ELF libraries", native_libs.len())
+                format!(
+                    "analyzed {} ELF libraries ({} suppressed)",
+                    native_libs.len(),
+                    suppressed.len()
+                )
             };
             ChecksecStageResult {
                 health: ok_health(ID, msg, ms, false),
                 native_libs,
                 findings,
+                suppressed,
             }
         }
         Err(err) => ChecksecStageResult {
             health: degraded_health(ID, format!("checksec task failed: {err}"), None, ms),
             native_libs: Vec::new(),
             findings: Vec::new(),
+            suppressed: Vec::new(),
         },
     }
 }

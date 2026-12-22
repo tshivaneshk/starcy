@@ -60,6 +60,30 @@ pub struct SbomComponent {
     pub licenses: Vec<String>,
 }
 
+/// Role of a native shared library used for framework-aware hardening analysis (WP2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeLibRole {
+    /// Flutter Dart AOT snapshot wrapped in an ELF container (`libapp.so`).
+    FlutterAotSnapshot,
+    /// Flutter engine runtime (`libflutter.so`).
+    FlutterEngine,
+    /// Unity IL2CPP runtime or generated binary (`libil2cpp.so`, `libunity.so`).
+    UnityIl2Cpp,
+    /// React Native / Hermes runtime (`libhermes.so`, `libreactnativejni.so`).
+    HermesBytecodeHost,
+    /// Known third-party native SDK library.
+    ThirdPartySdk {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<String>,
+    },
+    /// First-party app JNI native library.
+    FirstPartyJni,
+    /// Role could not be determined.
+    Unknown,
+}
+
 /// ELF/native shared library metadata from `goblin` or LIEF.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeLibInfo {
@@ -84,6 +108,15 @@ pub struct NativeLibInfo {
     /// Optional binary hardening assessment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksec: Option<ChecksecResult>,
+    /// Framework-aware role resolved for this native library (WP2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<NativeLibRole>,
+    /// Whether all `PT_LOAD` segments have `p_align >= 0x4000` (64-bit ABIs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size_16k_aligned: Option<bool>,
+    /// Whether the uncompressed `.so` entry inside the APK zip is 16 KB aligned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_aligned_16k: Option<bool>,
 }
 
 /// Binary hardening flags produced by pure-Rust `checksec` (`goblin`).

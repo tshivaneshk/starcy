@@ -1,0 +1,7 @@
+# Bundled Flutter engine release baseline for outdated-engine checks (WP2).
+# Compared only against extracted engine version strings; flags are never reported
+# on libflutter.so itself.
+
+[engine]
+min_supported = "3.24.0"
+note = "Flutter engines older than 3.24.0 lack recent Dart/BoringSSL and 16 KB page-size fixes."

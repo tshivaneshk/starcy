@@ -1,0 +1,37 @@
+# Starcy v0.2 data-driven analysis, severity, and suppression policy.
+# Every suppression carries an explicit reason and applies_to scope.
+# Suppressed items are recorded in Report.suppressed (never silently deleted).
+
+[suppression]
+default_enabled = true
+
+[native]
+third_party_max_severity = "low"
+page_size_16k_target_sdk_medium = 35
+
+[native.severity]
+no_nx = "high"
+no_pie = "medium"
+no_relro = "low"
+no_canary = "medium"
+textrel = "medium"
+rpath = "low"
+page_size_16k = "medium"
+
+# Known third-party native SDK shared libraries mapped to display names.
+[native.third_party_libs]
+"libsqlcipher.so" = "SQLCipher"
+"libdatastore_shared_counter.so" = "AndroidX DataStore"
+"libandroidx.graphics.path.so" = "AndroidX Graphics Path"
+"libc++_shared.so" = "Android NDK libc++"
+"libfbjni.so" = "Meta fbjni"
+"libyoga.so" = "Meta Yoga"
+"libimagepipeline.so" = "Fresco"
+"libconscrypt_jni.so" = "Conscrypt"
+"libcronet" = "Chromium Cronet"
+"libsqlite3" = "SQLite"
+"librealm-jni.so" = "Realm"
+"libmmkv.so" = "MMKV"
+"libcrashlytics" = "Firebase Crashlytics"
+"libhermestooling.so" = "Hermes Tooling"
+"libjsc.so" = "JavaScriptCore"

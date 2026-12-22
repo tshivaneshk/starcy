@@ -13,8 +13,9 @@ pub mod rules_engine;
 pub mod yara_scan;
 
 pub use checksec::{
-    analyze_elf_bytes, analyze_elf_file, compute_checksec, extract_embedded_versions, ElfAnalysis,
-    EmbeddedLibVersion, CHECKSEC_TOOL_NAME,
+    analyze_elf_bytes, analyze_elf_file, build_framework_aware_native_findings,
+    check_apk_so_zip_alignment_16k, compute_checksec, extract_embedded_versions,
+    resolve_native_lib_role, ElfAnalysis, EmbeddedLibVersion, CHECKSEC_TOOL_NAME, PAGE_SIZE_16K,
 };
 pub use dex_meta::{
     compute_unused_permissions, descriptor_to_dotted, is_dex_magic, parse_dex_bytes, parse_dex_dir,

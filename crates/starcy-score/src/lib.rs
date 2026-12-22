@@ -102,6 +102,7 @@ mod tests {
             signing: SigningInfo::default(),
             packers: Vec::new(),
             findings: Vec::new(),
+            suppressed: Vec::new(),
             stage_health: Vec::new(),
             native_libs: Vec::new(),
             sbom: Vec::new(),
@@ -295,6 +296,9 @@ mod tests {
                 rpath: false,
                 textrel: false,
             }),
+            role: None,
+            page_size_16k_aligned: None,
+            zip_aligned_16k: None,
         }];
         report.findings = vec![
             make_finding(

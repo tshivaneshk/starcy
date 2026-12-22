@@ -12,9 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use starcy_model::{
-    compute_finding_id, AppContext, Category, ChecksecResult, Confidence, Evidence, Finding,
-    NativeLibInfo, RawOutput, Reachability, Remediation, Requirement, Severity, StageHealth,
-    StageStatus, Standards, Workdir,
+    AppContext, ChecksecResult, Finding, NativeLibInfo, RawOutput, Requirement, StageHealth,
+    StageStatus, Workdir,
 };
 use tokio::sync::Semaphore;
 use tracing::warn;
@@ -240,118 +239,17 @@ pub fn lief_to_native_lib_info(meta: &LiefMetadata) -> Option<NativeLibInfo> {
         needed: meta.libraries.clone(),
         soname: None,
         checksec: Some(checksec),
+        role: None,
+        page_size_16k_aligned: None,
+        zip_aligned_16k: None,
     })
 }
 
 /// Normalizes ELF hardening gaps from [`LiefResult`] into canonical [`Finding`] records.
-pub fn normalize_lief(result: &LiefResult, tool_id: &str) -> Vec<Finding> {
-    let LiefResult::Ok(meta) = result else {
-        return Vec::new();
-    };
-    if meta.format != "ELF" {
-        return Vec::new();
-    }
-
-    let mut findings = Vec::new();
-    let flags = &meta.security_flags;
-
-    if flags.nx == Some(false) {
-        findings.push(native_flag_finding(
-            "lief.elf.nx-disabled",
-            &meta.path,
-            "Native library missing NX (non-executable stack)",
-            Severity::High,
-            "Enable NX stack protection by removing `-z execstack` linker flags.",
-            "CWE-119",
-            tool_id,
-        ));
-    }
-    if flags.pie == Some(false) {
-        findings.push(native_flag_finding(
-            "lief.elf.no-pie",
-            &meta.path,
-            "Native library built without PIE/PIC",
-            Severity::Medium,
-            "Compile with `-fPIE`/`-fPIC` and link with `-pie`.",
-            "CWE-693",
-            tool_id,
-        ));
-    }
-    if flags.relro.as_deref() == Some("none") {
-        findings.push(native_flag_finding(
-            "lief.elf.no-relro",
-            &meta.path,
-            "Native library missing RELRO hardening",
-            Severity::Low,
-            "Link with `-Wl,-z,relro,-z,now` for full RELRO protection.",
-            "CWE-693",
-            tool_id,
-        ));
-    }
-    if flags.canary == Some(false) {
-        findings.push(native_flag_finding(
-            "lief.elf.no-canary",
-            &meta.path,
-            "Native library missing stack canary protection",
-            Severity::Low,
-            "Compile native code with `-fstack-protector-strong`.",
-            "CWE-121",
-            tool_id,
-        ));
-    }
-
-    findings
-}
-
-fn native_flag_finding(
-    rule_id: &str,
-    path: &str,
-    summary: &str,
-    severity: Severity,
-    remediation: &str,
-    cwe: &str,
-    tool_id: &str,
-) -> Finding {
-    let norm_path = path.replace('\\', "/");
-    let id = compute_finding_id(rule_id, &norm_path, None, rule_id);
-    Finding {
-        id,
-        rule_id: rule_id.to_string(),
-        title: format!("{summary} ({norm_path})"),
-        category: Category::Native,
-        severity,
-        confidence: Confidence::High,
-        summary: summary.to_string(),
-        impact: "Reduced binary exploit mitigation makes memory corruption bugs easier to exploit."
-            .into(),
-        evidence: vec![Evidence {
-            file: norm_path,
-            line_range: None,
-            snippet: summary.to_string(),
-            tool: tool_id.to_string(),
-            jadx_link: None,
-            symbol: Some(rule_id.to_string()),
-        }],
-        remediation: Remediation {
-            summary: remediation.to_string(),
-            severity_justification: "Missing ELF hardening flag reported by LIEF.".into(),
-            code_fix: None,
-            effort: "low".into(),
-            references: Vec::new(),
-        },
-        standards: Standards {
-            masvs: vec!["MASVS-RESILIENCE-3".into()],
-            mastg: Vec::new(),
-            cwe: vec![cwe.to_string()],
-            cvss_score: None,
-            cvss_vector: None,
-        },
-        cves: Vec::new(),
-        reachability: Reachability::default(),
-        sources: vec![tool_id.to_string()],
-        tags: vec!["native".into(), "lief".into()],
-        occurrences: Vec::new(),
-    }
+/// LIEF provides ELF/DEX/OAT metadata only; `checksec` is the single source of truth
+/// for ELF hardening verdicts (WP2). Always returns an empty findings list.
+pub fn normalize_lief(_result: &LiefResult, _tool_id: &str) -> Vec<Finding> {
+    Vec::new()
 }
 
 /// Stage 3 adapter invoking `python sidecars/python/lief_worker.py`.
@@ -533,8 +431,10 @@ mod tests {
         }
 
         let findings = normalize_lief(&parsed, "lief");
-        assert_eq!(findings.len(), 3); // nx, relro, canary
-        assert!(findings.iter().all(|f| f.category == Category::Native));
+        assert!(
+            findings.is_empty(),
+            "LIEF is metadata-only; checksec owns ELF hardening verdicts"
+        );
         Ok(())
     }
 

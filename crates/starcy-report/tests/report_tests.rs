@@ -265,6 +265,9 @@ fn sample_report(reversed: bool) -> Report {
             rpath: false,
             textrel: false,
         }),
+        role: None,
+        page_size_16k_aligned: None,
+        zip_aligned_16k: None,
     }];
 
     if reversed {

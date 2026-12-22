@@ -1,16 +1,18 @@
 //! Pure-Rust ELF binary hardening (`checksec`) and metadata analysis via `goblin`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use goblin::elf::dynamic::{DF_1_NOW, DF_BIND_NOW, DF_TEXTREL, DT_BIND_NOW, DT_TEXTREL};
 use goblin::elf::header::{EM_386, EM_AARCH64, EM_ARM, EM_MIPS, EM_RISCV, EM_X86_64, ET_DYN};
-use goblin::elf::program_header::{PF_X, PT_GNU_RELRO, PT_GNU_STACK};
+use goblin::elf::program_header::{PF_X, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD};
 use goblin::elf::Elf;
 use serde::{Deserialize, Serialize};
 use starcy_model::{
-    compute_finding_id, Category, ChecksecResult, Confidence, Evidence, Finding, NativeLibInfo,
-    Reachability, Remediation, Severity, Standards,
+    compute_finding_id, Category, ChecksecResult, Confidence, Evidence, Finding, FrameworkKind,
+    NativeLibInfo, NativeLibRole, Reachability, Remediation, SbomComponent, Severity, Standards,
+    SuppressedFinding,
 };
 
 use crate::error::NativeError;
@@ -70,6 +72,7 @@ pub fn analyze_elf_bytes(
     let soname = elf.soname.map(str::to_string);
 
     let checksec = compute_checksec(&elf);
+    let page_size_16k_aligned = check_elf_page_size_16k(&elf);
     let has_debug_info = elf.section_headers.iter().any(|sh| {
         elf.shdr_strtab
             .get_at(sh.sh_name)
@@ -90,6 +93,9 @@ pub fn analyze_elf_bytes(
         needed,
         soname,
         checksec: Some(checksec.clone()),
+        role: None,
+        page_size_16k_aligned,
+        zip_aligned_16k: None,
     };
 
     let analysis = ElfAnalysis {
@@ -103,6 +109,423 @@ pub fn analyze_elf_bytes(
 
     let findings = build_checksec_findings(&analysis);
     Ok((analysis, findings))
+}
+
+/// Required ELF `PT_LOAD` / zip alignment for Android 15+ 16 KB page-size devices.
+pub const PAGE_SIZE_16K: u64 = 0x4000;
+
+const DEFAULT_POLICY_TOML: &str = include_str!("../../../rules/starcy/policy.toml");
+const DEFAULT_FLUTTER_VERSIONS_TOML: &str =
+    include_str!("../../../rules/flutter_engine_versions.toml");
+
+#[derive(Debug, Default, Deserialize)]
+struct PolicyDoc {
+    #[serde(default)]
+    native: NativePolicy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativePolicy {
+    #[serde(default)]
+    third_party_libs: BTreeMap<String, String>,
+    #[serde(default)]
+    page_size_16k_target_sdk_medium: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FlutterVersionsDoc {
+    #[serde(default)]
+    engine: FlutterEnginePolicy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FlutterEnginePolicy {
+    #[serde(default)]
+    min_supported: String,
+    #[serde(default)]
+    note: String,
+}
+
+fn load_native_policy() -> &'static NativePolicy {
+    static POLICY: OnceLock<NativePolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        toml::from_str::<PolicyDoc>(DEFAULT_POLICY_TOML)
+            .map(|d| d.native)
+            .unwrap_or_default()
+    })
+}
+
+fn load_flutter_engine_policy() -> &'static FlutterEnginePolicy {
+    static POLICY: OnceLock<FlutterEnginePolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        toml::from_str::<FlutterVersionsDoc>(DEFAULT_FLUTTER_VERSIONS_TOML)
+            .map(|d| d.engine)
+            .unwrap_or_default()
+    })
+}
+
+fn check_elf_page_size_16k(elf: &Elf<'_>) -> Option<bool> {
+    if !matches!(elf.header.e_machine, EM_AARCH64 | EM_X86_64) {
+        return None;
+    }
+    let mut saw_load = false;
+    let mut all_aligned = true;
+    for ph in &elf.program_headers {
+        if ph.p_type == PT_LOAD {
+            saw_load = true;
+            if ph.p_align < PAGE_SIZE_16K {
+                all_aligned = false;
+                break;
+            }
+        }
+    }
+    if saw_load {
+        Some(all_aligned)
+    } else {
+        None
+    }
+}
+
+/// Inspects an APK/ZIP archive to check whether uncompressed `.so` entries are
+/// 16 KB aligned (`data_start() % 16384 == 0`).
+pub fn check_apk_so_zip_alignment_16k(apk_path: &Path) -> BTreeMap<String, bool> {
+    let mut result = BTreeMap::new();
+    let Ok(file) = std::fs::File::open(apk_path) else {
+        return result;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return result;
+    };
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let name = entry.name().replace('\\', "/");
+        if !name.to_ascii_lowercase().ends_with(".so") {
+            continue;
+        }
+        if entry.compression() == zip::CompressionMethod::Stored {
+            let aligned = entry.data_start() % PAGE_SIZE_16K == 0;
+            result.insert(name, aligned);
+        }
+    }
+    result
+}
+
+/// Resolves the framework-aware [`NativeLibRole`] for a native library using
+/// detected frameworks, `rules/starcy/policy.toml`, and optional SBOM metadata.
+pub fn resolve_native_lib_role(
+    lib: &NativeLibInfo,
+    frameworks: &[FrameworkKind],
+    sbom: &[SbomComponent],
+) -> NativeLibRole {
+    let name_lower = lib.name.to_ascii_lowercase();
+    let has_flutter = frameworks.contains(&FrameworkKind::Flutter);
+    let has_unity = frameworks.contains(&FrameworkKind::UnityIl2Cpp)
+        || frameworks.contains(&FrameworkKind::UnityMono);
+    let has_rn = frameworks.contains(&FrameworkKind::ReactNativeHermes)
+        || frameworks.contains(&FrameworkKind::ReactNativeJsc);
+
+    if name_lower == "libflutter.so" {
+        return NativeLibRole::FlutterEngine;
+    }
+    if name_lower == "libapp.so" && (has_flutter || lib.needed.is_empty()) {
+        return NativeLibRole::FlutterAotSnapshot;
+    }
+    if has_unity && (name_lower == "libil2cpp.so" || name_lower == "libunity.so") {
+        return NativeLibRole::UnityIl2Cpp;
+    }
+    if has_rn
+        && (name_lower == "libhermes.so"
+            || name_lower == "libhermes_executor.so"
+            || name_lower == "libreactnativejni.so")
+    {
+        return NativeLibRole::HermesBytecodeHost;
+    }
+
+    let policy = load_native_policy();
+    if let Some((_, sdk_name)) = policy.third_party_libs.iter().find(|(pattern, _)| {
+        let pat_lower = pattern.to_ascii_lowercase();
+        name_lower == pat_lower || name_lower.starts_with(&pat_lower)
+    }) {
+        let sdk_lower = sdk_name.to_ascii_lowercase();
+        let version = sbom
+            .iter()
+            .find(|c| {
+                let cn = c.name.to_ascii_lowercase();
+                cn.contains(&sdk_lower) || sdk_lower.contains(&cn)
+            })
+            .and_then(|c| c.version.clone());
+        return NativeLibRole::ThirdPartySdk {
+            name: sdk_name.clone(),
+            version,
+        };
+    }
+
+    NativeLibRole::FirstPartyJni
+}
+
+fn parse_semver_tuple(ver: &str) -> Option<(u32, u32, u32)> {
+    let clean = ver.trim().trim_start_matches('v');
+    let mut parts = clean.split(['.', '-', '+']);
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Evaluates native ELF analyses with framework-aware role rules, suppresses
+/// irrelevant engine/AOT noise with explicit reasons, caps third-party SDK
+/// severity at `Low`, groups first-party findings across ABIs, and flags
+/// 16 KB page-size alignment failures.
+pub fn build_framework_aware_native_findings(
+    analyses: &[ElfAnalysis],
+    frameworks: &[FrameworkKind],
+    target_sdk: Option<u32>,
+    sbom: &[SbomComponent],
+) -> (Vec<Finding>, Vec<SuppressedFinding>) {
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut suppressed: Vec<SuppressedFinding> = Vec::new();
+    let mut emitted_flutter_aot_info = false;
+    let mut emitted_flutter_engine_check = false;
+
+    // Group hardening/16k findings by (rule_id, lib_name) so multi-ABI duplicates collapse into 1.
+    type GroupedNative = BTreeMap<(String, String), (Vec<Finding>, Vec<String>, NativeLibRole)>;
+    let mut grouped: GroupedNative = BTreeMap::new();
+
+    let policy = load_native_policy();
+    let page_size_medium_sdk = policy.page_size_16k_target_sdk_medium.unwrap_or(35);
+    let page_size_sev = if target_sdk.unwrap_or(page_size_medium_sdk) >= page_size_medium_sdk {
+        Severity::Medium
+    } else {
+        Severity::Low
+    };
+
+    for analysis in analyses {
+        let role = analysis
+            .lib_info
+            .role
+            .clone()
+            .unwrap_or_else(|| resolve_native_lib_role(&analysis.lib_info, frameworks, sbom));
+
+        let raw_findings = build_checksec_findings(analysis);
+        let file = &analysis.lib_info.path;
+        let lib_name = &analysis.lib_info.name;
+        let abi = &analysis.lib_info.abi;
+
+        match &role {
+            NativeLibRole::FlutterAotSnapshot => {
+                for f in raw_findings {
+                    suppressed.push(SuppressedFinding {
+                        rule_id: f.rule_id,
+                        title: f.title,
+                        original_severity: f.severity,
+                        reason: "Dart AOT snapshot in ELF wrapper — C/C++ hardening flags N/A"
+                            .to_string(),
+                        applies_to: "native.hardening".to_string(),
+                        location: Some(file.clone()),
+                        source: Some(CHECKSEC_TOOL_NAME.to_string()),
+                    });
+                }
+                if !emitted_flutter_aot_info {
+                    emitted_flutter_aot_info = true;
+                    let mut f = make_finding(
+                        "native.flutter_aot_snapshot",
+                        "Dart AOT snapshot (libapp.so) — hardening N/A; see Dart-level checks"
+                            .to_string(),
+                        Severity::Info,
+                        Confidence::Confirmed,
+                        "libapp.so is a Dart AOT snapshot packaged inside an ELF wrapper with no standard libc code; native RELRO/PIE/canary/FORTIFY verdicts are not applicable.".to_string(),
+                        "Informational only. Security review should focus on Dart-level logic and network controls.",
+                        file,
+                        "Flutter Dart AOT snapshot detected".to_string(),
+                        "flutter_aot_snapshot",
+                        "Perform Dart-level static/dynamic review (e.g., Blutter or Frida SSL_CTX hooks) rather than C/C++ compiler flag hardening.",
+                        "low",
+                        &["MASVS-RESILIENCE-1"],
+                        &[],
+                    );
+                    f.tags.push("flutter".to_string());
+                    findings.push(f);
+                }
+            }
+            NativeLibRole::FlutterEngine => {
+                for f in raw_findings {
+                    suppressed.push(SuppressedFinding {
+                        rule_id: f.rule_id,
+                        title: f.title,
+                        original_severity: f.severity,
+                        reason: "Flutter engine runtime binary — compiler flags and POSIX imports are expected".to_string(),
+                        applies_to: "native.hardening".to_string(),
+                        location: Some(file.clone()),
+                        source: Some(CHECKSEC_TOOL_NAME.to_string()),
+                    });
+                }
+                if !emitted_flutter_engine_check {
+                    let engine_policy = load_flutter_engine_policy();
+                    if let Some(min_ver) = parse_semver_tuple(&engine_policy.min_supported) {
+                        for emb in &analysis.embedded_versions {
+                            if emb.library.eq_ignore_ascii_case("flutter") {
+                                if let Some(found_ver) = parse_semver_tuple(&emb.version) {
+                                    if found_ver < min_ver {
+                                        emitted_flutter_engine_check = true;
+                                        findings.push(make_finding(
+                                            "native.flutter_engine_outdated",
+                                            format!(
+                                                "Outdated Flutter engine version {} (min supported {})",
+                                                emb.version, engine_policy.min_supported
+                                            ),
+                                            Severity::Low,
+                                            Confidence::Medium,
+                                            format!(
+                                                "Detected Flutter engine {} in {file}, older than baseline {}.",
+                                                emb.version, engine_policy.min_supported
+                                            ),
+                                            &engine_policy.note,
+                                            file,
+                                            emb.raw_match.clone(),
+                                            "flutter_engine_version",
+                                            "Upgrade Flutter SDK and rebuild the APK.",
+                                            "medium",
+                                            &["MASVS-PLATFORM-1"],
+                                            &[],
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            NativeLibRole::UnityIl2Cpp | NativeLibRole::HermesBytecodeHost => {
+                for f in raw_findings {
+                    suppressed.push(SuppressedFinding {
+                        rule_id: f.rule_id,
+                        title: f.title,
+                        original_severity: f.severity,
+                        reason: "Framework runtime engine binary".to_string(),
+                        applies_to: "native.hardening".to_string(),
+                        location: Some(file.clone()),
+                        source: Some(CHECKSEC_TOOL_NAME.to_string()),
+                    });
+                }
+            }
+            NativeLibRole::ThirdPartySdk { .. }
+            | NativeLibRole::FirstPartyJni
+            | NativeLibRole::Unknown => {
+                for f in raw_findings {
+                    let key = (f.rule_id.clone(), lib_name.clone());
+                    let entry = grouped
+                        .entry(key)
+                        .or_insert_with(|| (Vec::new(), Vec::new(), role.clone()));
+                    entry.0.push(f);
+                    if !entry.1.contains(abi) {
+                        entry.1.push(abi.clone());
+                    }
+                }
+
+                let elf_unaligned = analysis.lib_info.page_size_16k_aligned == Some(false);
+                let zip_unaligned = analysis.lib_info.zip_aligned_16k == Some(false);
+                if elf_unaligned || zip_unaligned {
+                    let reason = match (elf_unaligned, zip_unaligned) {
+                        (true, true) => {
+                            "PT_LOAD p_align < 0x4000 and APK zip entry not 16 KB aligned"
+                        }
+                        (true, false) => "PT_LOAD p_align < 0x4000",
+                        (false, true) => "APK uncompressed .so entry not 16 KB aligned",
+                        (false, false) => "",
+                    };
+                    let f = make_finding(
+                        "native.page_size_16k",
+                        format!("Not 16 KB page-size aligned: {lib_name}"),
+                        page_size_sev,
+                        Confidence::Confirmed,
+                        format!("{file} failed Android 15+ 16 KB page-size alignment ({reason})."),
+                        "Google Play requires 64-bit native libraries in apps targeting Android 15 (API 35+) to support 16 KB memory page sizes.",
+                        file,
+                        reason.to_string(),
+                        "page_size_16k",
+                        "Rebuild with Android NDK r28+ (or pass `-Wl,-z,max-page-size=16384`) and ensure AGP 8.5.1+ zip-aligns `.so` files.",
+                        "medium",
+                        &["MASVS-PLATFORM-1"],
+                        &[],
+                    );
+                    let key = (f.rule_id.clone(), lib_name.clone());
+                    let entry = grouped
+                        .entry(key)
+                        .or_insert_with(|| (Vec::new(), Vec::new(), role.clone()));
+                    entry.0.push(f);
+                    if !entry.1.contains(abi) {
+                        entry.1.push(abi.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    for ((rule_id, lib_name), (mut items, mut abis, role)) in grouped {
+        abis.sort();
+        let abi_list = abis.join(", ");
+        let mut primary = items.remove(0);
+        primary.id = compute_finding_id(&rule_id, &lib_name, None, &rule_id);
+        primary.title = match &role {
+            NativeLibRole::ThirdPartySdk { name, version } => {
+                let ver_suffix = version
+                    .as_deref()
+                    .map(|v| format!(" {v}"))
+                    .unwrap_or_default();
+                let base = primary
+                    .title
+                    .split(" (")
+                    .next()
+                    .unwrap_or(&primary.title)
+                    .to_string();
+                if abis.len() > 1 {
+                    format!("{base} [{name}{ver_suffix}] ({abi_list})")
+                } else {
+                    format!("{base} [{name}{ver_suffix}]")
+                }
+            }
+            _ => {
+                let base = primary
+                    .title
+                    .split(" (")
+                    .next()
+                    .unwrap_or(&primary.title)
+                    .to_string();
+                if abis.len() > 1 {
+                    format!("{base} ({abi_list})")
+                } else {
+                    primary.title.clone()
+                }
+            }
+        };
+
+        if let NativeLibRole::ThirdPartySdk { name, .. } = &role {
+            if primary.severity > Severity::Low {
+                primary.severity = Severity::Low;
+            }
+            primary.remediation.summary = format!(
+                "Report upstream to {name} maintainers or upgrade the SDK to a hardened release."
+            );
+            primary.tags.push("third_party_sdk".to_string());
+        }
+
+        for extra in items {
+            for ev in extra.evidence {
+                primary.occurrences.push(ev);
+            }
+        }
+        findings.push(primary);
+    }
+
+    (findings, suppressed)
 }
 
 /// Maximum ELF file size read into memory by [`analyze_elf_file`] (64 MiB).
@@ -952,5 +1375,126 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn flutter_aot_and_engine_suppress_hardening_noise_wp2() {
+        let app_bytes = build_synthetic_elf(false, b"");
+        let (mut app_analysis, _) =
+            analyze_elf_bytes(&app_bytes, "lib/arm64-v8a/libapp.so").expect("valid elf");
+        app_analysis.lib_info.needed.clear();
+
+        let (engine_analysis, _) =
+            analyze_elf_bytes(&app_bytes, "lib/arm64-v8a/libflutter.so").expect("valid elf");
+
+        let (findings, suppressed) = build_framework_aware_native_findings(
+            &[app_analysis, engine_analysis],
+            &[FrameworkKind::Flutter],
+            Some(34),
+            &[],
+        );
+
+        assert_eq!(
+            findings.len(),
+            1,
+            "only 1 Info finding expected: {findings:?}"
+        );
+        assert_eq!(findings[0].rule_id, "native.flutter_aot_snapshot");
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(!suppressed.is_empty());
+        assert!(suppressed
+            .iter()
+            .all(|s| s.applies_to == "native.hardening" && !s.reason.is_empty()));
+    }
+
+    #[test]
+    fn java_jni_groups_missing_canary_across_abis_wp2() {
+        let bytes = build_synthetic_elf(false, b"");
+        let (mut a64, _) =
+            analyze_elf_bytes(&bytes, "lib/arm64-v8a/libcrypto_jni.so").expect("valid elf");
+        let (mut v7a, _) =
+            analyze_elf_bytes(&bytes, "lib/armeabi-v7a/libcrypto_jni.so").expect("valid elf");
+        a64.lib_info.abi = "arm64-v8a".to_string();
+        v7a.lib_info.abi = "armeabi-v7a".to_string();
+        a64.lib_info.page_size_16k_aligned = Some(true);
+        v7a.lib_info.page_size_16k_aligned = None;
+
+        let (findings, _suppressed) = build_framework_aware_native_findings(
+            &[a64, v7a],
+            &[FrameworkKind::JavaKotlin],
+            Some(34),
+            &[],
+        );
+        let canary: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| f.rule_id == "native.no_canary")
+            .collect();
+        assert_eq!(canary.len(), 1, "must group across ABIs");
+        assert!(canary[0].title.contains("arm64-v8a"));
+        assert!(canary[0].title.contains("armeabi-v7a"));
+        assert_eq!(canary[0].occurrences.len(), 1);
+    }
+
+    #[test]
+    fn third_party_sdk_caps_severity_at_low_wp2() {
+        let bytes = build_synthetic_elf(false, b"");
+        let (mut analysis, _) =
+            analyze_elf_bytes(&bytes, "lib/arm64-v8a/libdatastore_shared_counter.so")
+                .expect("valid elf");
+        analysis.lib_info.page_size_16k_aligned = Some(true);
+
+        let (findings, _) = build_framework_aware_native_findings(
+            &[analysis],
+            &[FrameworkKind::Flutter],
+            Some(34),
+            &[],
+        );
+        assert!(!findings.is_empty());
+        assert!(findings.iter().all(|f| f.severity <= Severity::Low));
+        assert!(findings
+            .iter()
+            .any(|f| f.title.contains("AndroidX DataStore")));
+        assert!(findings
+            .iter()
+            .all(|f| f.remediation.summary.contains("Report upstream")));
+    }
+
+    #[test]
+    fn page_size_16k_alignment_check_wp2() {
+        // build_synthetic_elf sets PT_LOAD p_align = 16 (< 0x4000) -> unaligned.
+        let unaligned = build_synthetic_elf(true, b"");
+        let (a_bad, _) =
+            analyze_elf_bytes(&unaligned, "lib/arm64-v8a/libcustom.so").expect("valid elf");
+        assert_eq!(a_bad.lib_info.page_size_16k_aligned, Some(false));
+
+        let (findings_bad, _) = build_framework_aware_native_findings(
+            &[a_bad],
+            &[FrameworkKind::JavaKotlin],
+            Some(35),
+            &[],
+        );
+        let ps: Vec<&Finding> = findings_bad
+            .iter()
+            .filter(|f| f.rule_id == "native.page_size_16k")
+            .collect();
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].severity, Severity::Medium);
+
+        // Patch PT_LOAD (index 0) p_align at offset EHDR_SIZE(64) + 48 = 112 to 0x4000.
+        let mut aligned = build_synthetic_elf(true, b"");
+        aligned[112..120].copy_from_slice(&PAGE_SIZE_16K.to_le_bytes());
+        let (a_ok, _) =
+            analyze_elf_bytes(&aligned, "lib/arm64-v8a/libcustom.so").expect("valid elf");
+        assert_eq!(a_ok.lib_info.page_size_16k_aligned, Some(true));
+
+        let (findings_ok, _) = build_framework_aware_native_findings(
+            &[a_ok],
+            &[FrameworkKind::JavaKotlin],
+            Some(35),
+            &[],
+        );
+        assert!(findings_ok
+            .iter()
+            .all(|f| f.rule_id != "native.page_size_16k"));
     }
 }

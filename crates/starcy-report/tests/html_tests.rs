@@ -190,6 +190,9 @@ fn sample_report() -> Result<Report, &'static str> {
                 rpath: false,
                 textrel: false,
             }),
+            role: None,
+            page_size_16k_aligned: None,
+            zip_aligned_16k: None,
         }],
         sbom: vec![SbomComponent {
             name: "okhttp".to_string(),

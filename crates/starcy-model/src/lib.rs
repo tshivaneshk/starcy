@@ -11,7 +11,8 @@ pub mod report;
 
 pub use analysis::{
     BehaviorChain, CallEdge, CallGraphIndex, CallGraphMeta, ChecksecResult, NativeLibInfo,
-    NetworkEndpoint, SbomComponent, SecretFinding, StageHealth, StageStatus, TaintPath,
+    NativeLibRole, NetworkEndpoint, SbomComponent, SecretFinding, StageHealth, StageStatus,
+    TaintPath,
 };
 pub use component::{
     AppMetadata, CertInfo, Component, ComponentKind, DeepLink, ExportedComponent, FrameworkKind,
