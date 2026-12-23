@@ -1292,10 +1292,57 @@ fn build_manifest_findings(
         if !comp.exported {
             continue;
         }
-        let has_guard = comp.permission.is_some()
-            || (comp.kind == ComponentKind::Provider
-                && (comp.read_permission.is_some() || comp.write_permission.is_some()));
-        if has_guard || is_launcher_only_activity(comp) {
+        if is_launcher_only_activity(comp) {
+            continue;
+        }
+        let kind_label = match comp.kind {
+            ComponentKind::Activity => "activity",
+            ComponentKind::ActivityAlias => "activity-alias",
+            ComponentKind::Service => "service",
+            ComponentKind::Receiver => "receiver",
+            ComponentKind::Provider => "provider",
+        };
+        let guard_perm = comp.permission.as_deref().or_else(|| {
+            if comp.kind == ComponentKind::Provider {
+                comp.read_permission
+                    .as_deref()
+                    .or(comp.write_permission.as_deref())
+            } else {
+                None
+            }
+        });
+        if let Some(perm_name) = guard_perm {
+            let weak_level = perm_defs
+                .iter()
+                .find(|(name, _, _)| name == perm_name)
+                .map(|(_, level, _)| level.as_str())
+                .filter(|level| {
+                    let ll = level.to_ascii_lowercase();
+                    ll == "normal" || ll == "dangerous"
+                });
+            if let Some(level) = weak_level {
+                let ev = manifest_evidence(
+                    pending.line,
+                    format!(
+                        r#"<{kind_label} android:name="{}" android:permission="{perm_name}" /> (protectionLevel={level})"#,
+                        comp.name
+                    ),
+                    Some(comp.name.clone()),
+                );
+                findings.push(simple_manifest_finding(
+                    "manifest.exported_component_weak_permission",
+                    format!(
+                        "Exported {kind_label} '{}' guarded only by '{level}' permission '{perm_name}'",
+                        comp.name
+                    ),
+                    Category::Components,
+                    Severity::Low,
+                    ev,
+                    "Use a `signature`-level protectionLevel permission or set `android:exported=\"false\"`.",
+                    "CWE-926",
+                    "MASVS-PLATFORM-1",
+                ));
+            }
             continue;
         }
 

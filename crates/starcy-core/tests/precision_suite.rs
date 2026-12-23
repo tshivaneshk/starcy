@@ -271,15 +271,13 @@ fn moglog_origin_attribution_separates_engine_and_unknown_wp3() {
             .any(|f| matches!(f.origin, starcy_model::Origin::Engine { .. })),
         "expected Flutter engine findings to be attributed as Engine"
     );
-    for f in &report.findings {
-        if f.origin == starcy_model::Origin::Unknown {
-            assert!(
-                f.severity <= Severity::Low,
-                "unknown-origin finding {} must be capped at Low",
-                f.rule_id
-            );
-        }
-    }
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.origin == starcy_model::Origin::Unknown),
+        "expected unattributable findings to remain Origin::Unknown without capping severity"
+    );
 }
 
 #[test]

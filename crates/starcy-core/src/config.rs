@@ -43,8 +43,22 @@ pub struct StarcyConfig {
     /// Optional path to the local SQLite vulnerability intelligence cache.
     /// Defaults to `~/.starcy/intel.db`.
     pub intel_db_path: Option<PathBuf>,
+    /// Optional user-overridable suppression ledger entries (`[[suppressions]]`).
+    pub suppressions: Vec<SuppressionEntry>,
     /// Hard safety limits for Stage 0 archive extraction.
     pub intake: IntakeConfig,
+}
+
+/// User-overridable suppression entry configured in `starcy.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressionEntry {
+    /// Rule ID (exact match) to suppress.
+    pub rule_id: String,
+    /// Optional relative file path substring to narrow the suppression.
+    #[serde(default)]
+    pub location: Option<String>,
+    /// Required human-readable justification logged in `Report.suppressed`.
+    pub reason: String,
 }
 
 impl Default for StarcyConfig {
@@ -64,6 +78,7 @@ impl Default for StarcyConfig {
             semgrep_rules_dir: None,
             sidecars_dir: None,
             intel_db_path: None,
+            suppressions: Vec::new(),
             intake: IntakeConfig::default(),
         }
     }

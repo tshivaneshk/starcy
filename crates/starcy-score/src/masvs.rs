@@ -49,6 +49,7 @@ fn status_from_findings(findings: &[&Finding]) -> Option<MasvsStatus> {
     }
     let has_fail = findings.iter().any(|f| {
         !is_manual_verification_item(f)
+            && f.confidence >= starcy_model::Confidence::Medium
             && matches!(
                 f.severity,
                 Severity::Critical | Severity::High | Severity::Medium
@@ -57,9 +58,15 @@ fn status_from_findings(findings: &[&Finding]) -> Option<MasvsStatus> {
     if has_fail {
         return Some(MasvsStatus::Fail);
     }
-    let has_warn = findings
-        .iter()
-        .any(|f| f.severity == Severity::Low || is_manual_verification_item(f));
+    let has_warn = findings.iter().any(|f| {
+        f.severity == Severity::Low
+            || is_manual_verification_item(f)
+            || (f.confidence == starcy_model::Confidence::Low
+                && matches!(
+                    f.severity,
+                    Severity::Critical | Severity::High | Severity::Medium
+                ))
+    });
     if has_warn {
         return Some(MasvsStatus::Warning);
     }
@@ -766,5 +773,30 @@ mod tests {
             .find(|c| c.control_id == "MASVS-NETWORK-1")
             .expect("MASVS-NETWORK-1 present");
         assert_eq!(net1_pass.status, MasvsStatus::Pass);
+    }
+
+    #[test]
+    fn low_confidence_finding_alone_never_fails_masvs() {
+        let f = Finding {
+            id: "lc1".to_string(),
+            rule_id: "crypto.weak_hint".to_string(),
+            title: "Low-confidence crypto hint".to_string(),
+            category: Category::Crypto,
+            severity: Severity::High,
+            confidence: Confidence::Low,
+            summary: String::new(),
+            impact: String::new(),
+            evidence: Vec::new(),
+            remediation: Remediation::default(),
+            standards: Standards::default(),
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec!["heuristic".to_string()],
+            tags: Vec::new(),
+            occurrences: Vec::new(),
+            origin: Origin::FirstParty,
+            origin_reason: String::new(),
+        };
+        assert_eq!(status_from_findings(&[&f]), Some(MasvsStatus::Warning));
     }
 }

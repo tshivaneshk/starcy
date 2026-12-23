@@ -244,24 +244,26 @@ pub fn discover_tool(
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cursor = exe.parent();
-        while let Some(dir) = cursor {
-            let bundled_tools_dir = dir.join("tools");
-            if bundled_tools_dir != config.tools_dir && bundled_tools_dir.is_dir() {
-                for tool_dir in local_tools_dirs(&bundled_tools_dir, tool_id) {
-                    if let Some(path) = find_in_dir(&tool_dir, executables) {
-                        return Some(DiscoveredTool {
-                            path,
-                            source: DiscoverySource::LocalTools,
-                        });
+    if config.include_path_env {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cursor = exe.parent();
+            while let Some(dir) = cursor {
+                let bundled_tools_dir = dir.join("tools");
+                if bundled_tools_dir != config.tools_dir && bundled_tools_dir.is_dir() {
+                    for tool_dir in local_tools_dirs(&bundled_tools_dir, tool_id) {
+                        if let Some(path) = find_in_dir(&tool_dir, executables) {
+                            return Some(DiscoveredTool {
+                                path,
+                                source: DiscoverySource::LocalTools,
+                            });
+                        }
                     }
                 }
+                if dir.join("rules").is_dir() {
+                    break;
+                }
+                cursor = dir.parent();
             }
-            if dir.join("rules").is_dir() {
-                break;
-            }
-            cursor = dir.parent();
         }
     }
 

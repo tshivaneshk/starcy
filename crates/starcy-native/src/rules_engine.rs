@@ -753,9 +753,18 @@ fn scan_with_single_rule(
             }
         }
 
+        // SQL injection: require a non-literal expression concatenated into the query.
+        if rule.def.id == "android-content-provider-sqli" && !sqli_has_external_concat(span_text) {
+            continue;
+        }
+
         if !seen_lines.insert(start_line) {
             continue;
         }
+
+        // Weak random / weak hash: raise severity only when security context is nearby.
+        let effective_severity =
+            adjust_severity_for_context(&rule.def.id, rule.def.severity, content, start_line);
 
         let line_range = LineRange::new(start_line, end_line);
         let snippet = truncate_snippet(span_text.trim());
@@ -809,7 +818,7 @@ fn scan_with_single_rule(
             rule_id: rule.def.id.clone(),
             title: format!("{} ({symbol}:{start_line})", rule.def.title),
             category: rule.def.category,
-            severity: rule.def.severity,
+            severity: effective_severity,
             confidence: rule.def.confidence,
             summary,
             impact,
@@ -825,7 +834,7 @@ fn scan_with_single_rule(
                 summary: remediation_summary,
                 severity_justification: format!(
                     "{:?} severity rule match from {STARCY_RULES_TOOL_NAME}.",
-                    rule.def.severity
+                    effective_severity
                 ),
                 code_fix,
                 effort: rule.def.effort.clone(),
@@ -849,6 +858,80 @@ fn scan_with_single_rule(
     }
 
     findings
+}
+
+fn sqli_has_external_concat(span_text: &str) -> bool {
+    // Reject pure literal concatenation like: rawQuery("SELECT * FROM " + "users", null)
+    // Require an identifier/variable/call after `+` before the next comma/paren.
+    let mut after_plus = false;
+    for part in span_text.split('+').skip(1) {
+        let trimmed = part.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next() {
+            if first == '"' || first == '\'' {
+                continue;
+            }
+            if first.is_ascii_alphabetic() || first == '_' || first == '(' {
+                after_plus = true;
+                break;
+            }
+        }
+    }
+    after_plus
+}
+
+fn adjust_severity_for_context(
+    rule_id: &str,
+    default_severity: Severity,
+    content: &str,
+    start_line: u32,
+) -> Severity {
+    if rule_id != "android-insecure-random" && rule_id != "android-weak-crypto-hash" {
+        return default_severity;
+    }
+    let idx = start_line.saturating_sub(1) as usize;
+    let lo = idx.saturating_sub(3);
+    let hi = idx.saturating_add(4);
+    let window: String = content
+        .lines()
+        .skip(lo)
+        .take(hi.saturating_sub(lo))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let has_security_ctx = [
+        "auth",
+        "token",
+        "key",
+        "password",
+        "passwd",
+        "secret",
+        "crypto",
+        "cipher",
+        "session",
+        "nonce",
+        "salt",
+        "otp",
+        "sign",
+        "hmac",
+        "cert",
+        "encrypt",
+        "decrypt",
+        "credential",
+    ]
+    .iter()
+    .any(|kw| window.contains(kw));
+    if has_security_ctx {
+        if rule_id == "android-insecure-random" {
+            Severity::High
+        } else {
+            Severity::Medium
+        }
+    } else {
+        Severity::Low
+    }
 }
 
 fn expand_to_full_lines(content: &str, match_start: usize, match_end: usize) -> (u32, u32, &str) {
@@ -1124,18 +1207,18 @@ public class SafeActivity {
         let report = test_rules_fixtures(&rules_dir).expect("run android rule fixtures");
         let failures: Vec<&FixtureResult> = report.results.iter().filter(|r| !r.passed).collect();
         assert_eq!(
-            report.total_rules, 24,
-            "expected 24 rules from android_rules.yaml"
+            report.total_rules, 26,
+            "expected 26 rules from android_rules.yaml"
         );
         assert_eq!(
-            report.total_fixtures, 48,
-            "expected 48 fixtures from fixtures/fixtures.yaml"
+            report.total_fixtures, 52,
+            "expected 52 fixtures from fixtures/fixtures.yaml"
         );
         assert!(
             failures.is_empty(),
             "expected all fixtures to pass, got failures: {failures:#?}"
         );
-        assert_eq!(report.passed, 48);
+        assert_eq!(report.passed, 52);
         assert_eq!(report.failed, 0);
     }
 }

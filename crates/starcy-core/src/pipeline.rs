@@ -1342,7 +1342,12 @@ fn sanitize_workdir_name(raw: &str) -> String {
     }
 }
 
-fn sanitize_single_path(raw: &str, workdir_norm: &str, extracted_norm: &str, input_norm: &str) -> String {
+fn sanitize_single_path(
+    raw: &str,
+    workdir_norm: &str,
+    extracted_norm: &str,
+    input_norm: &str,
+) -> String {
     let mut s = raw.replace('\\', "/");
     // Prefer stripping `workdir` first so paths remain `jadx/...`, `apktool/...`, `extracted/...`.
     if !workdir_norm.is_empty() {
@@ -3101,7 +3106,10 @@ async fn run_semgrep_stage(
         return SemgrepStageResult {
             health: degraded_health(
                 ID,
-                format!("semgrep rules directory not found: {}", semgrep_rules_dir.display()),
+                format!(
+                    "semgrep rules directory not found: {}",
+                    semgrep_rules_dir.display()
+                ),
                 Some("verify rules/semgrep exists".to_string()),
                 0,
             ),
@@ -3840,7 +3848,8 @@ async fn run_blutter_stage(
     let mut abs_ctx = ctx.clone();
     abs_ctx.input_path = absolutize_path(&ctx.input_path);
     abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
-    let adapter = adapter.with_binary(binary)
+    let adapter = adapter
+        .with_binary(binary)
         // The first run for a Dart version downloads and compiles it.
         .with_timeout(timeout.max(std::time::Duration::from_secs(1800)));
     let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);

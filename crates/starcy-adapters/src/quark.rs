@@ -215,10 +215,7 @@ fn classify_from_apis(api_calls: &[String]) -> &'static str {
             .any(|api| needles.iter().any(|n| api.contains(n)))
     };
 
-    if has_any(&[
-        "ljava/lang/runtime;->exec",
-        "ljava/lang/processbuilder;",
-    ]) {
+    if has_any(&["ljava/lang/runtime;->exec", "ljava/lang/processbuilder;"]) {
         "Shell exec"
     } else if has_any(&[
         "ldalvik/system/dexclassloader;",
@@ -227,9 +224,7 @@ fn classify_from_apis(api_calls: &[String]) -> &'static str {
         "ljava/lang/classloader;->loadclass",
     ]) {
         "Dynamic code loading"
-    } else if has_any(&[
-        "landroid/media/projection/mediaprojection",
-    ]) {
+    } else if has_any(&["landroid/media/projection/mediaprojection"]) {
         "Screen capture"
     } else if has_any(&["landroid/nfc/tech/isodep", "landroid/nfc/nfcadapter"]) {
         "NFC / Card communication"
@@ -252,10 +247,7 @@ fn classify_from_apis(api_calls: &[String]) -> &'static str {
         "landroid/media/audiorecord;",
     ]) {
         "Camera / Audio"
-    } else if has_any(&[
-        "ljavax/crypto/cipher;",
-        "ljava/security/keystore;",
-    ]) {
+    } else if has_any(&["ljavax/crypto/cipher;", "ljava/security/keystore;"]) {
         "Crypto / Keystore"
     } else if has_any(&[
         "ljava/net/httpurlconnection;",
@@ -263,7 +255,10 @@ fn classify_from_apis(api_calls: &[String]) -> &'static str {
         "lokhttp3/okhttpclient;",
     ]) {
         "Network / Exfiltration"
-    } else if has_any(&["ljava/io/file;", "landroid/os/environment;->getexternalstorage"]) {
+    } else if has_any(&[
+        "ljava/io/file;",
+        "landroid/os/environment;->getexternalstorage",
+    ]) {
         "File / Storage"
     } else {
         "Other behavior"

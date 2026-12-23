@@ -10,7 +10,7 @@
       "cves": [],
       "evidence": [
         {
-          "file": "sources\\com\\example\\app\\WebActivity.java",
+          "file": "sources/com/example/app/WebActivity.java",
           "line_range": {
             "end": 90,
             "start": 88

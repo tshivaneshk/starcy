@@ -46,6 +46,7 @@ pub fn render_cyclonedx(report: &Report) -> Result<String, ReportError> {
         app_hashes.push(json!({ "alg": "MD5", "content": report.hashes.md5 }));
     }
 
+    let safe_input = crate::json_out::sanitize_relative_path(&report.input_file);
     let app_name = report
         .metadata
         .app_name
@@ -53,7 +54,7 @@ pub fn render_cyclonedx(report: &Report) -> Result<String, ReportError> {
         .filter(|s| !s.is_empty())
         .or(Some(report.metadata.package_name.as_str()))
         .filter(|s| !s.is_empty())
-        .unwrap_or(&report.input_file);
+        .unwrap_or(&safe_input);
 
     let mut app_component = json!({
         "type": "application",
@@ -196,7 +197,10 @@ fn build_component(comp: &SbomComponent) -> Value {
         props.push(json!({ "name": "starcy:ecosystem", "value": eco }));
     }
     if let Some(loc) = &comp.location {
-        props.push(json!({ "name": "starcy:location", "value": loc }));
+        props.push(json!({
+            "name": "starcy:location",
+            "value": crate::json_out::sanitize_relative_path(loc),
+        }));
     }
     if !props.is_empty() {
         obj.insert("properties".to_string(), json!(props));

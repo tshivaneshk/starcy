@@ -54,7 +54,7 @@ struct SecretRule {
 fn secret_rules() -> &'static [SecretRule] {
     static RULES: OnceLock<Vec<SecretRule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let specs: [(&str, &str, &str, usize); 8] = [
+        let specs: [(&str, &str, &str, usize); 10] = [
             (
                 "aws-access-key-id",
                 "AWS Access Key ID",
@@ -69,7 +69,7 @@ fn secret_rules() -> &'static [SecretRule] {
             ),
             (
                 "google-api-key",
-                "Google API Key",
+                "Google API Key (verify restrictions)",
                 r"\b(AIza[0-9A-Za-z\-_]{35})\b",
                 1,
             ),
@@ -88,7 +88,13 @@ fn secret_rules() -> &'static [SecretRule] {
             (
                 "jwt-token",
                 "Hardcoded JSON Web Token (JWT)",
-                r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b",
+                r"\b(eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,})\b",
+                1,
+            ),
+            (
+                "basic-auth-header",
+                "Hardcoded HTTP Basic Authentication Header",
+                r#"(?i)\bAuthorization\s*[:=]\s*['"]?Basic\s+([A-Za-z0-9+/=]{8,})"#,
                 1,
             ),
             (
@@ -101,6 +107,12 @@ fn secret_rules() -> &'static [SecretRule] {
                 "hardcoded-credential",
                 "Hardcoded Credential Assignment",
                 r#"(?i)(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*["']([^"'\s]{8,})["']"#,
+                1,
+            ),
+            (
+                "generic-high-entropy-key",
+                "High-Entropy Secret Key Candidate",
+                r#"(?i)(?:api[_-]?key|auth[_-]?token|access[_-]?token|client[_-]?token|bearer[_-]?token|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|secret)\s*[:=]\s*["']([^"'\s]{16,})["']"#,
                 1,
             ),
         ];
@@ -485,12 +497,12 @@ pub fn scan_native_so_bytes(
                     continue;
                 };
                 let raw_value = m.as_str();
-                if rule.rule_id == "hardcoded-credential" {
-                    let full = caps.get(0).map(|x| x.as_str()).unwrap_or("");
-                    let key = extract_assignment_key(full);
-                    if is_placeholder_assignment(key, raw_value) {
-                        continue;
-                    }
+                if !validate_secret_candidate(
+                    rule.rule_id,
+                    caps.get(0).map(|x| x.as_str()).unwrap_or(""),
+                    raw_value,
+                ) {
+                    continue;
                 }
                 let masked = mask_secret(raw_value);
                 let dedup_key = (rule.rule_id, masked.clone());
@@ -506,6 +518,29 @@ pub fn scan_native_so_bytes(
                     source: source.to_string(),
                     entropy_x100: Some(shannon_entropy_x100(raw_value)),
                 });
+            }
+        }
+
+        if let Some(re) = ip_regex() {
+            for caps in re.captures_iter(s) {
+                if let Some(m) = caps.get(1) {
+                    let candidate = m.as_str();
+                    if let Some(scope) = classify_ip_literal(candidate, s) {
+                        let desc = format!("Hardcoded IPv4 address ({scope})");
+                        let rid = rule_id_static(scope);
+                        if seen_secrets.insert((rid, candidate.to_string())) {
+                            secrets.push(SecretFinding {
+                                rule_id: rid.to_string(),
+                                description: desc,
+                                redacted_match: candidate.to_string(),
+                                file: path.to_string(),
+                                line: None,
+                                source: source.to_string(),
+                                entropy_x100: None,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -561,11 +596,7 @@ pub fn is_placeholder_assignment(key: &str, value: &str) -> bool {
 }
 
 fn extract_assignment_key(full_match: &str) -> &str {
-    let before_sep = full_match
-        .split([':', '='])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let before_sep = full_match.split([':', '=']).next().unwrap_or("").trim();
     before_sep
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
         .next_back()
@@ -590,14 +621,23 @@ pub fn scan_text(content: &str, relative_file: &str, source: &str) -> NativeScan
                     continue;
                 };
                 let raw_value = m.as_str();
-                if rule.rule_id == "hardcoded-credential" {
-                    let full = caps.get(0).map(|x| x.as_str()).unwrap_or("");
-                    let key = extract_assignment_key(full);
-                    if is_placeholder_assignment(key, raw_value) {
-                        continue;
-                    }
+                if !validate_secret_candidate(
+                    rule.rule_id,
+                    caps.get(0).map(|x| x.as_str()).unwrap_or(""),
+                    raw_value,
+                ) {
+                    continue;
                 }
                 let masked = mask_secret(raw_value);
+                if rule.rule_id == "generic-high-entropy-key"
+                    && secrets.iter().any(|s: &SecretFinding| {
+                        s.file == relative_file
+                            && s.line == Some(line_no)
+                            && s.redacted_match == masked
+                    })
+                {
+                    continue;
+                }
                 let dedup_key = (rule.rule_id, relative_file, line_no, masked.clone());
                 if !seen_secrets.insert(dedup_key) {
                     continue;
@@ -611,6 +651,30 @@ pub fn scan_text(content: &str, relative_file: &str, source: &str) -> NativeScan
                     source: source.to_string(),
                     entropy_x100: Some(shannon_entropy_x100(raw_value)),
                 });
+            }
+        }
+
+        if let Some(re) = ip_regex() {
+            for caps in re.captures_iter(line) {
+                if let Some(m) = caps.get(1) {
+                    let candidate = m.as_str();
+                    if let Some(scope) = classify_ip_literal(candidate, line) {
+                        let desc = format!("Hardcoded IPv4 address ({scope})");
+                        let rid = rule_id_static(scope);
+                        if seen_secrets.insert((rid, relative_file, line_no, candidate.to_string()))
+                        {
+                            secrets.push(SecretFinding {
+                                rule_id: rid.to_string(),
+                                description: desc,
+                                redacted_match: candidate.to_string(),
+                                file: relative_file.to_string(),
+                                line: Some(line_no),
+                                source: source.to_string(),
+                                entropy_x100: None,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -797,24 +861,75 @@ pub fn normalize_native_secrets(result: &NativeScanResult) -> Vec<Finding> {
 pub fn secret_to_finding(secret: &SecretFinding, tool_id: &str) -> Finding {
     let rule_id = format!("android.secrets.{}", sanitize_rule_id(&secret.rule_id));
     let line_range = secret.line.map(LineRange::single);
+    let is_public_client_key = secret.rule_id == "google-api-key";
+    let is_ip = secret.rule_id.starts_with("hardcoded-ip-");
     let severity = severity_for_secret(&secret.rule_id, &secret.description);
     let id = compute_finding_id(&rule_id, &secret.file, line_range, &secret.redacted_match);
+
+    let (title, summary, impact, rem_summary, rem_just, mut tags) = if is_public_client_key {
+        (
+            format!("Verify restrictions for {} in {}", secret.description, secret.file),
+            format!(
+                "Detected public client API key `{}` in `{}` (masked: `{}`). Verify API restrictions in cloud console rather than treating as a leaked private secret.",
+                secret.description, secret.file, secret.redacted_match
+            ),
+            "Public client keys embedded in APKs are expected by some SDKs (e.g., Firebase/Maps), but unrestricted keys can incur quota abuse or unauthorized API calls.".into(),
+            "Verify the key is restricted to this app's package name, SHA-1 signing certificate, and minimum required APIs in the provider console.".into(),
+            "Public client key — manual restriction verification required.".into(),
+            vec!["secrets".into(), "manual_verify".into(), secret.rule_id.clone()],
+        )
+    } else if is_ip {
+        let scope = secret
+            .rule_id
+            .strip_prefix("hardcoded-ip-")
+            .unwrap_or("unknown");
+        (
+            format!("Hardcoded {scope} IP address in {}", secret.file),
+            format!(
+                "Detected hardcoded {scope} IP address `{}` in `{}`.",
+                secret.redacted_match, secret.file
+            ),
+            "Hardcoded IP addresses complicate certificate validation, environment separation, and key rotation.".into(),
+            "Use DNS hostnames with TLS instead of hardcoded IP addresses, and ensure loopback/private endpoints are removed from release builds.".into(),
+            "Hardcoded IP literal classified by network scope (loopback/private/public).".into(),
+            vec!["network".into(), "ip".into(), scope.to_string()],
+        )
+    } else {
+        (
+            format!(
+                "Hardcoded secret ({}) in {}",
+                secret.description, secret.file
+            ),
+            format!(
+                "Detected potential {} in `{}` (masked preview: `{}`).",
+                secret.description, secret.file, secret.redacted_match
+            ),
+            "Hardcoded credentials or API keys embedded in client binaries can be extracted by anyone with access to the APK and abused against backend services.".into(),
+            "Remove the hardcoded secret from the APK, rotate the exposed credential immediately, and fetch short-lived tokens from a trusted backend or store user secrets in Android Keystore.".into(),
+            "Client-side secrets are effectively public once distributed inside an APK.".into(),
+            vec!["secrets".into(), secret.rule_id.clone()],
+        )
+    };
+    tags.sort();
+    tags.dedup();
 
     Finding {
         id,
         rule_id,
-        title: format!(
-            "Hardcoded secret ({}) in {}",
-            secret.description, secret.file
-        ),
-        category: Category::Secrets,
+        title,
+        category: if is_ip {
+            Category::Network
+        } else {
+            Category::Secrets
+        },
         severity,
-        confidence: Confidence::High,
-        summary: format!(
-            "Detected potential {} in `{}` (masked preview: `{}`).",
-            secret.description, secret.file, secret.redacted_match
-        ),
-        impact: "Hardcoded credentials or API keys embedded in client binaries can be extracted by anyone with access to the APK and abused against backend services.".into(),
+        confidence: if is_ip {
+            Confidence::Medium
+        } else {
+            Confidence::High
+        },
+        summary,
+        impact,
         evidence: vec![Evidence {
             file: secret.file.clone(),
             line_range,
@@ -824,14 +939,18 @@ pub fn secret_to_finding(secret: &SecretFinding, tool_id: &str) -> Finding {
             symbol: Some(secret.rule_id.clone()),
         }],
         remediation: Remediation {
-            summary: "Remove the hardcoded secret from the APK, rotate the exposed credential immediately, and fetch short-lived tokens from a trusted backend or store user secrets in Android Keystore.".into(),
-            severity_justification: "Client-side secrets are effectively public once distributed inside an APK.".into(),
+            summary: rem_summary,
+            severity_justification: rem_just,
             code_fix: None,
             effort: "medium".into(),
             references: Vec::new(),
         },
         standards: Standards {
-            masvs: vec!["MASVS-STORAGE-1".into()],
+            masvs: vec![if is_ip {
+                "MASVS-NETWORK-1".into()
+            } else {
+                "MASVS-STORAGE-1".into()
+            }],
             mastg: Vec::new(),
             cwe: vec!["CWE-798".into()],
             cvss_score: None,
@@ -840,7 +959,7 @@ pub fn secret_to_finding(secret: &SecretFinding, tool_id: &str) -> Finding {
         cves: Vec::new(),
         reachability: Reachability::default(),
         sources: vec![tool_id.into()],
-        tags: vec!["secrets".into(), secret.rule_id.clone()],
+        tags,
         occurrences: Vec::new(),
         origin: Default::default(),
         origin_reason: String::new(),
@@ -917,12 +1036,22 @@ fn sanitize_rule_id(raw: &str) -> String {
 }
 
 fn severity_for_secret(rule_id: &str, description: &str) -> Severity {
+    if rule_id == "google-api-key" {
+        return Severity::Info;
+    }
+    if rule_id == "hardcoded-ip-loopback" || rule_id == "hardcoded-ip-private" {
+        return Severity::Low;
+    }
+    if rule_id == "hardcoded-ip-public" {
+        return Severity::Info;
+    }
     let combined = format!("{rule_id} {description}").to_ascii_lowercase();
     if combined.contains("private")
         || combined.contains("aws")
         || combined.contains("stripe")
         || combined.contains("github")
         || combined.contains("slack")
+        || combined.contains("basic auth")
         || combined.contains("password")
         || combined.contains("secret_key")
         || combined.contains("client_secret")
@@ -930,6 +1059,196 @@ fn severity_for_secret(rule_id: &str, description: &str) -> Severity {
         Severity::High
     } else {
         Severity::Medium
+    }
+}
+
+fn rule_id_static(scope: &str) -> &'static str {
+    match scope {
+        "loopback" => "hardcoded-ip-loopback",
+        "private" => "hardcoded-ip-private",
+        _ => "hardcoded-ip-public",
+    }
+}
+
+fn ip_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:["']|://)(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?:["'/])"#).ok()
+    })
+    .as_ref()
+}
+
+/// Decodes standard Base64 or Base64URL (with or without padding).
+fn decode_base64_flexible(input: &str, url_safe: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' if !url_safe => 62,
+            b'/' if !url_safe => 63,
+            b'-' if url_safe => 62,
+            b'_' if url_safe => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Validates a JWT candidate: exactly 3 Base64URL parts and JSON header containing `"alg"`.
+pub fn is_valid_jwt(token: &str) -> bool {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let Some(header_bytes) = decode_base64_flexible(parts[0], true) else {
+        return false;
+    };
+    let Ok(header_json) = serde_json::from_slice::<serde_json::Value>(&header_bytes) else {
+        return false;
+    };
+    header_json
+        .as_object()
+        .and_then(|o| o.get("alg"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|alg| !alg.trim().is_empty())
+}
+
+/// Validates a Base64 Basic auth payload: decodes to printable `user:password`.
+pub fn is_valid_basic_auth(encoded: &str) -> bool {
+    let Some(decoded) = decode_base64_flexible(encoded.trim(), false) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = text.split_once(':') else {
+        return false;
+    };
+    !user.is_empty() && !pass.is_empty() && text.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+}
+
+/// Validates a generic high-entropy key candidate: requires entropy >= 3.50 bits/char
+/// and rejects identifiers, class/constant names, version strings, resource keys, and placeholders.
+pub fn is_valid_generic_key(key: &str, value: &str) -> bool {
+    if is_placeholder_assignment(key, value) {
+        return false;
+    }
+    let v = value.trim();
+    if v.len() < 16 {
+        return false;
+    }
+    let lower = v.to_ascii_lowercase();
+    for bad in [
+        "example",
+        "dummy",
+        "changeme",
+        "your_api_key",
+        "your-api-key",
+        "placeholder",
+        "sample",
+        "replace_me",
+        "xxxx",
+        "todo",
+        "insert_",
+        "put_your",
+        "enter_your",
+    ] {
+        if lower.contains(bad) {
+            return false;
+        }
+    }
+    // Reject Android resource keys and template expressions.
+    if v.starts_with('@')
+        || v.starts_with("res/")
+        || v.starts_with("R.")
+        || (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with("${") && v.ends_with('}'))
+    {
+        return false;
+    }
+    // Reject semver / dotted version strings.
+    if is_version_string(v) {
+        return false;
+    }
+    // Reject pure identifiers (e.g. ALL_CAPS_CONSTANT or snake_case_name without digits/symbols).
+    let has_digit = v.chars().any(|c| c.is_ascii_digit());
+    let has_lower = v.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = v.chars().any(|c| c.is_ascii_uppercase());
+    if !has_digit && !(has_lower && has_upper) {
+        return false;
+    }
+    shannon_entropy_x100(v) >= 350
+}
+
+fn is_version_string(value: &str) -> bool {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^v?\d+(?:\.\d+){1,4}(?:[-+][A-Za-z0-9._-]+)?$").ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(value))
+}
+
+/// Parses an IPv4 literal, excludes version contexts, and labels it `loopback`, `private`, or `public`.
+pub fn classify_ip_literal(candidate: &str, line: &str) -> Option<&'static str> {
+    let addr: std::net::IpAddr = candidate.parse().ok()?;
+    let lower_line = line.to_ascii_lowercase();
+    for ver_hint in [
+        "version",
+        "ver=",
+        "sdk_ver",
+        "build_ver",
+        "release=",
+        "api_level",
+    ] {
+        if lower_line.contains(ver_hint) {
+            return None;
+        }
+    }
+    match addr {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_unspecified() {
+                Some("loopback")
+            } else if v4.is_private() || v4.is_link_local() {
+                Some("private")
+            } else {
+                Some("public")
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                Some("loopback")
+            } else {
+                Some("public")
+            }
+        }
+    }
+}
+
+fn validate_secret_candidate(rule_id: &str, full_match: &str, raw_value: &str) -> bool {
+    match rule_id {
+        "jwt-token" => is_valid_jwt(raw_value),
+        "basic-auth-header" => is_valid_basic_auth(raw_value),
+        "hardcoded-credential" => {
+            let key = extract_assignment_key(full_match);
+            !is_placeholder_assignment(key, raw_value)
+        }
+        "generic-high-entropy-key" => {
+            let key = extract_assignment_key(full_match);
+            is_valid_generic_key(key, raw_value)
+        }
+        _ => true,
     }
 }
 
@@ -1101,10 +1420,77 @@ public static final String DEBUG_SECRET = "DEBUG_SECRET";
 public static final String API_SECRET = "s3cr3t!LiveValue#2026";
 "#;
         let res = scan_text(code, "Test.java", "test");
-        assert_eq!(res.secrets.len(), 1, "expected only real-looking credential, got: {:?}", res.secrets);
+        assert_eq!(
+            res.secrets.len(),
+            1,
+            "expected only real-looking credential, got: {:?}",
+            res.secrets
+        );
         assert_eq!(res.secrets[0].rule_id, "hardcoded-credential");
-        assert!(is_placeholder_credential("androidx.credentials.BUNDLE_KEY_PASSWORD"));
+        assert!(is_placeholder_credential(
+            "androidx.credentials.BUNDLE_KEY_PASSWORD"
+        ));
         assert!(is_placeholder_assignment("DEBUG_SECRET", "DEBUG_SECRET"));
-        assert!(!is_placeholder_assignment("API_SECRET", "s3cr3t!LiveValue#2026"));
+        assert!(!is_placeholder_assignment(
+            "API_SECRET",
+            "s3cr3t!LiveValue#2026"
+        ));
+    }
+
+    #[test]
+    fn validates_jwt_basic_auth_generic_keys_ips_and_public_client_keys() {
+        // Valid JWT header {"alg":"HS256"} -> eyJhbGciOiJIUzI1NiJ9
+        let valid_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234";
+        // Invalid JWT (header has no "alg") {"typ":"JWT"} -> eyJ0eXAiOiJKV1QifQ
+        let invalid_jwt = "eyJ0eXAiOiJKV1QifQ.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234";
+        assert!(is_valid_jwt(valid_jwt));
+        assert!(!is_valid_jwt(invalid_jwt));
+
+        // Basic auth: base64("admin:s3cretPass") = "YWRtaW46czNjcmV0UGFzcw=="
+        assert!(is_valid_basic_auth("YWRtaW46czNjcmV0UGFzcw=="));
+        assert!(!is_valid_basic_auth("bm9jb2xvbmhlcmU=")); // "nocolonhere"
+
+        // Generic high-entropy keys
+        assert!(is_valid_generic_key("api_key", "A9fK2mP8qR4tV7xZ1bC5"));
+        assert!(!is_valid_generic_key("api_key", "1.2.3.4"));
+        assert!(!is_valid_generic_key("api_key", "YOUR_API_KEY_EXAMPLE_123"));
+        assert!(!is_valid_generic_key("api_key", "@string/my_api_key_value"));
+        assert!(!is_valid_generic_key(
+            "api_key",
+            "SIMPLE_CONSTANT_NAME_ONLY"
+        ));
+
+        // IP classification and version exclusion
+        assert_eq!(
+            classify_ip_literal("127.0.0.1", "url = \"http://127.0.0.1:8080\""),
+            Some("loopback")
+        );
+        assert_eq!(
+            classify_ip_literal("192.168.1.10", "host = \"192.168.1.10\""),
+            Some("private")
+        );
+        assert_eq!(
+            classify_ip_literal("8.8.8.8", "dns = \"8.8.8.8\""),
+            Some("public")
+        );
+        assert_eq!(
+            classify_ip_literal("1.2.3.4", "sdk_version = \"1.2.3.4\""),
+            None
+        );
+
+        // Google API key classified as Info / verify restrictions
+        let gkey = SecretFinding {
+            rule_id: "google-api-key".to_string(),
+            description: "Google API Key (verify restrictions)".to_string(),
+            redacted_match: "AIza****ab (len=39)".to_string(),
+            file: "res/values/strings.xml".to_string(),
+            line: Some(5),
+            source: "secrets_native".to_string(),
+            entropy_x100: Some(480),
+        };
+        let f = secret_to_finding(&gkey, "secrets_native");
+        assert_eq!(f.severity, Severity::Info);
+        assert!(f.title.to_ascii_lowercase().contains("verify restrictions"));
+        assert!(f.tags.iter().any(|t| t == "manual_verify"));
     }
 }

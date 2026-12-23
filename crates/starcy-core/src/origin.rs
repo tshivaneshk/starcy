@@ -277,25 +277,21 @@ fn looks_obfuscated(norm: &str) -> bool {
     })
 }
 
-/// Applies origin attribution and severity ceilings to all findings:
-/// - Quark findings with `Library` or `Engine` origin are capped at `Severity::Info`.
-/// - Findings with `Origin::Unknown` are capped at `Severity::Low`.
+/// Applies origin attribution to all findings:
+/// - `severity` reflects impact and is NOT capped solely because no package prefix matched.
+/// - `confidence` reflects evidence strength.
+/// - Quark findings with `Library` or `Engine` origin are capped at `Severity::Info` with a logged reason.
 pub fn apply_origin_attribution(findings: &mut [Finding], resolver: &OriginResolver) {
     for f in findings.iter_mut() {
         let (origin, reason) = resolver.resolve(f);
         let is_quark = f.rule_id.starts_with("quark.") || f.sources.iter().any(|s| s == "quark");
 
         let prev_sev = f.severity;
-        match &origin {
-            Origin::Library { .. } | Origin::Engine { .. } if is_quark => {
-                if f.severity > Severity::Info {
-                    f.severity = Severity::Info;
-                }
-            }
-            Origin::Unknown if f.severity > Severity::Low => {
-                f.severity = Severity::Low;
-            }
-            _ => {}
+        if is_quark
+            && matches!(origin, Origin::Library { .. } | Origin::Engine { .. })
+            && f.severity > Severity::Info
+        {
+            f.severity = Severity::Info;
         }
 
         if f.severity != prev_sev {
@@ -373,22 +369,14 @@ mod tests {
     }
 
     #[test]
-    fn severity_justification_stays_in_sync_when_capped() {
+    fn unknown_origin_does_not_cap_severity_just_for_missing_prefix() {
         let resolver = OriginResolver::new(Some("com.example.app"), &[], &[], &[]);
         let mut f = make_test_finding("checksec.no_canary", "p000a/b.java", None, Severity::Medium);
         f.remediation.severity_justification =
             "Medium binary hardening posture finding.".to_string();
         apply_origin_attribution(std::slice::from_mut(&mut f), &resolver);
-        assert_eq!(f.severity, Severity::Low);
-        assert!(
-            f.remediation.severity_justification.starts_with("Low "),
-            "expected justification to match capped severity Low, got: {}",
-            f.remediation.severity_justification
-        );
-        assert!(!f
-            .remediation
-            .severity_justification
-            .starts_with("Medium binary"));
+        assert_eq!(f.origin, Origin::Unknown);
+        assert_eq!(f.severity, Severity::Medium);
     }
 
     #[test]
@@ -465,7 +453,11 @@ mod tests {
         );
 
         assert_eq!(f_obf.origin, Origin::Unknown);
-        assert_eq!(f_obf.severity, Severity::Low, "unknown capped at Low");
+        assert_eq!(
+            f_obf.severity,
+            Severity::High,
+            "severity reflects impact; no cap for unknown origin"
+        );
         assert!(f_obf.origin_reason.contains("Obfuscated"));
     }
 }

@@ -582,7 +582,10 @@ async fn benchmark_suite_five_apks() -> Result<(), Box<dyn std::error::Error>> {
         };
         let apk_path = dir.join(name);
         if !apk_path.exists() {
-            println!("BENCH | {name} | SKIPPED (not present in {})", dir.display());
+            println!(
+                "BENCH | {name} | SKIPPED (not present in {})",
+                dir.display()
+            );
             continue;
         }
         let out_dir = temp.path().join(format!("out_{name}"));

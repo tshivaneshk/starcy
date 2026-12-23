@@ -89,8 +89,7 @@ fn sarif_level(severity: Severity) -> &'static str {
 }
 
 fn normalize_uri(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    normalized.trim_start_matches("./").to_string()
+    crate::json_out::sanitize_relative_path(path)
 }
 
 fn build_rule(finding: &Finding, rule_id: &str) -> Value {

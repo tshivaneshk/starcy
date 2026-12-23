@@ -233,14 +233,13 @@ pub fn parse_semgrep(json_output: &str) -> Result<Vec<SemgrepResult>, AdapterErr
             let fix = raw.extra.fix.filter(|f| !f.trim().is_empty());
 
             let raw_lines = raw.extra.lines.trim();
-            let snippet = if raw_lines.eq_ignore_ascii_case("requires login")
-                || raw_lines.is_empty()
-            {
-                read_source_lines(&raw.path, start_line, end_line)
-                    .unwrap_or_else(|| raw_lines.to_string())
-            } else {
-                raw_lines.to_string()
-            };
+            let snippet =
+                if raw_lines.eq_ignore_ascii_case("requires login") || raw_lines.is_empty() {
+                    read_source_lines(&raw.path, start_line, end_line)
+                        .unwrap_or_else(|| raw_lines.to_string())
+                } else {
+                    raw_lines.to_string()
+                };
 
             SemgrepResult {
                 rule_id: raw.check_id.trim().to_string(),
@@ -588,7 +587,10 @@ mod tests {
     fn replaces_requires_login_with_actual_file_lines() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let src = dir.path().join("Sample.java");
-        std::fs::write(&src, "class Sample {\n    String x = \"ok\";\n    MessageDigest.getInstance(\"MD5\");\n}\n")?;
+        std::fs::write(
+            &src,
+            "class Sample {\n    String x = \"ok\";\n    MessageDigest.getInstance(\"MD5\");\n}\n",
+        )?;
         let json = serde_json::json!({
             "results": [{
                 "check_id": "rules.semgrep.android-md5",

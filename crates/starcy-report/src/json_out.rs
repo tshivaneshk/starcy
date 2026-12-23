@@ -44,8 +44,34 @@ pub(crate) fn sort_json_keys(value: Value) -> Value {
     }
 }
 
-/// Sorts findings and nested collections deterministically in place.
+/// Converts absolute host paths (Windows drive, UNC, or POSIX root) into relative paths.
+pub(crate) fn sanitize_relative_path(path: &str) -> String {
+    let mut norm = path.trim().replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    let lower = norm.to_ascii_lowercase();
+    for marker in ["/sources/", "/lib/", "/res/", "/assets/", "/smali/"] {
+        if let Some(idx) = lower.find(marker) {
+            return norm[idx + 1..].to_string();
+        }
+    }
+    let is_windows_abs = norm.len() >= 3
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+        && norm.as_bytes()[2] == b'/';
+    if is_windows_abs || norm.starts_with('/') {
+        return norm.rsplit('/').next().unwrap_or(&norm).to_string();
+    }
+    norm
+}
+
+/// Sorts findings and nested collections deterministically in place and strips host paths.
 pub(crate) fn normalize_report(report: &mut Report) {
+    report.input_file = sanitize_relative_path(&report.input_file);
+    if report.work_dir.is_some() {
+        report.work_dir = None;
+    }
     report.metadata.abis.sort();
     report.metadata.abis.dedup();
     report.metadata.frameworks.sort();
@@ -94,6 +120,12 @@ pub(crate) fn normalize_report(report: &mut Report) {
     });
 
     for finding in &mut report.findings {
+        for ev in &mut finding.evidence {
+            ev.file = sanitize_relative_path(&ev.file);
+        }
+        for occ in &mut finding.occurrences {
+            occ.file = sanitize_relative_path(&occ.file);
+        }
         normalize_finding(finding);
     }
     report.findings.sort_by(compare_findings);
@@ -101,6 +133,7 @@ pub(crate) fn normalize_report(report: &mut Report) {
     report.stage_health.sort_by(|a, b| a.stage.cmp(&b.stage));
 
     for lib in &mut report.native_libs {
+        lib.path = sanitize_relative_path(&lib.path);
         lib.needed.sort();
     }
     report.native_libs.sort_by(|a, b| {
@@ -111,6 +144,9 @@ pub(crate) fn normalize_report(report: &mut Report) {
     });
 
     for comp in &mut report.sbom {
+        if let Some(loc) = &mut comp.location {
+            *loc = sanitize_relative_path(loc);
+        }
         normalize_sbom_component(comp);
     }
     report.sbom.sort_by(|a, b| {
@@ -120,6 +156,9 @@ pub(crate) fn normalize_report(report: &mut Report) {
             .then_with(|| a.purl.cmp(&b.purl))
     });
 
+    for ep in &mut report.endpoints {
+        ep.file = sanitize_relative_path(&ep.file);
+    }
     report.endpoints.sort_by(|a, b| {
         a.url
             .cmp(&b.url)
@@ -128,6 +167,9 @@ pub(crate) fn normalize_report(report: &mut Report) {
             .then_with(|| a.source.cmp(&b.source))
     });
 
+    for s in &mut report.secrets {
+        s.file = sanitize_relative_path(&s.file);
+    }
     report.secrets.sort_by(|a, b| {
         a.rule_id
             .cmp(&b.rule_id)

@@ -9,8 +9,8 @@ use tracing::{debug, warn};
 
 use crate::error::CoreError;
 
-/// Default maximum number of edges retained in `report.call_graph` and DOT exports.
-pub const DEFAULT_MAX_CALL_GRAPH_EDGES: usize = 500;
+/// Default maximum number of edges retained in `report.call_graph` (full graph in JSON; views filter it).
+pub const DEFAULT_MAX_CALL_GRAPH_EDGES: usize = 50_000;
 
 /// Truncation strategy identifier stored in [`CallGraphMeta::truncation_strategy`].
 pub const TRUNCATION_STRATEGY_SECURITY_PRIORITY: &str = "security_priority";
@@ -253,7 +253,57 @@ fn node_style(node: &str, app_prefix: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Renders a Graphviz DOT representation of `edges` with origin-aware shapes and colors.
+/// Classifies an edge as `direct`, `inferred` (reflection/listener/thread/coroutine/intent/JNI),
+/// or `unresolved` without inventing edges.
+pub fn classify_edge_kind(edge: &CallEdge) -> &'static str {
+    let callee_lc = edge.callee.to_ascii_lowercase();
+    if callee_lc.contains("unresolved") || callee_lc.is_empty() {
+        "unresolved"
+    } else if callee_lc.contains("class;->forname")
+        || callee_lc.contains("class.forname")
+        || callee_lc.contains("method;->invoke")
+        || callee_lc.contains("method.invoke")
+        || callee_lc.contains("dexclassloader")
+        || callee_lc.contains("pathclassloader")
+        || callee_lc.contains("listener")
+        || callee_lc.contains("runnable")
+        || callee_lc.contains("thread;->start")
+        || callee_lc.contains("coroutine")
+        || callee_lc.contains("continuation")
+        || callee_lc.contains("startactivity")
+        || callee_lc.contains("sendbroadcast")
+        || callee_lc.contains("startservice")
+        || callee_lc.contains("system;->loadlibrary")
+        || callee_lc.contains("jni")
+    {
+        "inferred"
+    } else {
+        "direct"
+    }
+}
+
+/// Formats a full Smali/Java descriptor as a concise `ShortClass.method()` label.
+pub fn short_node_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((cls, rest)) = trimmed.split_once("->") {
+        let short_cls = cls
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .rsplit('/')
+            .next()
+            .unwrap_or(cls);
+        let method = rest.split('(').next().unwrap_or(rest).trim();
+        return format!("{short_cls}.{method}()");
+    }
+    let before_paren = trimmed.split('(').next().unwrap_or(trimmed);
+    if let Some((cls, method)) = before_paren.rsplit_once('.') {
+        let short_cls = cls.rsplit('.').next().unwrap_or(cls);
+        return format!("{short_cls}.{method}()");
+    }
+    before_paren.to_string()
+}
+
+/// Renders a Graphviz DOT representation of `edges` with origin-aware shapes, colors, and edge kinds.
 pub fn render_call_graph_dot(edges: &[CallEdge], package_name: &str) -> String {
     let app_prefix = package_name.replace('.', "/").to_ascii_lowercase();
     let mut nodes = BTreeSet::new();
@@ -268,16 +318,25 @@ pub fn render_call_graph_dot(edges: &[CallEdge], package_name: &str) -> String {
 
     for node in nodes {
         let (shape, fill) = node_style(node, &app_prefix);
+        let label = escape_dot(&short_node_label(node));
         let escaped = escape_dot(node);
         out.push_str(&format!(
-            "  \"{escaped}\" [shape={shape}, fillcolor=\"{fill}\"];\n"
+            "  \"{escaped}\" [label=\"{label}\", shape={shape}, fillcolor=\"{fill}\", tooltip=\"{escaped}\"];\n"
         ));
     }
 
     for edge in edges {
         let caller = escape_dot(&edge.caller);
         let callee = escape_dot(&edge.callee);
-        out.push_str(&format!("  \"{caller}\" -> \"{callee}\";\n"));
+        let kind = classify_edge_kind(edge);
+        let style = match kind {
+            "inferred" => "dashed",
+            "unresolved" => "dotted",
+            _ => "solid",
+        };
+        out.push_str(&format!(
+            "  \"{caller}\" -> \"{callee}\" [label=\"{kind}\", style={style}];\n"
+        ));
     }
 
     out.push_str("}\n");
@@ -417,5 +476,27 @@ mod tests {
         assert!(dot.contains("shape=diamond"));
         assert!(dot.contains("shape=box"));
         assert!(dot.contains("->"));
+        assert!(dot.contains("Main.go()"));
+        assert!(dot.contains("Runtime.exec()"));
+    }
+
+    #[test]
+    fn short_node_label_and_edge_kind_classification() {
+        assert_eq!(
+            short_node_label("Lcom/example/app/MainActivity;->onCreate(Landroid/os/Bundle;)V"),
+            "MainActivity.onCreate()"
+        );
+        let direct = edge("Lcom/a/B;->foo()V", "Lcom/a/C;->bar()V");
+        let refl = edge(
+            "Lcom/a/B;->foo()V",
+            "Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+        );
+        let jni = edge(
+            "Lcom/a/B;->init()V",
+            "Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V",
+        );
+        assert_eq!(classify_edge_kind(&direct), "direct");
+        assert_eq!(classify_edge_kind(&refl), "inferred");
+        assert_eq!(classify_edge_kind(&jni), "inferred");
     }
 }

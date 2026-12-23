@@ -751,6 +751,7 @@ fn render_executive_summary(out: &mut String, report: &Report) {
             )
         }
     );
+    out.push_str("<p class=\"muted small\" style=\"margin-top:0.35rem;\">Formula: <code>100 &minus; sum(capped deductions for severity, reachability, KEV/EPSS, hardening gaps)</code>. <strong>A high score is not proof of safety.</strong></p>");
     out.push_str("<details class=\"breakdown-details\"><summary>Score breakdown</summary>");
     if report.score.deductions.is_empty() {
         out.push_str("<p class=\"muted small\">No deductions applied.</p>");
@@ -2313,7 +2314,13 @@ fn render_code_intel(out: &mut String, report: &Report) {
 
     out.push_str("<div class=\"card mt-2\"><h3 class=\"card-title\">Call Graph</h3>");
     out.push_str(
-        "<p class=\"small\">Artifacts: <a href=\"call_graph.svg\">call_graph.svg</a> &middot; <a href=\"call_graph.dot\">call_graph.dot</a></p>",
+        "<p class=\"muted small\"><strong>Note:</strong> A call path is not proof of data flow. No path = unknown (never safe). Full graph is stored in <code>report.json</code>; view caps at 40 visible nodes.</p>",
+    );
+    out.push_str(
+        "<p class=\"small\">Legend: <span class=\"mono\">[box / blue]</span> entry or first-party &middot; <span class=\"mono\">&lt;diamond / red&gt;</span> sink &middot; <span class=\"mono\">(ellipse / grey)</span> library/other &middot; solid = direct, dashed = inferred, dotted = unresolved</p>",
+    );
+    out.push_str(
+        "<p class=\"small\">Artifacts: <a href=\"call_graph.svg\">call_graph.svg</a> &middot; <a href=\"call_graph.dot\">call_graph.dot</a> &middot; <a href=\"report.json\">report.json</a></p>",
     );
     if let Some(meta) = &report.call_graph_meta {
         let _ = writeln!(
@@ -2360,23 +2367,78 @@ fn render_code_intel(out: &mut String, report: &Report) {
     if report.call_graph.is_empty() {
         out.push_str("<p class=\"muted\">No call graph edges extracted.</p>");
     } else {
+        const MAX_VISIBLE_NODES: usize = 40;
+        let mut all_nodes: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for edge in &report.call_graph {
+            all_nodes.insert(edge.caller.as_str());
+            all_nodes.insert(edge.callee.as_str());
+        }
+        let hidden_nodes = all_nodes.len().saturating_sub(MAX_VISIBLE_NODES);
         let shown = report.call_graph.len().min(200);
         let _ = writeln!(
             out,
-            "<p class=\"muted small\">Showing {shown} of {} edges.</p><div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Caller</th><th>Callee</th></tr></thead><tbody>",
-            report.call_graph.len()
+            "<p class=\"muted small\">Showing {shown} of {} edges &middot; {} total nodes ({} hidden over 40-node cap).</p><div class=\"table-wrap\"><table class=\"data-table\"><thead><tr><th>Caller (ShortClass.method)</th><th>Kind</th><th>Callee (ShortClass.method)</th></tr></thead><tbody>",
+            report.call_graph.len(),
+            all_nodes.len(),
+            hidden_nodes
         );
         for edge in report.call_graph.iter().take(200) {
+            let kind = html_edge_kind(&edge.callee);
             let _ = writeln!(
                 out,
-                "<tr><td class=\"mono small\">{}</td><td class=\"mono small\">{}</td></tr>",
+                "<tr><td class=\"mono small\" title=\"{}\">{}</td><td class=\"small\">{}</td><td class=\"mono small\" title=\"{}\">{}</td></tr>",
                 escape_html(&edge.caller),
-                escape_html(&edge.callee)
+                escape_html(&html_short_label(&edge.caller)),
+                kind,
+                escape_html(&edge.callee),
+                escape_html(&html_short_label(&edge.callee))
             );
         }
         out.push_str("</tbody></table></div>");
     }
     out.push_str("</div>\n</section>\n");
+}
+
+fn html_edge_kind(callee: &str) -> &'static str {
+    let lc = callee.to_ascii_lowercase();
+    if lc.contains("unresolved") || lc.is_empty() {
+        "unresolved"
+    } else if lc.contains("class;->forname")
+        || lc.contains("method;->invoke")
+        || lc.contains("dexclassloader")
+        || lc.contains("listener")
+        || lc.contains("runnable")
+        || lc.contains("coroutine")
+        || lc.contains("startactivity")
+        || lc.contains("sendbroadcast")
+        || lc.contains("startservice")
+        || lc.contains("loadlibrary")
+        || lc.contains("jni")
+    {
+        "inferred"
+    } else {
+        "direct"
+    }
+}
+
+fn html_short_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((cls, rest)) = trimmed.split_once("->") {
+        let short_cls = cls
+            .trim_start_matches('L')
+            .trim_end_matches(';')
+            .rsplit('/')
+            .next()
+            .unwrap_or(cls);
+        let method = rest.split('(').next().unwrap_or(rest).trim();
+        return format!("{short_cls}.{method}()");
+    }
+    let before_paren = trimmed.split('(').next().unwrap_or(trimmed);
+    if let Some((cls, method)) = before_paren.rsplit_once('.') {
+        let short_cls = cls.rsplit('.').next().unwrap_or(cls);
+        return format!("{short_cls}.{method}()");
+    }
+    before_paren.to_string()
 }
 
 fn render_masvs(out: &mut String, report: &Report) {
