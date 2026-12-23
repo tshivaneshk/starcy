@@ -562,31 +562,42 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
     statusEl.textContent = shown.length + ' / ' + allFiles.length + ' files';
   }}
 
-  function loadFile(file, btn) {{
+  function loadFile(file, btn, targetLine) {{
     listEl.querySelectorAll('button.active').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
+    if (btn) btn.classList.add('active');
     headerEl.textContent = 'Loading ' + file + '...';
     clear(viewEl);
     fetch('/api/source?path=' + encodeURIComponent(file), {{ headers }})
       .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
       .then(data => {{
-        headerEl.textContent = file;
+        headerEl.textContent = targetLine ? (file + ':' + targetLine) : file;
         const lines = (data.content || '').split(/\r?\n/);
+        let scrollEl = null;
         lines.forEach((line, idx) => {{
+          const lineNo = idx + 1;
           const row = document.createElement('div');
           row.className = 'line';
+          if (targetLine && lineNo === targetLine) {{
+            row.style.background = 'rgba(245,197,66,0.22)';
+            scrollEl = row;
+          }}
           const no = document.createElement('span');
           no.className = 'lno';
-          no.textContent = String(idx + 1);
+          no.textContent = String(lineNo);
           const code = document.createElement('span');
           code.textContent = line;
           row.appendChild(no);
           row.appendChild(code);
           viewEl.appendChild(row);
         }});
+        if (scrollEl) scrollEl.scrollIntoView({{ block: 'center' }});
       }})
       .catch(err => {{ headerEl.textContent = 'Could not load ' + file + ': ' + err.message; }});
   }}
+
+  const params = new URLSearchParams(window.location.search);
+  const initialFile = params.get('file');
+  const initialLine = parseInt(params.get('line') || '0', 10) || 0;
 
   filterEl.addEventListener('input', renderList);
   fetch('/api/tree', {{ headers }})
@@ -594,7 +605,11 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
     .then(data => {{
       allFiles = data.files || [];
       renderList();
-      if (!allFiles.length) {{
+      if (initialFile) {{
+        const match = allFiles.find(f => f === initialFile || f.endsWith(initialFile) || initialFile.endsWith(f));
+        const btn = match ? Array.from(listEl.querySelectorAll('button')).find(b => b.textContent === match) : null;
+        loadFile(match || initialFile, btn, initialLine);
+      }} else if (!allFiles.length) {{
         headerEl.textContent = data.message || 'Source was not kept (re-run with --keep-cache to browse decompiled files).';
       }}
     }})

@@ -192,7 +192,10 @@ fn build_embedded_data<'a>(
             } else {
                 ev.file.clone()
             };
-            let jadx_link = build_jadx_link(scan_id, &ev.file, ev.symbol.as_deref(), line_start);
+            let jadx_link = format!(
+                "/browse?file={}&line={line_start}",
+                percent_encode_query(&ev.file)
+            );
             snippets.insert(
                 key,
                 EmbeddedSnippet {
@@ -359,6 +362,19 @@ fn short_scan_id(sha256: &str) -> String {
     }
 }
 
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn build_jadx_link(scan_id: &str, file: &str, symbol: Option<&str>, line: u32) -> String {
     let class_ref = symbol
         .filter(|s| !s.trim().is_empty())
@@ -1195,7 +1211,7 @@ fn render_findings_explorer(out: &mut String, report: &Report, scan_id: &str) {
     out.push_str("</div>\n</div>\n</section>\n");
 }
 
-fn render_finding_card(out: &mut String, f: &Finding, scan_id: &str) {
+fn render_finding_card(out: &mut String, f: &Finding, _scan_id: &str) {
     let sev_slug = severity_slug(f.severity);
     let sev_lbl = severity_label(f.severity);
     let cat_lbl = category_label(f.category);
@@ -1313,16 +1329,19 @@ fn render_finding_card(out: &mut String, f: &Finding, scan_id: &str) {
             } else {
                 ev.file.clone()
             };
-            let jadx_url = build_jadx_link(scan_id, &ev.file, ev.symbol.as_deref(), line_start);
+            let view_url = format!(
+                "/browse?file={}&line={line_start}",
+                percent_encode_query(&ev.file)
+            );
             let snippet_key = format!("{}:{idx}", f.id);
             out.push_str("<div class=\"evidence-box\">\n<div class=\"evidence-head\">\n");
             let _ = writeln!(
                 out,
-                "<span class=\"mono small\">{}</span><div class=\"evidence-actions\"><button type=\"button\" class=\"btn-inline copy-btn\" data-copy=\"{}\">Copy path</button><button type=\"button\" class=\"btn-inline open-code-btn\" data-snippet-key=\"{}\">View code</button><a class=\"btn-inline\" href=\"{}\">Open in JADX</a></div>",
+                "<span class=\"mono small\">{}</span><div class=\"evidence-actions\"><button type=\"button\" class=\"btn-inline copy-btn\" data-copy=\"{}\">Copy path</button><button type=\"button\" class=\"btn-inline open-code-btn\" data-snippet-key=\"{}\">View code</button><a class=\"btn-inline\" href=\"{}\" target=\"_blank\" rel=\"noopener\">View in File</a></div>",
                 escape_html(&copy_path),
                 escape_html(&copy_path),
                 escape_html(&snippet_key),
-                escape_html(&jadx_url),
+                escape_html(&view_url),
             );
             out.push_str("</div>\n");
             if !ev.snippet.is_empty() {
@@ -2553,7 +2572,7 @@ fn render_code_modal(out: &mut String) {
         "<dialog id=\"code-modal\" class=\"code-modal\" aria-labelledby=\"code-modal-title\">\n",
     );
     out.push_str("<div class=\"modal-head\">\n<div><h3 id=\"code-modal-title\" class=\"modal-title\">Code Viewer</h3><p id=\"code-modal-path\" class=\"mono small muted\"></p></div>\n");
-    out.push_str("<div class=\"evidence-actions\"><button type=\"button\" id=\"modal-copy-path\" class=\"btn-inline\">Copy path</button><a id=\"modal-jadx-link\" class=\"btn-inline\" href=\"#\">Open in JADX</a><button type=\"button\" id=\"modal-close\" class=\"btn\" aria-label=\"Close code viewer\">Close</button></div>\n");
+    out.push_str("<div class=\"evidence-actions\"><button type=\"button\" id=\"modal-copy-path\" class=\"btn-inline\">Copy path</button><a id=\"modal-jadx-link\" class=\"btn-inline\" href=\"#\" target=\"_blank\" rel=\"noopener\">View in File</a><button type=\"button\" id=\"modal-close\" class=\"btn\" aria-label=\"Close code viewer\">Close</button></div>\n");
     out.push_str("</div>\n<div id=\"code-modal-body\" class=\"modal-body\" role=\"region\" aria-label=\"Read-only code view\"></div>\n</dialog>\n");
 }
 
@@ -3016,7 +3035,7 @@ const REPORT_JS: &str = r##"(function () {
     if (modalPath) modalPath.textContent = entry.copy_path + " (" + entry.tool + ")";
     if (modalCopy) modalCopy.setAttribute("data-copy", entry.copy_path);
     if (modalJadx) {
-      if (typeof entry.jadx_link === "string" && entry.jadx_link.indexOf("starcy://") === 0) {
+      if (typeof entry.jadx_link === "string" && entry.jadx_link.indexOf("/browse?") === 0) {
         modalJadx.setAttribute("href", entry.jadx_link);
       } else {
         modalJadx.setAttribute("href", "#");

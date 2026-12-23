@@ -388,7 +388,8 @@ fn all_13_sections_design_tokens_and_accessibility_landmarks_present(
     assert!(html.contains("prefers-color-scheme: light"));
     assert!(html.contains("prefers-reduced-motion: reduce"));
     assert!(html.contains("@media print"));
-    assert!(html.contains("starcy://open?scan="));
+    assert!(html.contains("/browse?file="));
+    assert!(html.contains("View in File"));
     assert!(html.contains("id=\"code-modal\""));
     assert!(html.contains("aria-label=\"Findings filters\""));
     assert!(html.contains("data-has-diff=\"true\""));
