@@ -155,12 +155,6 @@ struct ScanArgs {
     /// Write outputs directly into `--out` (deprecated; overwriting `<out>/<app>` is now default).
     #[arg(long, hide = true)]
     no_timestamp_dir: bool,
-    /// Optional local MobSF REST API URL (reads API key from MOBSF_API_KEY env var).
-    #[arg(long = "mobsf-url", value_name = "URL")]
-    mobsf_url: Option<String>,
-    /// Explicitly allow uploading APKs to a non-loopback MobSF URL.
-    #[arg(long = "allow-remote-mobsf")]
-    allow_remote_mobsf: bool,
 }
 
 #[derive(Debug, Args)]
@@ -407,16 +401,6 @@ fn resolve_scan_output_dir(
 }
 
 async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
-    if let Some(ref mobsf_url) = args.mobsf_url {
-        starcy_core::validate_mobsf_url(mobsf_url, args.allow_remote_mobsf)
-            .context("invalid MobSF configuration")?;
-        if args.allow_remote_mobsf {
-            tracing::warn!(
-                "Uploading APK to remote MobSF endpoint ({mobsf_url}); ensure you are authorized to transmit this binary."
-            );
-        }
-    }
-
     let default_cfg_path = starcy_core::find_starcy_root().join("starcy.toml");
     let cfg_path = args
         .config
