@@ -1,22 +1,4 @@
 rules:
-  - id: android-exported-component-no-permission
-    languages: [xml]
-    severity: WARNING
-    message: Exported Android component lacks a guarding android:permission attribute, allowing external apps to invoke it directly.
-    metadata:
-      category: Manifest
-      severity: Medium
-      masvs: MASVS-PLATFORM-1
-      mastg: MASTG-TEST-0029
-      cwe: CWE-926
-      remediation_summary: Set android:exported="false" for internal components or guard exported components with a signature-level android:permission.
-      before: |
-        <activity android:name=".InternalActivity" android:exported="true" />
-      after: |
-        <activity android:name=".InternalActivity" android:exported="false" />
-    patterns:
-      - pattern-regex: '<(activity|service|receiver|provider)\b(?![^>]*android:permission=)[^>]*android:exported\s*=\s*"true"[^>]*>'
-
   - id: android-webview-javascript-enabled
     languages: [java, kotlin]
     severity: WARNING
@@ -224,23 +206,6 @@ rules:
         URL endpoint = new URL("https://api.example.com/v1/login");
     pattern-regex: '"http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com)[A-Za-z0-9._-]+[^"]*"'
 
-  - id: android-cleartext-traffic-manifest
-    languages: [xml]
-    severity: ERROR
-    message: AndroidManifest explicitly permits cleartext HTTP traffic across the application.
-    metadata:
-      category: Manifest
-      severity: High
-      masvs: MASVS-NETWORK-1
-      mastg: MASTG-TEST-0019
-      cwe: CWE-319
-      remediation_summary: Set android:usesCleartextTraffic="false" and restrict any exceptions to trusted debug configurations.
-      before: |
-        <application android:usesCleartextTraffic="true" />
-      after: |
-        <application android:usesCleartextTraffic="false" />
-    pattern-regex: 'android:usesCleartextTraffic\s*=\s*"true"'
-
   - id: android-trust-all-trustmanager
     languages: [java, kotlin]
     severity: ERROR
@@ -393,40 +358,6 @@ rules:
       after: |
         PendingIntent pi = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
     pattern-regex: 'PendingIntent\.(getActivity|getBroadcast|getService|getActivities)\([^;]*FLAG_MUTABLE'
-
-  - id: android-manifest-allow-backup
-    languages: [xml]
-    severity: WARNING
-    message: AndroidManifest enables application backups (android:allowBackup="true"), which may allow local data extraction.
-    metadata:
-      category: Manifest
-      severity: Medium
-      masvs: MASVS-STORAGE-2
-      mastg: MASTG-TEST-0008
-      cwe: CWE-530
-      remediation_summary: Disable backups with android:allowBackup="false" or configure strict backup exclusion rules for sensitive data.
-      before: |
-        <application android:allowBackup="true" />
-      after: |
-        <application android:allowBackup="false" />
-    pattern-regex: 'android:allowBackup\s*=\s*"true"'
-
-  - id: android-manifest-debuggable
-    languages: [xml]
-    severity: ERROR
-    message: AndroidManifest sets android:debuggable="true", allowing runtime debugging and memory inspection on non-rooted devices.
-    metadata:
-      category: Manifest
-      severity: High
-      masvs: MASVS-RESILIENCE-2
-      mastg: MASTG-TEST-0041
-      cwe: CWE-489
-      remediation_summary: Remove android:debuggable="true" or set it to false in release builds.
-      before: |
-        <application android:debuggable="true" />
-      after: |
-        <application android:debuggable="false" />
-    pattern-regex: 'android:debuggable\s*=\s*"true"'
 
   - id: android-sensitive-logging
     languages: [java, kotlin]

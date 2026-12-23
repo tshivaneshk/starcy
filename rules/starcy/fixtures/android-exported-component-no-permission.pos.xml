@@ -1,3 +1,0 @@
-<manifest><application>
-  <activity android:name=".ExportedActivity" android:exported="true" />
-</application></manifest>

@@ -1,7 +1,4 @@
 fixtures:
-  - rule_id: android-exported-component-no-permission
-    positive: android-exported-component-no-permission.pos.xml
-    negative: android-exported-component-no-permission.neg.xml
   - rule_id: android-webview-javascript-enabled
     positive: android-webview-javascript-enabled.pos.java
     negative: android-webview-javascript-enabled.neg.java
@@ -35,9 +32,6 @@ fixtures:
   - rule_id: android-cleartext-http-url
     positive: android-cleartext-http-url.pos.java
     negative: android-cleartext-http-url.neg.java
-  - rule_id: android-cleartext-traffic-manifest
-    positive: android-cleartext-traffic-manifest.pos.xml
-    negative: android-cleartext-traffic-manifest.neg.xml
   - rule_id: android-trust-all-trustmanager
     positive: android-trust-all-trustmanager.pos.java
     negative: android-trust-all-trustmanager.neg.java
@@ -62,12 +56,6 @@ fixtures:
   - rule_id: android-pending-intent-mutable
     positive: android-pending-intent-mutable.pos.java
     negative: android-pending-intent-mutable.neg.java
-  - rule_id: android-manifest-allow-backup
-    positive: android-manifest-allow-backup.pos.xml
-    negative: android-manifest-allow-backup.neg.xml
-  - rule_id: android-manifest-debuggable
-    positive: android-manifest-debuggable.pos.xml
-    negative: android-manifest-debuggable.neg.xml
   - rule_id: android-sensitive-logging
     positive: android-sensitive-logging.pos.java
     negative: android-sensitive-logging.neg.java

@@ -1,24 +1,4 @@
 rules:
-  - id: android-exported-component-no-permission
-    title: Exported Android component without permission
-    category: Manifest
-    severity: Medium
-    confidence: High
-    languages: [xml]
-    pattern: android:exported="true"
-    regex: '<(activity|service|receiver|provider)\b[^>]*android:exported\s*=\s*"true"[^>]*>'
-    negative_pattern: 'android:permission\s*=\s*"'
-    summary: An Android component is declared exported without a guarding android:permission attribute.
-    impact: Any third-party application on the device can launch or bind to the component directly.
-    masvs: MASVS-PLATFORM-1
-    mastg: MASTG-TEST-0029
-    cwe: CWE-926
-    remediation_summary: Set android:exported="false" for internal components or guard exported components with a signature-level android:permission.
-    before: |
-      <activity android:name=".InternalActivity" android:exported="true" />
-    after: |
-      <activity android:name=".InternalActivity" android:exported="false" />
-
   - id: android-webview-javascript-enabled
     title: WebView JavaScript enabled
     category: Components
@@ -248,26 +228,6 @@ rules:
     after: |
       URL endpoint = new URL("https://api.example.com/v1/login");
 
-  - id: android-cleartext-traffic-manifest
-    title: Cleartext traffic enabled in AndroidManifest
-    category: Manifest
-    severity: High
-    confidence: High
-    languages: [xml]
-    pattern: android:usesCleartextTraffic="true"
-    regex: 'android:usesCleartextTraffic\s*=\s*"true"'
-    negative_pattern: 'android:usesCleartextTraffic\s*=\s*"false"'
-    summary: AndroidManifest.xml enables cleartext HTTP traffic for the entire application.
-    impact: Any unencrypted HTTP request made by the app or embedded SDKs can be intercepted or tampered with.
-    masvs: MASVS-NETWORK-1
-    mastg: MASTG-TEST-0019
-    cwe: CWE-319
-    remediation_summary: Set android:usesCleartextTraffic="false" in the application tag.
-    before: |
-      <application android:usesCleartextTraffic="true" />
-    after: |
-      <application android:usesCleartextTraffic="false" />
-
   - id: android-trust-all-trustmanager
     title: Trust-all X509TrustManager implementation
     category: Network
@@ -436,46 +396,6 @@ rules:
       PendingIntent pi = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_MUTABLE);
     after: |
       PendingIntent pi = PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
-
-  - id: android-manifest-allow-backup
-    title: Application backups enabled in AndroidManifest
-    category: Manifest
-    severity: Medium
-    confidence: High
-    languages: [xml]
-    pattern: android:allowBackup="true"
-    regex: 'android:allowBackup\s*=\s*"true"'
-    negative_pattern: 'android:allowBackup\s*=\s*"false"'
-    summary: AndroidManifest.xml sets android:allowBackup="true", permitting backup extraction of app data.
-    impact: Local attackers or backup utilities may extract sensitive preferences, databases, and tokens.
-    masvs: MASVS-STORAGE-2
-    mastg: MASTG-TEST-0008
-    cwe: CWE-530
-    remediation_summary: Set android:allowBackup="false" or define strict backup exclusion rules.
-    before: |
-      <application android:allowBackup="true" />
-    after: |
-      <application android:allowBackup="false" />
-
-  - id: android-manifest-debuggable
-    title: Application marked debuggable in AndroidManifest
-    category: Manifest
-    severity: High
-    confidence: High
-    languages: [xml]
-    pattern: android:debuggable="true"
-    regex: 'android:debuggable\s*=\s*"true"'
-    negative_pattern: 'android:debuggable\s*=\s*"false"'
-    summary: AndroidManifest.xml explicitly sets android:debuggable="true".
-    impact: Attackers with ADB access can attach a debugger, dump memory, and execute commands in the app sandbox.
-    masvs: MASVS-RESILIENCE-2
-    mastg: MASTG-TEST-0041
-    cwe: CWE-489
-    remediation_summary: Set android:debuggable="false" or omit the attribute in release builds.
-    before: |
-      <application android:debuggable="true" />
-    after: |
-      <application android:debuggable="false" />
 
   - id: android-sensitive-logging
     title: Sensitive data written to Android logs
