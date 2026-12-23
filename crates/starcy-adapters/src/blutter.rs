@@ -62,6 +62,20 @@ fn quoted_string_re() -> Option<&'static Regex> {
         .as_ref()
 }
 
+/// Extracts a `Dart version: X.Y.Z` string from arbitrary Blutter text or stdout.
+pub fn extract_dart_version(text: &str) -> Option<String> {
+    let re = dart_version_re()?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if let Some(caps) = re.captures(line) {
+            if let Some(ver) = caps.get(1) {
+                return Some(ver.as_str().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Returns `true` when `path` refers to a Flutter AOT `libapp.so` binary.
 pub fn is_flutter_libapp(path: &str) -> bool {
     let normalized = path.replace('\\', "/").to_ascii_lowercase();
@@ -356,15 +370,36 @@ impl ToolAdapter for BlutterAdapter {
             }
         }
 
+        let mut dart_from_stdout = None;
         if pp_text.is_empty() && objs_text.is_empty() {
             pp_text = raw.stdout;
+        } else {
+            dart_from_stdout = extract_dart_version(&raw.stdout);
         }
 
-        let summary = parse_blutter_output(&pp_text, &objs_text);
+        let mut summary = parse_blutter_output(&pp_text, &objs_text);
+        if summary.dart_version.is_none() {
+            summary.dart_version = dart_from_stdout;
+        }
         normalize_blutter(&summary)
     }
 
     fn timeout(&self) -> Duration {
         self.timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_dart_version_from_stdout() {
+        assert_eq!(
+            extract_dart_version("Initializing...\nDart version: 3.14.0 (stable)\nDone.\n")
+                .as_deref(),
+            Some("3.14.0")
+        );
+        assert_eq!(extract_dart_version("No version here"), None);
     }
 }
