@@ -1087,7 +1087,7 @@ fn render_findings_explorer(out: &mut String, report: &Report, scan_id: &str) {
     for (val, label, checked) in [
         ("first_party", "First-party", true),
         ("unknown", "Unknown", true),
-        ("library", "Library / SDK", false),
+        ("library", "Library / SDK", true),
         ("engine", "Engine", false),
     ] {
         let chk = if checked { " checked" } else { "" };
@@ -1142,8 +1142,11 @@ fn render_findings_explorer(out: &mut String, report: &Report, scan_id: &str) {
     out.push_str("<label class=\"check-label\"><input type=\"checkbox\" id=\"flt-kev-only\"> KEV only</label>");
     out.push_str("</div>\n</aside>\n");
 
-    // Right list
+    // Right list: primary (app / unknown / obfuscated p000) findings first,
+    // library/SDK findings collapsed into a separate <details> section (D3).
     out.push_str("<div id=\"findings-list\" class=\"findings-list\">\n");
+    let mut primary_findings: Vec<&Finding> = Vec::new();
+    let mut library_findings: Vec<&Finding> = Vec::new();
     let mut lib_rollup: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for f in &report.findings {
@@ -1153,26 +1156,40 @@ fn render_findings_explorer(out: &mut String, report: &Report, scan_id: &str) {
                 None => name.clone(),
             };
             *lib_rollup.entry(key).or_insert(0) += 1;
+            library_findings.push(f);
+        } else {
+            primary_findings.push(f);
         }
-    }
-    if !lib_rollup.is_empty() {
-        out.push_str("<div class=\"card mb-2\"><h3 class=\"card-title\">Library Findings Rollup (hidden by default)</h3><ul class=\"perm-list\">");
-        for (sdk, count) in lib_rollup {
-            let _ = writeln!(
-                out,
-                "<li><strong>{}</strong> — {} item{}</li>",
-                escape_html(&sdk),
-                count,
-                if count == 1 { "" } else { "s" }
-            );
-        }
-        out.push_str("</ul></div>\n");
     }
     if report.findings.is_empty() {
         out.push_str("<div class=\"card\"><p class=\"muted\">No security findings were emitted for this scan.</p></div>\n");
     }
-    for f in &report.findings {
+    for f in primary_findings {
         render_finding_card(out, f, scan_id);
+    }
+    if !library_findings.is_empty() {
+        let count = library_findings.len();
+        let _ = writeln!(
+            out,
+            "<details class=\"card mt-2 library-findings-section\">\n<summary><strong>Library Findings Rollup ({count})</strong> — collapsed (click to expand)</summary>\n<div class=\"mt-2\">"
+        );
+        if !lib_rollup.is_empty() {
+            out.push_str("<ul class=\"perm-list mb-2\">");
+            for (sdk, n) in lib_rollup {
+                let _ = writeln!(
+                    out,
+                    "<li><strong>{}</strong> — {} item{}</li>",
+                    escape_html(&sdk),
+                    n,
+                    if n == 1 { "" } else { "s" }
+                );
+            }
+            out.push_str("</ul>");
+        }
+        for f in library_findings {
+            render_finding_card(out, f, scan_id);
+        }
+        out.push_str("</div>\n</details>\n");
     }
     out.push_str("<p id=\"findings-empty\" class=\"card muted\" hidden>No findings match the active filters.</p>\n");
     out.push_str("</div>\n</div>\n</section>\n");
