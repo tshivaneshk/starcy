@@ -605,7 +605,7 @@ fn report_and_context_serde_roundtrip() -> TestResult {
     let workdir = Workdir::new(PathBuf::from("C:\\work\\aapt2"), "aapt2");
     assert_eq!(
         workdir.child("out.txt"),
-        PathBuf::from("C:\\work\\aapt2\\out.txt")
+        PathBuf::from("C:\\work\\aapt2").join("out.txt")
     );
 
     let raw = RawOutput {
