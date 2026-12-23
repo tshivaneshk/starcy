@@ -12,6 +12,10 @@ use crate::error::CoreError;
 /// Default maximum number of edges retained in `report.call_graph` (full graph in JSON; views filter it).
 pub const DEFAULT_MAX_CALL_GRAPH_EDGES: usize = 50_000;
 
+/// Maximum number of top security-prioritized edges passed to Graphviz `dot -Tsvg`.
+/// Keeps SVG/DOT rendering sub-second while preserving the full graph in `report.json`.
+pub const MAX_DOT_RENDER_EDGES: usize = 250;
+
 /// Truncation strategy identifier stored in [`CallGraphMeta::truncation_strategy`].
 pub const TRUNCATION_STRATEGY_SECURITY_PRIORITY: &str = "security_priority";
 
@@ -362,7 +366,8 @@ pub fn write_call_graph_artifacts(
     let mut written = Vec::new();
 
     let dot_path = out_dir.join("call_graph.dot");
-    let dot_content = render_call_graph_dot(edges, package_name);
+    let dot_edges = &edges[..edges.len().min(MAX_DOT_RENDER_EDGES)];
+    let dot_content = render_call_graph_dot(dot_edges, package_name);
     std::fs::write(&dot_path, &dot_content).map_err(|source| CoreError::Io {
         path: dot_path.clone(),
         source,
