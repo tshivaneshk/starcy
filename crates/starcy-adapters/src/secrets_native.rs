@@ -485,8 +485,12 @@ pub fn scan_native_so_bytes(
                     continue;
                 };
                 let raw_value = m.as_str();
-                if rule.rule_id == "hardcoded-credential" && is_placeholder_credential(raw_value) {
-                    continue;
+                if rule.rule_id == "hardcoded-credential" {
+                    let full = caps.get(0).map(|x| x.as_str()).unwrap_or("");
+                    let key = extract_assignment_key(full);
+                    if is_placeholder_assignment(key, raw_value) {
+                        continue;
+                    }
                 }
                 let masked = mask_secret(raw_value);
                 let dedup_key = (rule.rule_id, masked.clone());
@@ -521,13 +525,51 @@ pub fn scan_native_so_bytes(
     (secrets, endpoints)
 }
 
-fn is_placeholder_credential(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    matches!(
+/// Returns `true` when `value` is a known placeholder, URL, or dotted constant identifier
+/// (such as `androidx.credentials.BUNDLE_KEY_PASSWORD`) rather than a real credential.
+pub fn is_placeholder_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
         lower.as_str(),
         "password" | "changeme" | "placeholder" | "example" | "your_password" | "xxxxxxxx"
     ) || lower.starts_with("http://")
         || lower.starts_with("https://")
+    {
+        return true;
+    }
+    is_dotted_identifier(trimmed)
+}
+
+/// Returns `true` when `value` matches `^[a-z]\w*(\.\w+){2,}$` (Android/Java constant keys).
+fn is_dotted_identifier(value: &str) -> bool {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z]\w*(\.\w+){2,}$").ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(value))
+}
+
+/// Returns `true` when an assignment `KEY = "VALUE"` is a placeholder or self-named constant
+/// (e.g., `DEBUG_SECRET = "DEBUG_SECRET"`).
+pub fn is_placeholder_assignment(key: &str, value: &str) -> bool {
+    if is_placeholder_credential(value) {
+        return true;
+    }
+    let key_trim = key.trim();
+    let val_trim = value.trim();
+    !key_trim.is_empty() && key_trim.eq_ignore_ascii_case(val_trim)
+}
+
+fn extract_assignment_key(full_match: &str) -> &str {
+    let before_sep = full_match
+        .split([':', '='])
+        .next()
+        .unwrap_or("")
+        .trim();
+    before_sep
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+        .next_back()
+        .unwrap_or("")
 }
 
 /// Scans a single text buffer for secrets (always masked) and network endpoints.
@@ -548,8 +590,12 @@ pub fn scan_text(content: &str, relative_file: &str, source: &str) -> NativeScan
                     continue;
                 };
                 let raw_value = m.as_str();
-                if rule.rule_id == "hardcoded-credential" && is_placeholder_credential(raw_value) {
-                    continue;
+                if rule.rule_id == "hardcoded-credential" {
+                    let full = caps.get(0).map(|x| x.as_str()).unwrap_or("");
+                    let key = extract_assignment_key(full);
+                    if is_placeholder_assignment(key, raw_value) {
+                        continue;
+                    }
                 }
                 let masked = mask_secret(raw_value);
                 let dedup_key = (rule.rule_id, relative_file, line_no, masked.clone());
@@ -1045,5 +1091,20 @@ mod tests {
             suppressed[0].applies_to,
             "android.network.cleartext_endpoint"
         );
+    }
+
+    #[test]
+    fn rejects_dotted_constant_and_self_named_secret_false_positives() {
+        let code = r#"
+public static final String BUNDLE_KEY_PASSWORD = "androidx.credentials.BUNDLE_KEY_PASSWORD";
+public static final String DEBUG_SECRET = "DEBUG_SECRET";
+public static final String API_SECRET = "s3cr3t!LiveValue#2026";
+"#;
+        let res = scan_text(code, "Test.java", "test");
+        assert_eq!(res.secrets.len(), 1, "expected only real-looking credential, got: {:?}", res.secrets);
+        assert_eq!(res.secrets[0].rule_id, "hardcoded-credential");
+        assert!(is_placeholder_credential("androidx.credentials.BUNDLE_KEY_PASSWORD"));
+        assert!(is_placeholder_assignment("DEBUG_SECRET", "DEBUG_SECRET"));
+        assert!(!is_placeholder_assignment("API_SECRET", "s3cr3t!LiveValue#2026"));
     }
 }

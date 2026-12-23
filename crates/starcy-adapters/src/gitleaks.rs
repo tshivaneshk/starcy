@@ -53,12 +53,17 @@ pub fn parse_gitleaks(json_output: &str) -> Result<Vec<SecretFinding>, AdapterEr
 
     let mut secrets: Vec<SecretFinding> = entries
         .into_iter()
-        .map(|entry| {
+        .filter_map(|entry| {
             let candidate = if !entry.secret.is_empty() {
                 &entry.secret
             } else {
                 &entry.raw_match
             };
+            if candidate.eq_ignore_ascii_case("REDACTED")
+                || crate::secrets_native::is_placeholder_credential(candidate)
+            {
+                return None;
+            }
             let masked = mask_secret(candidate);
             let entropy_x100 = entry
                 .entropy
@@ -82,7 +87,7 @@ pub fn parse_gitleaks(json_output: &str) -> Result<Vec<SecretFinding>, AdapterEr
             };
             let file = entry.file.replace('\\', "/");
 
-            SecretFinding {
+            Some(SecretFinding {
                 rule_id,
                 description,
                 redacted_match: masked,
@@ -90,7 +95,7 @@ pub fn parse_gitleaks(json_output: &str) -> Result<Vec<SecretFinding>, AdapterEr
                 line: entry.start_line.filter(|&l| l > 0),
                 source: "gitleaks".into(),
                 entropy_x100,
-            }
+            })
         })
         .collect();
 
@@ -197,7 +202,6 @@ impl ToolAdapter for GitleaksAdapter {
             args: vec![
                 OsString::from("detect"),
                 OsString::from("--no-git"),
-                OsString::from("--redact"),
                 OsString::from("--source"),
                 target.as_os_str().to_os_string(),
                 OsString::from("--report-format"),
@@ -218,8 +222,9 @@ impl ToolAdapter for GitleaksAdapter {
         if report_path.is_file() {
             if let Ok(json_text) = std::fs::read_to_string(&report_path) {
                 raw.stdout = json_text;
-                raw.output_files.push(report_path);
             }
+            // Delete gitleaks.json immediately after parsing so raw values never stay on disk.
+            let _ = std::fs::remove_file(&report_path);
         }
         Ok(raw)
     }
