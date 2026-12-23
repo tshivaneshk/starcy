@@ -5,6 +5,7 @@
 *.db-shm
 .starcy-cache/
 /out/
+starcy.cmd
 *.log
 __pycache__/
 *.pyc

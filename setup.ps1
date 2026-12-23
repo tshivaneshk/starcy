@@ -1,159 +1,155 @@
 <#
-.SYNOPSIS
-    Bootstraps the Starcy workspace on Windows (runtimes, Python sidecars, release build, and tool doctor).
-.PARAMETER SkipPython
-    Skip installing Python dependencies from requirements.txt.
-.PARAMETER SkipBuild
-    Skip running `cargo build --release`.
-.PARAMETER InstallCliTools
-    Also install optional CLI tools via winget (Gitleaks, Graphviz, Syft, OSV-Scanner, Rizin).
+  Starcy Windows setup. Safe to run again; it skips what is already present.
+  -InstallPrereqs : install Git, Python, JDK, Rust, CMake, Ninja, VS Build Tools and CLI tools with winget
+  -SkipBlutter    : skip Flutter support
+  -SkipBuild      : skip cargo build
 #>
 [CmdletBinding()]
-param(
-    [switch]$SkipPython,
-    [switch]$SkipBuild,
-    [switch]$InstallCliTools
-)
+param([switch]$InstallPrereqs, [switch]$SkipBlutter, [switch]$SkipBuild)
 
-$ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-Set-Location $RepoRoot
+$ErrorActionPreference = "Continue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$Root  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Tools = Join-Path $Root "tools"
+Set-Location $Root
+New-Item -ItemType Directory -Force $Tools | Out-Null
+$Problems = New-Object System.Collections.Generic.List[string]
 
-function Write-Step($Title) {
-    Write-Host "`n==> $Title" -ForegroundColor Cyan
+function Step($t) { Write-Host "`n==> $t" -ForegroundColor Cyan }
+function Has($c)  { [bool](Get-Command $c -ErrorAction SilentlyContinue) }
+function Problem($m) { $Problems.Add($m); Write-Host "  [!] $m" -ForegroundColor Yellow }
+
+function Winget-Install($id, $extra) {
+    if (-not (Has winget)) { Problem "winget not found; install $id by hand"; return }
+    $a = @("install","--id",$id,"-e","--accept-package-agreements","--accept-source-agreements")
+    if ($extra) { $a += $extra }
+    & winget @a
 }
 
-function Write-Ok($Msg) {
-    Write-Host "  [ OK ] $Msg" -ForegroundColor Green
+function Get-ReleaseAsset($repo, $pattern, $dest) {
+    try {
+        $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "starcy-setup" }
+        $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+        if (-not $asset) { Problem "No release file matching $pattern in $repo"; return $false }
+        Invoke-WebRequest $asset.browser_download_url -OutFile $dest -UseBasicParsing
+        return $true
+    } catch { Problem "Download from $repo failed: $_"; return $false }
 }
 
-function Write-Warn($Msg) {
-    Write-Host "  [WARN] $Msg" -ForegroundColor Yellow
+if ($InstallPrereqs) {
+    Step "Installing prerequisites"
+    if (-not (Has git))    { Winget-Install "Git.Git" }
+    if (-not (Has python)) { Winget-Install "Python.Python.3.13" }
+    if (-not (Has java))   { Winget-Install "EclipseAdoptium.Temurin.21.JDK" }
+    if (-not (Has cargo))  { Winget-Install "Rustlang.Rustup" }
+    if (-not (Has gitleaks))    { Winget-Install "Gitleaks.Gitleaks" }
+    if (-not (Has syft))        { Winget-Install "Anchore.Syft" }
+    if (-not (Has osv-scanner)) { Winget-Install "Google.OSVScanner" }
+    if (-not (Has dot))         { Winget-Install "Graphviz.Graphviz" }
+    if (-not $SkipBlutter) {
+        if (-not (Has cmake)) { Winget-Install "Kitware.CMake" }
+        if (-not (Has ninja)) { Winget-Install "Ninja-build.Ninja" }
+        Winget-Install "Microsoft.VisualStudio.2022.BuildTools" @("--override", "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended")
+    }
+    Write-Host "Open a NEW terminal and run setup.ps1 again if a command below is reported missing." -ForegroundColor Yellow
 }
 
-function Write-Fail($Msg) {
-    Write-Host "  [FAIL] $Msg" -ForegroundColor Red
+Step "Checking runtimes"
+foreach ($c in "git","python","java","cargo") { if (-not (Has $c)) { Problem "$c is not on PATH" } }
+if (-not (Has python)) { Write-Host "Python is required. Stopping." -ForegroundColor Red; exit 1 }
+
+Step "Python packages"
+python -m pip install -r (Join-Path $Root "requirements.txt")
+if ($LASTEXITCODE -ne 0) { Problem "pip install failed" }
+
+Step "JADX"
+if (-not (Test-Path (Join-Path $Tools "jadx\bin\jadx.bat"))) {
+    $zip = Join-Path $env:TEMP "jadx.zip"
+    if (Get-ReleaseAsset "skylot/jadx" '^jadx-[\d\.]+\.zip$' $zip) {
+        Expand-Archive $zip (Join-Path $Tools "jadx") -Force
+    }
 }
 
-Write-Host "Starcy Windows Setup" -ForegroundColor White
-Write-Host "Workspace: $RepoRoot"
-
-# 1. Check required runtimes
-Write-Step "Checking required runtimes"
-
-$hasCargo = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
-if ($hasCargo) {
-    $rustcVer = (rustc --version 2>&1)
-    Write-Ok "Rust toolchain: $rustcVer"
-} else {
-    Write-Fail "cargo not found. Install Rust from https://rustup.rs/ and re-run setup.ps1."
-    exit 1
+Step "Apktool"
+$apkDir = Join-Path $Tools "apktool"
+if (-not (Test-Path (Join-Path $apkDir "*.jar"))) {
+    New-Item -ItemType Directory -Force $apkDir | Out-Null
+    if (Get-ReleaseAsset "iBotPeaches/Apktool" '^apktool_[\d\.]+\.jar$' (Join-Path $apkDir "apktool.jar")) {
+        Set-Content (Join-Path $apkDir "apktool.bat") '@java -jar "%~dp0apktool.jar" %*' -Encoding ASCII
+    }
 }
 
-$hasPython = [bool](Get-Command python -ErrorAction SilentlyContinue)
-if ($hasPython) {
-    $pyVer = (python --version 2>&1)
-    Write-Ok "Python: $pyVer"
-} else {
-    Write-Warn "python not found. Install Python 3.10+ for sidecars (androguard, lief, quark, semgrep)."
-}
+Step "apkleaks Windows quoting fix"
+$patch = @'
+import os, shutil, apkleaks.apkleaks as m
+p = m.__file__
+s = open(p, encoding="utf-8").read()
+new = "os.system('\"' + comm + '\"' if os.name == \"nt\" else comm)"
+if new in s:
+    print("already patched")
+elif s.count("os.system(comm)") == 1:
+    shutil.copyfile(p, p + ".bak")
+    open(p, "w", encoding="utf-8", newline="").write(s.replace("os.system(comm)", new))
+    print("patched", p)
+else:
+    raise SystemExit("unexpected apkleaks source; not patched")
+'@
+$tmp = Join-Path $env:TEMP "starcy_patch_apkleaks.py"
+Set-Content $tmp $patch -Encoding ASCII
+python $tmp
+if ($LASTEXITCODE -ne 0) { Problem "apkleaks was not patched" }
 
-$hasJava = [bool](Get-Command java -ErrorAction SilentlyContinue)
-if ($hasJava) {
-    $javaVer = ((java -version 2>&1) | Select-Object -First 1)
-    Write-Ok "Java: $javaVer"
-} else {
-    Write-Warn "java not found. Install OpenJDK 17+ (e.g. winget install EclipseAdoptium.Temurin.21.JDK) for jadx/apktool/apksigner."
-}
+if (Has freshquark) { Step "Quark rules"; freshquark }
 
-# 2. Install Python dependencies
-if (-not $SkipPython -and $hasPython) {
-    Write-Step "Installing Python dependencies from requirements.txt"
-    python -m pip install --upgrade pip --quiet
-    python -m pip install -r (Join-Path $RepoRoot "requirements.txt")
-    if ($LASTEXITCODE -eq 0) {
-        Write-Ok "Python packages installed."
+if (-not $SkipBlutter) {
+    Step "Blutter (Flutter apps), pinned to upstream PR 229 commit acc71f6"
+    $bl = Join-Path $Tools "blutter"
+    if (-not (Test-Path (Join-Path $bl "blutter.py"))) {
+        git clone https://github.com/worawit/blutter.git $bl
+        git -C $bl fetch origin pull/229/head
+        git -C $bl checkout --detach acc71f6
+    }
+    $head = git -C $bl rev-parse --short=7 HEAD
+    if ($head -ne "acc71f6") {
+        Problem "tools\blutter is at '$head', not acc71f6. Rename that folder and run setup again."
     } else {
-        Write-Warn "pip install exited with code $LASTEXITCODE; continuing."
-    }
-
-    if (Get-Command freshquark -ErrorAction SilentlyContinue) {
-        Write-Step "Downloading Quark Engine rules (freshquark)"
-        freshquark
-        if ($LASTEXITCODE -eq 0) {
-            Write-Ok "Quark rules updated."
-        } else {
-            Write-Warn "freshquark exited with code $LASTEXITCODE; continuing."
-        }
-    }
-} elseif ($SkipPython) {
-    Write-Step "Skipping Python dependencies (-SkipPython)"
-}
-
-# 3. Optional winget CLI tools
-if ($InstallCliTools) {
-    Write-Step "Installing optional CLI tools via winget"
-    $wingetPkgs = @(
-        "Gitleaks.Gitleaks",
-        "Graphviz.Graphviz",
-        "Anchore.Syft",
-        "Google.OSVScanner",
-        "Rizin.Rizin"
-    )
-    foreach ($pkg in $wingetPkgs) {
-        Write-Host "  Installing $pkg..."
-        winget install --id $pkg -e --accept-package-agreements --accept-source-agreements --silent
-        if ($LASTEXITCODE -eq 0) {
-            Write-Ok "$pkg installed (or already up to date)."
-        } else {
-            Write-Warn "$pkg returned exit code $LASTEXITCODE."
-        }
+        Push-Location $bl
+        python scripts\init_env_win.py
+        if ($LASTEXITCODE -ne 0) { Problem "Blutter init failed" }
+        Pop-Location
     }
 }
 
-# 4. Build Starcy release binary
-$ExePath = Join-Path $RepoRoot "target\release\starcy.exe"
+Step "Launcher starcy.cmd"
+$cmd = @'
+@echo off
+setlocal
+if defined VSCMD_VER goto run
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" goto run
+for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+if defined VSDIR call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
+:run
+pushd "%~dp0"
+"%~dp0target\release\starcy.exe" %*
+set "RC=%ERRORLEVEL%"
+popd
+exit /b %RC%
+'@
+Set-Content (Join-Path $Root "starcy.cmd") $cmd -Encoding ASCII
+
 if (-not $SkipBuild) {
-    Write-Step "Building Starcy release binary (cargo build --release)"
+    Step "Building"
     cargo build --release
-    if ($LASTEXITCODE -ne 0) {
-        Write-Fail "cargo build --release failed."
-        exit 1
-    }
-    if (Test-Path $ExePath) {
-        $sizeMb = [math]::Round((Get-Item $ExePath).Length / 1MB, 1)
-        Write-Ok "Built $ExePath ($sizeMb MB)"
-    }
-} elseif (Test-Path $ExePath) {
-    Write-Step "Skipping build (-SkipBuild); using existing $ExePath"
-} else {
-    Write-Fail "No binary at $ExePath and -SkipBuild was passed."
+    if ($LASTEXITCODE -ne 0) { Problem "cargo build failed" }
+}
+
+Step "Tool check"
+if (Test-Path "target\release\starcy.exe") { & ".\starcy.cmd" doctor }
+
+if ($Problems.Count) {
+    Write-Host "`nFinished with problems:" -ForegroundColor Yellow
+    $Problems | ForEach-Object { Write-Host " - $_" }
     exit 1
 }
-
-# 5. Run starcy doctor
-Write-Step "Running tool check (starcy.exe doctor)"
-& $ExePath doctor
-$doctorExit = $LASTEXITCODE
-
-Write-Host "`n============================================================" -ForegroundColor Cyan
-Write-Host "Setup complete (doctor exit code: $doctorExit)" -ForegroundColor White
-Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host @"
-
-How to scan an APK:
-  .\target\release\starcy.exe scan "C:\path\to\app.apk" --out out\my-scan
-
-Fast scan (skips heavy decompilers):
-  .\target\release\starcy.exe scan "C:\path\to\app.apk" --out out\my-scan --profile quick
-
-Deep scan (adds FlowDroid + Ghidra/Rizin):
-  .\target\release\starcy.exe scan "C:\path\to\app.apk" --out out\my-scan --deep
-
-View the report:
-  Start-Process out\my-scan\report.html          # offline report
-  .\target\release\starcy.exe serve out\my-scan  # interactive local server (127.0.0.1)
-
-Optional JADX protocol handler (no admin required):
-  .\target\release\starcy.exe register-protocol
-"@
+Write-Host "`nReady. Scan with:  .\starcy.cmd scan `"C:\full\path\app.apk`" --out out --config starcy.toml" -ForegroundColor Green
