@@ -305,10 +305,23 @@ impl ToolAdapter for BlutterAdapter {
             .map(|rel| base_dir.join(rel))
             .unwrap_or_else(|| base_dir.join("lib").join("arm64-v8a"));
         let out_dir = out.child("blutter_out");
+        // Upstream Blutter is a Python script that builds itself for each Dart version.
+        let mut args = vec![lib_dir.into_os_string(), out_dir.clone().into_os_string()];
+        let is_script = self
+            .binary
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+        let executable = if is_script {
+            // The run changes folder, so a relative tools/ path would not resolve.
+            args.insert(0, std::path::absolute(&self.binary)?.into_os_string());
+            PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+        } else {
+            self.binary.clone()
+        };
         let req = RunRequest {
             tool_id: self.id().into(),
-            executable: self.binary.clone(),
-            args: vec![lib_dir.into_os_string(), out_dir.clone().into_os_string()],
+            executable,
+            args,
             cwd: Some(out.root.clone()),
             timeout: self.timeout,
             tool_version: "unknown".into(),

@@ -306,8 +306,24 @@ fn init_tracing(quiet: bool) {
         .try_init();
 }
 
+/// Puts `tools/jadx/bin` on `PATH` so tools that call `jadx` themselves can find it.
+fn add_bundled_jadx_to_path() {
+    let Ok(bin) = std::path::absolute("tools/jadx/bin") else {
+        return;
+    };
+    if !bin.is_dir() {
+        return;
+    }
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin).chain(std::env::split_paths(&old));
+    if let Ok(joined) = std::env::join_paths(dirs) {
+        std::env::set_var("PATH", joined);
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    add_bundled_jadx_to_path();
     let cli = Cli::parse();
     let quiet = matches!(&cli.command, Commands::Scan(args) if args.quiet);
     init_tracing(quiet);

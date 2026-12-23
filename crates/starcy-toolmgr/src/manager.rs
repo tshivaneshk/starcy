@@ -548,6 +548,10 @@ fn probe_tool_execution(
     }
 
     let combined_lower = combined.to_ascii_lowercase();
+    // analyzeHeadless with no arguments prints its usage and exits non-zero.
+    if tool_id == "ghidra" && combined_lower.contains("headless analyzer usage") {
+        return (true, first_line);
+    }
     let looks_fatal = combined_lower.contains("traceback (most recent call last)")
         || combined_lower.contains("modulenotfounderror")
         || combined_lower.contains("no module named")

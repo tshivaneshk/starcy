@@ -3690,18 +3690,25 @@ async fn run_blutter_stage(
         }
     };
 
-    // Avoid spawning a source directory or raw .py script directly on Windows (os error 193).
-    if binary.is_dir()
-        || binary
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("py"))
-    {
+    if binary.is_dir() {
         return FrameworkStageResult {
             health: degraded_health(
                 ID,
-                "Dart-level analysis: not performed (Blutter source tree present; compiled executable not found)",
-                Some("Run `python tools/blutter/scripts/init_env_win.py` to build Blutter or pass --blutter-path <blutter.exe>".to_string()),
+                "Dart-level analysis: not performed (found a folder, not blutter.py)",
+                Some("Pass --blutter-path <path to blutter.py>".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+        };
+    }
+
+    // Blutter compiles with MSVC on Windows, which needs the developer environment.
+    if cfg!(windows) && std::env::var_os("VSCMD_VER").is_none() {
+        return FrameworkStageResult {
+            health: degraded_health(
+                ID,
+                "Dart-level analysis: not performed (Visual Studio environment not loaded)",
+                Some("Run Starcy from the \"x64 Native Tools Command Prompt for VS\"".to_string()),
                 0,
             ),
             findings: Vec::new(),
@@ -3711,7 +3718,9 @@ async fn run_blutter_stage(
     let mut abs_ctx = ctx.clone();
     abs_ctx.input_path = absolutize_path(&ctx.input_path);
     abs_ctx.extracted_dir = ctx.extracted_dir.as_deref().map(absolutize_path);
-    let adapter = adapter.with_binary(binary).with_timeout(timeout);
+    let adapter = adapter.with_binary(binary)
+        // The first run for a Dart version downloads and compiles it.
+        .with_timeout(timeout.max(std::time::Duration::from_secs(1800)));
     let tool_wd = Workdir::new(absolutize_path(&ctx.workdir.join(ID)), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
     let res = adapter.run(&abs_ctx, &tool_wd).await;

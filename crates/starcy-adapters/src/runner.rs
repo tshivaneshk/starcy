@@ -208,6 +208,8 @@ pub async fn run_command(
 
     let started = Instant::now();
     let mut cmd = Command::new(&req.executable);
+    // Python tools crash on Windows when printing non-cp1252 characters.
+    cmd.env("PYTHONUTF8", "1");
     cmd.args(&req.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -425,7 +427,7 @@ pub fn health_from_result(
 ) -> StageHealth {
     match result {
         Ok(raw) => match (raw.tool_id.as_str(), raw.exit_code) {
-            ("osv-scanner", Some(127)) => ok_health(
+            ("osv-scanner", Some(127 | 128)) => ok_health(
                 stage,
                 "no supported lockfiles/packages found",
                 raw.duration_ms,

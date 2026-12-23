@@ -238,6 +238,17 @@ impl ToolAdapter for ApkleaksAdapter {
                 raw.stdout = json_text;
                 raw.output_files.push(report_path);
             }
+        } else {
+            // APKLeaks deletes its report when it finds nothing, and still exits 0
+            // when its own JADX step failed.
+            let log = format!("{}\n{}", raw.stdout, raw.stderr);
+            if log.contains("syntax is incorrect") || log.contains("is not recognized") {
+                raw.exit_code = Some(1);
+                raw.stderr = format!("APKLeaks could not run JADX\n{log}");
+                raw.stdout = r#"{"results":[]}"#.to_string();
+            } else if log.contains("Done with nothing") {
+                raw.stdout = r#"{"results":[]}"#.to_string();
+            }
         }
         Ok(raw)
     }
