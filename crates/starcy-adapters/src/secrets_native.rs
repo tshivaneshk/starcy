@@ -475,53 +475,110 @@ pub fn extract_binary_strings(bytes: &[u8], min_len: usize) -> Vec<String> {
     out
 }
 
-/// Scans raw native `.so` bytes for secrets (masked) and network endpoints by
-/// applying the existing regexes to extracted ASCII and UTF-16LE strings.
-pub fn scan_native_so_bytes(
-    path: &str,
-    bytes: &[u8],
-) -> (Vec<SecretFinding>, Vec<NetworkEndpoint>) {
-    let strings = extract_binary_strings(bytes, DEFAULT_MIN_BINARY_STRING_LEN);
-    let mut secrets = Vec::new();
-    let mut endpoints = Vec::new();
-    let mut seen_secrets = BTreeSet::new();
-    let mut seen_endpoints = BTreeSet::new();
-    let rules = secret_rules();
-    let url_re = url_regex();
-    let source = "native_strings";
-
-    for s in &strings {
-        for rule in rules {
-            for caps in rule.pattern.captures_iter(s) {
-                let Some(m) = caps.get(rule.value_group) else {
-                    continue;
-                };
-                let raw_value = m.as_str();
-                if !validate_secret_candidate(
-                    rule.rule_id,
-                    caps.get(0).map(|x| x.as_str()).unwrap_or(""),
-                    raw_value,
-                ) {
-                    continue;
-                }
-                let masked = mask_secret(raw_value);
-                let dedup_key = (rule.rule_id, masked.clone());
-                if !seen_secrets.insert(dedup_key) {
-                    continue;
-                }
-                secrets.push(SecretFinding {
-                    rule_id: rule.rule_id.to_string(),
-                    description: rule.description.to_string(),
-                    redacted_match: masked,
-                    file: path.to_string(),
-                    line: None,
-                    source: source.to_string(),
-                    entropy_x100: Some(shannon_entropy_x100(raw_value)),
-                });
-            }
+/// Fast substring/byte pre-check to skip running expensive regexes on strings that cannot match.
+#[inline]
+fn rule_might_match(rule_id: &str, s: &str) -> bool {
+    match rule_id {
+        "aws-access-key-id" => s.len() >= 20 && s.contains("AKIA"),
+        "private-key-pem" => s.len() >= 27 && s.contains("PRIVATE KEY"),
+        "google-api-key" => s.len() >= 39 && s.contains("AIza"),
+        "github-pat" => {
+            s.len() >= 40
+                && (s.contains("ghp_")
+                    || s.contains("gho_")
+                    || s.contains("ghu_")
+                    || s.contains("ghs_")
+                    || s.contains("ghr_"))
         }
+        "slack-token" => s.len() >= 15 && s.contains("xox"),
+        "jwt-token" => s.len() >= 24 && s.contains("eyJ") && s.contains('.'),
+        "basic-auth-header" => {
+            s.len() >= 24 && (s.contains("Basic ") || s.contains("basic ") || s.contains("BASIC "))
+        }
+        "stripe-live-key" => s.len() >= 32 && s.contains("sk_live_"),
+        "hardcoded-credential" | "generic-high-entropy-key" => {
+            s.len() >= 16
+                && (s.contains('=') || s.contains(':'))
+                && (s.contains('"') || s.contains('\''))
+        }
+        _ => true,
+    }
+}
 
-        if let Some(re) = ip_regex() {
+#[inline]
+fn ip_might_match(s: &str) -> bool {
+    if s.len() < 9 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut dots = 0u8;
+    let mut has_digit = false;
+    for &b in bytes {
+        if b == b'.' {
+            dots = dots.saturating_add(1);
+            if dots >= 3 && has_digit {
+                return true;
+            }
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn url_might_match(s: &str) -> bool {
+    s.len() >= 11 && s.contains("://")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_binary_string_slice(
+    s: &str,
+    path: &str,
+    source: &str,
+    rules: &[SecretRule],
+    ip_re: Option<&Regex>,
+    url_re: Option<&Regex>,
+    secrets: &mut Vec<SecretFinding>,
+    endpoints: &mut Vec<NetworkEndpoint>,
+    seen_secrets: &mut BTreeSet<(&'static str, String)>,
+    seen_endpoints: &mut BTreeSet<String>,
+) {
+    for rule in rules {
+        if !rule_might_match(rule.rule_id, s) {
+            continue;
+        }
+        for caps in rule.pattern.captures_iter(s) {
+            let Some(m) = caps.get(rule.value_group) else {
+                continue;
+            };
+            let raw_value = m.as_str();
+            if !validate_secret_candidate(
+                rule.rule_id,
+                caps.get(0).map(|x| x.as_str()).unwrap_or(""),
+                raw_value,
+            ) {
+                continue;
+            }
+            let masked = mask_secret(raw_value);
+            let dedup_key = (rule.rule_id, masked.clone());
+            if !seen_secrets.insert(dedup_key) {
+                continue;
+            }
+            secrets.push(SecretFinding {
+                rule_id: rule.rule_id.to_string(),
+                description: rule.description.to_string(),
+                redacted_match: masked,
+                file: path.to_string(),
+                line: None,
+                source: source.to_string(),
+                entropy_x100: Some(shannon_entropy_x100(raw_value)),
+            });
+        }
+    }
+
+    if ip_might_match(s) {
+        if let Some(re) = ip_re {
             for caps in re.captures_iter(s) {
                 if let Some(m) = caps.get(1) {
                     let candidate = m.as_str();
@@ -543,7 +600,9 @@ pub fn scan_native_so_bytes(
                 }
             }
         }
+    }
 
+    if url_might_match(s) {
         if let Some(re) = url_re {
             for caps in re.captures_iter(s) {
                 if let Some(m) = caps.get(1) {
@@ -554,6 +613,126 @@ pub fn scan_native_so_bytes(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Scans raw native `.so` bytes for secrets (masked) and network endpoints by
+/// streaming ASCII slices (zero per-string allocations) and reusing a single
+/// buffer for UTF-16LE runs, with fast substring pre-checks before regexes.
+pub fn scan_native_so_bytes(
+    path: &str,
+    bytes: &[u8],
+) -> (Vec<SecretFinding>, Vec<NetworkEndpoint>) {
+    let mut secrets = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut seen_secrets = BTreeSet::new();
+    let mut seen_endpoints = BTreeSet::new();
+    let rules = secret_rules();
+    let ip_re = ip_regex();
+    let url_re = url_regex();
+    let source = "native_strings";
+    let min_len = DEFAULT_MIN_BINARY_STRING_LEN;
+    let mut count = 0usize;
+
+    // Pass 1: zero-allocation printable ASCII slices directly from `bytes`.
+    let mut start: Option<usize> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if (0x20..=0x7E).contains(&b) {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s_idx) = start.take() {
+            if idx - s_idx >= min_len {
+                if count >= MAX_EXTRACTED_STRINGS {
+                    return (secrets, endpoints);
+                }
+                count += 1;
+                if let Ok(s) = std::str::from_utf8(&bytes[s_idx..idx]) {
+                    scan_binary_string_slice(
+                        s,
+                        path,
+                        source,
+                        rules,
+                        ip_re,
+                        url_re,
+                        &mut secrets,
+                        &mut endpoints,
+                        &mut seen_secrets,
+                        &mut seen_endpoints,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(s_idx) = start {
+        if bytes.len() - s_idx >= min_len && count < MAX_EXTRACTED_STRINGS {
+            count += 1;
+            if let Ok(s) = std::str::from_utf8(&bytes[s_idx..]) {
+                scan_binary_string_slice(
+                    s,
+                    path,
+                    source,
+                    rules,
+                    ip_re,
+                    url_re,
+                    &mut secrets,
+                    &mut endpoints,
+                    &mut seen_secrets,
+                    &mut seen_endpoints,
+                );
+            }
+        }
+    }
+
+    // Pass 2: UTF-16LE printable ASCII runs reusing a single buffer.
+    let mut utf16_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        let hi = bytes[i + 1];
+        if (0x20..=0x7E).contains(&b) && hi == 0x00 {
+            utf16_buf.push(b);
+            i += 2;
+        } else {
+            if utf16_buf.len() >= min_len {
+                if count >= MAX_EXTRACTED_STRINGS {
+                    return (secrets, endpoints);
+                }
+                count += 1;
+                if let Ok(s) = std::str::from_utf8(&utf16_buf) {
+                    scan_binary_string_slice(
+                        s,
+                        path,
+                        source,
+                        rules,
+                        ip_re,
+                        url_re,
+                        &mut secrets,
+                        &mut endpoints,
+                        &mut seen_secrets,
+                        &mut seen_endpoints,
+                    );
+                }
+            }
+            utf16_buf.clear();
+            i += 1;
+        }
+    }
+    if utf16_buf.len() >= min_len && count < MAX_EXTRACTED_STRINGS {
+        if let Ok(s) = std::str::from_utf8(&utf16_buf) {
+            scan_binary_string_slice(
+                s,
+                path,
+                source,
+                rules,
+                ip_re,
+                url_re,
+                &mut secrets,
+                &mut endpoints,
+                &mut seen_secrets,
+                &mut seen_endpoints,
+            );
         }
     }
 
@@ -616,6 +795,9 @@ pub fn scan_text(content: &str, relative_file: &str, source: &str) -> NativeScan
         let line_no = (idx + 1) as u32;
 
         for rule in rules {
+            if !rule_might_match(rule.rule_id, line) {
+                continue;
+            }
             for caps in rule.pattern.captures_iter(line) {
                 let Some(m) = caps.get(rule.value_group) else {
                     continue;
@@ -654,39 +836,47 @@ pub fn scan_text(content: &str, relative_file: &str, source: &str) -> NativeScan
             }
         }
 
-        if let Some(re) = ip_regex() {
-            for caps in re.captures_iter(line) {
-                if let Some(m) = caps.get(1) {
-                    let candidate = m.as_str();
-                    if let Some(scope) = classify_ip_literal(candidate, line) {
-                        let desc = format!("Hardcoded IPv4 address ({scope})");
-                        let rid = rule_id_static(scope);
-                        if seen_secrets.insert((rid, relative_file, line_no, candidate.to_string()))
-                        {
-                            secrets.push(SecretFinding {
-                                rule_id: rid.to_string(),
-                                description: desc,
-                                redacted_match: candidate.to_string(),
-                                file: relative_file.to_string(),
-                                line: Some(line_no),
-                                source: source.to_string(),
-                                entropy_x100: None,
-                            });
+        if ip_might_match(line) {
+            if let Some(re) = ip_regex() {
+                for caps in re.captures_iter(line) {
+                    if let Some(m) = caps.get(1) {
+                        let candidate = m.as_str();
+                        if let Some(scope) = classify_ip_literal(candidate, line) {
+                            let desc = format!("Hardcoded IPv4 address ({scope})");
+                            let rid = rule_id_static(scope);
+                            if seen_secrets.insert((
+                                rid,
+                                relative_file,
+                                line_no,
+                                candidate.to_string(),
+                            )) {
+                                secrets.push(SecretFinding {
+                                    rule_id: rid.to_string(),
+                                    description: desc,
+                                    redacted_match: candidate.to_string(),
+                                    file: relative_file.to_string(),
+                                    line: Some(line_no),
+                                    source: source.to_string(),
+                                    entropy_x100: None,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
 
-        if let Some(re) = url_re {
-            for caps in re.captures_iter(line) {
-                if let Some(m) = caps.get(1) {
-                    if let Some(ep) =
-                        parse_endpoint_url(m.as_str(), relative_file, Some(line_no), source)
-                    {
-                        let dedup_key = (ep.url.clone(), ep.file.clone(), ep.line);
-                        if seen_endpoints.insert(dedup_key) {
-                            endpoints.push(ep);
+        if url_might_match(line) {
+            if let Some(re) = url_re {
+                for caps in re.captures_iter(line) {
+                    if let Some(m) = caps.get(1) {
+                        if let Some(ep) =
+                            parse_endpoint_url(m.as_str(), relative_file, Some(line_no), source)
+                        {
+                            let dedup_key = (ep.url.clone(), ep.file.clone(), ep.line);
+                            if seen_endpoints.insert(dedup_key) {
+                                endpoints.push(ep);
+                            }
                         }
                     }
                 }
@@ -1492,5 +1682,28 @@ public static final String API_SECRET = "s3cr3t!LiveValue#2026";
         assert_eq!(f.severity, Severity::Info);
         assert!(f.title.to_ascii_lowercase().contains("verify restrictions"));
         assert!(f.tags.iter().any(|t| t == "manual_verify"));
+    }
+
+    #[test]
+    fn streams_large_so_bytes_quickly_and_finds_ascii_and_utf16_matches() {
+        let mut buf = vec![b'A'; 2 * 1024 * 1024];
+        // Break runs with NUL bytes to mimic real ELF sections.
+        for i in (0..buf.len()).step_by(64) {
+            buf[i] = 0;
+        }
+        buf.extend_from_slice(b"\0AKIA1234567890ABCDEF\0https://api.example.invalid/v2\0\0");
+        for b in b"https://utf16.example.invalid/ok" {
+            buf.push(*b);
+            buf.push(0);
+        }
+        buf.extend_from_slice(&[0, 0]);
+        let (secrets, endpoints) = scan_native_so_bytes("lib/arm64-v8a/libtest.so", &buf);
+        assert!(secrets.iter().any(|s| s.rule_id == "aws-access-key-id"));
+        assert!(endpoints
+            .iter()
+            .any(|e| e.url == "https://api.example.invalid/v2"));
+        assert!(endpoints
+            .iter()
+            .any(|e| e.url == "https://utf16.example.invalid/ok"));
     }
 }

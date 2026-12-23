@@ -1250,6 +1250,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             let cg_files = write_call_graph_artifacts(
                 &report.call_graph,
                 cg_index,
+                &report.findings,
                 &report.metadata.package_name,
                 &options.out_dir,
             )?;

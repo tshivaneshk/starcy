@@ -307,8 +307,193 @@ pub fn short_node_label(raw: &str) -> String {
     before_paren.to_string()
 }
 
-/// Renders a Graphviz DOT representation of `edges` with origin-aware shapes, colors, and edge kinds.
-pub fn render_call_graph_dot(edges: &[CallEdge], package_name: &str) -> String {
+/// Maximum number of visible nodes in the focused `call_graph.dot` / `call_graph.svg` view.
+/// The full 50,000-edge graph is always retained in `report.json`.
+pub const MAX_VISIBLE_DOT_NODES: usize = 40;
+
+/// Returns `true` when `node` belongs to standard JDK, Android, AndroidX, Kotlin,
+/// or well-known library/framework packages rather than first-party app code.
+pub fn is_library_noise_node(node: &str) -> bool {
+    let trimmed = node.trim();
+    const NOISE_PREFIXES: &[&str] = &[
+        "Ljava/",
+        "Ljavax/",
+        "Landroid/",
+        "Landroidx/",
+        "Lkotlin/",
+        "Lkotlinx/",
+        "Lcom/google/",
+        "Lio/flutter/",
+        "Ldalvik/",
+        "Lorg/apache/",
+        "Lcom/android/",
+        "Lsun/",
+        "Lorg/jetbrains/",
+        "Lokhttp3/",
+        "Lretrofit2/",
+        "Lcom/squareup/",
+        "Lorg/json/",
+        "Lorg/xml/",
+        "java.",
+        "javax.",
+        "android.",
+        "androidx.",
+        "kotlin.",
+        "kotlinx.",
+        "com.google.",
+        "io.flutter.",
+        "dalvik.",
+        "org.apache.",
+        "com.android.",
+        "sun.",
+        "org.jetbrains.",
+        "okhttp3.",
+        "retrofit2.",
+        "com.squareup.",
+        "org.json.",
+        "org.xml.",
+    ];
+    NOISE_PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn is_first_party_node(node: &str, app_prefix: &str) -> bool {
+    if app_prefix.is_empty() {
+        return !is_library_noise_node(node);
+    }
+    let lower = node.to_ascii_lowercase();
+    lower.contains(app_prefix)
+}
+
+fn is_sink_node(node: &str) -> bool {
+    let lower = node.to_ascii_lowercase();
+    lower.contains("runtime;->exec")
+        || lower.contains("runtime.exec")
+        || lower.contains("processbuilder")
+        || lower.contains("class;->forname")
+        || lower.contains("class.forname")
+        || lower.contains("method;->invoke")
+        || lower.contains("method.invoke")
+        || lower.contains("dexclassloader")
+        || lower.contains("addjavascriptinterface")
+        || lower.contains("evaluatejavascript")
+        || lower.contains("webview;->loadurl")
+        || lower.contains("system;->loadlibrary")
+        || lower.contains("javax/crypto/")
+        || lower.contains("javax.crypto.")
+        || lower.contains("cipher;->")
+        || lower.contains("secretkeyspec")
+        || lower.contains("messagedigest")
+        || lower.contains("rawquery")
+        || lower.contains("execsql")
+}
+
+/// Builds a focused subset of edges for `call_graph.dot` / `call_graph.svg`:
+/// 1. Always preserves `entry -> path -> sink` chains from `finding.reachability.example_path`.
+/// 2. Adds first-party and non-library edges targeting security sinks (dropping pure
+///    library-to-library noise like `Landroidx/... -> Method.invoke`).
+/// 3. Caps visible unique nodes at `max_nodes` and returns `(selected_edges, hidden_edge_count)`.
+pub fn build_focused_dot_edges(
+    edges: &[CallEdge],
+    findings: &[Finding],
+    package_name: &str,
+    max_nodes: usize,
+) -> (Vec<CallEdge>, usize) {
+    let app_prefix = package_name.replace('.', "/").to_ascii_lowercase();
+    let mut selected: Vec<CallEdge> = Vec::new();
+    let mut seen_edges: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut visible_nodes: BTreeSet<String> = BTreeSet::new();
+
+    let try_add = |edge: CallEdge,
+                   selected: &mut Vec<CallEdge>,
+                   seen: &mut BTreeSet<(String, String)>,
+                   nodes: &mut BTreeSet<String>,
+                   allow_overflow: bool| {
+        let key = (edge.caller.clone(), edge.callee.clone());
+        if seen.contains(&key) {
+            return false;
+        }
+        let new_nodes =
+            usize::from(!nodes.contains(&edge.caller)) + usize::from(!nodes.contains(&edge.callee));
+        if !allow_overflow && nodes.len() + new_nodes > max_nodes {
+            return false;
+        }
+        seen.insert(key);
+        nodes.insert(edge.caller.clone());
+        nodes.insert(edge.callee.clone());
+        selected.push(edge);
+        true
+    };
+
+    // Priority 1: Always include finding reachability paths (never hide sinks or path nodes).
+    for finding in findings {
+        for pair in finding.reachability.example_path.windows(2) {
+            if let [caller, callee] = pair {
+                try_add(
+                    CallEdge {
+                        caller: caller.clone(),
+                        callee: callee.clone(),
+                    },
+                    &mut selected,
+                    &mut seen_edges,
+                    &mut visible_nodes,
+                    true,
+                );
+            }
+        }
+    }
+
+    // Priority 2: First-party edges reaching a sink.
+    for edge in edges {
+        if is_first_party_node(&edge.caller, &app_prefix) && is_sink_node(&edge.callee) {
+            try_add(
+                edge.clone(),
+                &mut selected,
+                &mut seen_edges,
+                &mut visible_nodes,
+                false,
+            );
+        }
+    }
+
+    // Priority 3: First-party -> first-party edges.
+    for edge in edges {
+        if is_first_party_node(&edge.caller, &app_prefix)
+            && is_first_party_node(&edge.callee, &app_prefix)
+        {
+            try_add(
+                edge.clone(),
+                &mut selected,
+                &mut seen_edges,
+                &mut visible_nodes,
+                false,
+            );
+        }
+    }
+
+    // Priority 4: Non-library callers reaching a sink (excludes AndroidX/Kotlin/Google noise).
+    for edge in edges {
+        if !is_library_noise_node(&edge.caller) && is_sink_node(&edge.callee) {
+            try_add(
+                edge.clone(),
+                &mut selected,
+                &mut seen_edges,
+                &mut visible_nodes,
+                false,
+            );
+        }
+    }
+
+    let hidden_edges = edges.len().saturating_sub(selected.len());
+    (selected, hidden_edges)
+}
+
+/// Renders a clean, readable LR Graphviz DOT graph with legend, disclaimer, and hidden count.
+pub fn render_focused_call_graph_dot(
+    edges: &[CallEdge],
+    hidden_edges: usize,
+    total_edges: usize,
+    package_name: &str,
+) -> String {
     let app_prefix = package_name.replace('.', "/").to_ascii_lowercase();
     let mut nodes = BTreeSet::new();
     for edge in edges {
@@ -316,41 +501,69 @@ pub fn render_call_graph_dot(edges: &[CallEdge], package_name: &str) -> String {
         nodes.insert(edge.callee.as_str());
     }
 
-    let mut out = String::from(
-        "digraph starcy_call_graph {\n  rankdir=LR;\n  node [style=filled, fontname=\"Helvetica\", fontsize=10];\n",
+    let title = escape_dot(&format!(
+        "Starcy Focused Call Graph ({} nodes, {} edges shown; {} of {} filtered/hidden)\\nNote: A call path is not proof of data flow. Full graph is in report.json.",
+        nodes.len(),
+        edges.len(),
+        hidden_edges,
+        total_edges
+    ));
+
+    let mut out = format!(
+        "digraph starcy_call_graph {{\n  rankdir=LR;\n  splines=ortho;\n  nodesep=0.5;\n  ranksep=0.9;\n  pad=0.4;\n  labelloc=\"t\";\n  fontsize=11;\n  fontname=\"Helvetica\";\n  label=\"{title}\";\n  node [style=filled, fontname=\"Helvetica\", fontsize=10];\n  edge [fontname=\"Helvetica\", fontsize=8];\n"
     );
 
-    for node in nodes {
-        let (shape, fill) = node_style(node, &app_prefix);
-        let label = escape_dot(&short_node_label(node));
-        let escaped = escape_dot(node);
-        out.push_str(&format!(
-            "  \"{escaped}\" [label=\"{label}\", shape={shape}, fillcolor=\"{fill}\", tooltip=\"{escaped}\"];\n"
+    if edges.is_empty() {
+        let msg = escape_dot(&format!(
+            "No first-party or reachable security-sink call paths found in DEX\\n({total_edges} library/general edges filtered; see report.json for full graph)"
         ));
+        out.push_str(&format!(
+            "  \"summary\" [label=\"{msg}\", shape=box, fillcolor=\"#f8fafc\", color=\"#94a3b8\"];\n"
+        ));
+    } else {
+        for node in nodes {
+            let (shape, fill) = node_style(node, &app_prefix);
+            let label = escape_dot(&short_node_label(node));
+            let escaped = escape_dot(node);
+            out.push_str(&format!(
+                "  \"{escaped}\" [label=\"{label}\", shape={shape}, fillcolor=\"{fill}\", tooltip=\"{escaped}\"];\n"
+            ));
+        }
+
+        for edge in edges {
+            let caller = escape_dot(&edge.caller);
+            let callee = escape_dot(&edge.callee);
+            let kind = classify_edge_kind(edge);
+            let style = match kind {
+                "inferred" => "dashed",
+                "unresolved" => "dotted",
+                _ => "solid",
+            };
+            out.push_str(&format!(
+                "  \"{caller}\" -> \"{callee}\" [label=\"{kind}\", style={style}];\n"
+            ));
+        }
     }
 
-    for edge in edges {
-        let caller = escape_dot(&edge.caller);
-        let callee = escape_dot(&edge.callee);
-        let kind = classify_edge_kind(edge);
-        let style = match kind {
-            "inferred" => "dashed",
-            "unresolved" => "dotted",
-            _ => "solid",
-        };
-        out.push_str(&format!(
-            "  \"{caller}\" -> \"{callee}\" [label=\"{kind}\", style={style}];\n"
-        ));
-    }
+    // Compact legend cluster.
+    out.push_str(
+        "  subgraph cluster_legend {\n    label=\"Legend\";\n    fontsize=9;\n    style=dashed;\n    color=\"#cbd5e1\";\n    \"_leg_app\" [label=\"First-party / Entry\", shape=box, fillcolor=\"#dbeafe\", fontsize=8];\n    \"_leg_sink\" [label=\"Security Sink\", shape=diamond, fillcolor=\"#fee2e2\", fontsize=8];\n    \"_leg_other\" [label=\"Library / Other\", shape=ellipse, fillcolor=\"#f1f5f9\", fontsize=8];\n    \"_leg_app\" -> \"_leg_sink\" [label=\"direct\", style=solid, fontsize=7];\n    \"_leg_sink\" -> \"_leg_other\" [label=\"inferred\", style=dashed, fontsize=7];\n  }\n",
+    );
 
     out.push_str("}\n");
     out
+}
+
+/// Renders a Graphviz DOT representation of `edges` with origin-aware shapes, colors, and edge kinds.
+pub fn render_call_graph_dot(edges: &[CallEdge], package_name: &str) -> String {
+    render_focused_call_graph_dot(edges, 0, edges.len(), package_name)
 }
 
 /// Writes `call_graph.dot`, `call_graph_index.json`, and (if `dot` is on `PATH`) `call_graph.svg`.
 pub fn write_call_graph_artifacts(
     edges: &[CallEdge],
     index: &CallGraphIndex,
+    findings: &[Finding],
     package_name: &str,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, CoreError> {
@@ -366,8 +579,10 @@ pub fn write_call_graph_artifacts(
     let mut written = Vec::new();
 
     let dot_path = out_dir.join("call_graph.dot");
-    let dot_edges = &edges[..edges.len().min(MAX_DOT_RENDER_EDGES)];
-    let dot_content = render_call_graph_dot(dot_edges, package_name);
+    let (focused_edges, hidden_edges) =
+        build_focused_dot_edges(edges, findings, package_name, MAX_VISIBLE_DOT_NODES);
+    let dot_content =
+        render_focused_call_graph_dot(&focused_edges, hidden_edges, edges.len(), package_name);
     std::fs::write(&dot_path, &dot_content).map_err(|source| CoreError::Io {
         path: dot_path.clone(),
         source,
@@ -503,5 +718,43 @@ mod tests {
         assert_eq!(classify_edge_kind(&direct), "direct");
         assert_eq!(classify_edge_kind(&refl), "inferred");
         assert_eq!(classify_edge_kind(&jni), "inferred");
+    }
+
+    #[test]
+    fn focused_dot_filters_library_noise_and_caps_nodes() {
+        let mut edges = vec![
+            edge(
+                "Landroidx/credentials/CredentialProvider;->get()V",
+                "Ljava/lang/reflect/Method;->invoke(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            edge(
+                "Lcom/example/app/MainActivity;->onCreate()V",
+                "Ljava/lang/Runtime;->exec(Ljava/lang/String;)Ljava/lang/Process;",
+            ),
+        ];
+        for i in 0..60 {
+            edges.push(edge(
+                &format!("Lcom/example/app/Helper{i};->a()V"),
+                &format!("Lcom/example/app/Target{i};->b()V"),
+            ));
+        }
+        let (focused, hidden) =
+            build_focused_dot_edges(&edges, &[], "com.example.app", MAX_VISIBLE_DOT_NODES);
+        assert!(hidden > 0);
+        assert!(focused
+            .iter()
+            .any(|e| e.caller.contains("MainActivity") && e.callee.contains("Runtime;->exec")));
+        assert!(!focused.iter().any(|e| e.caller.starts_with("Landroidx/")));
+        let mut nodes = BTreeSet::new();
+        for e in &focused {
+            nodes.insert(&e.caller);
+            nodes.insert(&e.callee);
+        }
+        assert!(nodes.len() <= MAX_VISIBLE_DOT_NODES);
+
+        let dot = render_focused_call_graph_dot(&focused, hidden, edges.len(), "com.example.app");
+        assert!(dot.contains("cluster_legend"));
+        assert!(dot.contains("not proof of data flow"));
+        assert!(dot.contains("splines=ortho"));
     }
 }
