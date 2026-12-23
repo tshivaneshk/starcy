@@ -318,6 +318,13 @@ fn discovery_finds_stub_on_path_without_tools_dir_and_respects_priority() -> Tes
     fs::create_dir_all(&override_dir)?;
     let override_stub = override_dir.join(stub_name);
     fs::write(&override_stub, stub_body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&override_stub)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&override_stub, perms)?;
+    }
 
     let mut overrides = BTreeMap::new();
     overrides.insert("stubtool".to_string(), override_stub.clone());
