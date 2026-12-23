@@ -416,3 +416,118 @@ rules:
       Log.d("Auth", "User token=" + accessToken);
     after: |
       Log.d("Auth", "Token refresh completed");
+
+  - id: android-clipboard-usage
+    title: Clipboard read or write usage
+    category: Privacy
+    severity: Info
+    confidence: High
+    languages: [java, kotlin]
+    pattern: Clip
+    regex: '\b(getPrimaryClip|setPrimaryClip|getPrimaryClipDescription|ClipboardManager)\b'
+    summary: Application reads from or writes to the Android system clipboard.
+    impact: Data copied to the clipboard may be readable by other apps or IME services, depending on Android version.
+    masvs: MASVS-STORAGE-2
+    mastg: MASTG-TEST-0006
+    cwe: CWE-200
+    remediation_summary: Avoid placing sensitive data on the clipboard, or mark clips sensitive (ClipDescription.EXTRA_IS_SENSITIVE) on Android 13+.
+    before: |
+      ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+      cm.setPrimaryClip(ClipData.newPlainText("code", otp));
+    after: |
+      // Avoid copying secrets to the shared system clipboard.
+
+  - id: android-temp-file-creation
+    title: Temporary file creation
+    category: Storage
+    severity: Info
+    confidence: High
+    languages: [java, kotlin]
+    pattern: createTempFile
+    regex: '\bFile\.createTempFile\s*\('
+    summary: Application creates temporary files via File.createTempFile.
+    impact: Temporary files written to shared or world-accessible locations may expose sensitive data if not promptly deleted.
+    masvs: MASVS-STORAGE-1
+    mastg: MASTG-TEST-0001
+    cwe: CWE-377
+    remediation_summary: Create temporary files inside app-private cache (getCacheDir()) and delete them promptly after use.
+    before: |
+      File tmp = File.createTempFile("export", ".tmp");
+    after: |
+      File tmp = File.createTempFile("export", ".tmp", getCacheDir());
+
+  - id: android-general-logging
+    title: Android logging API usage
+    category: Privacy
+    severity: Info
+    confidence: Medium
+    languages: [java, kotlin]
+    pattern: Log.
+    regex: '\bLog\.[divwe]\s*\('
+    summary: Application invokes Android Log APIs.
+    impact: Review log statements to ensure personal data, tokens, or internal diagnostics are not emitted in release builds.
+    masvs: MASVS-STORAGE-2
+    mastg: MASTG-TEST-0003
+    cwe: CWE-532
+    remediation_summary: Strip verbose/debug logs in release builds with R8/ProGuard rules and avoid logging sensitive payloads.
+    before: |
+      Log.d("App", "State updated");
+    after: |
+      // Strip debug logs in release builds via R8 rules.
+
+  - id: android-root-detection-presence
+    title: Root detection indicators present
+    category: CodeQuality
+    severity: Info
+    confidence: Medium
+    languages: [java, kotlin]
+    pattern: su
+    regex: '("/system/bin/su"|"/system/xbin/su"|"/sbin/su"|"test-keys"|"com\.noshufou\.android\.su"|"eu\.chainfire\.supersu"|\bRootBeer\b)'
+    summary: Application contains indicators commonly associated with root detection checks.
+    impact: Informational resilience signal; client-side root checks can be bypassed with instrumentation unless paired with server-side attestation.
+    masvs: MASVS-RESILIENCE-1
+    mastg: MASTG-TEST-0045
+    cwe: CWE-693
+    remediation_summary: Pair client-side root detection with Play Integrity or server-side verification for high-value actions.
+    before: |
+      boolean rooted = new File("/system/xbin/su").exists();
+    after: |
+      // Combine with Play Integrity attestation on the backend.
+
+  - id: android-content-uri-delete
+    title: Content URI deletion via ContentResolver
+    category: Storage
+    severity: Info
+    confidence: High
+    languages: [java, kotlin]
+    pattern: delete(
+    regex: '\b(getContentResolver\s*\(\s*\)|contentResolver)\.delete\s*\('
+    summary: Application deletes items through ContentResolver.delete (e.g., MediaStore or provider URIs).
+    impact: Informational data-handling signal; confirm user consent and scoped URI validation before deleting shared media or provider rows.
+    masvs: MASVS-STORAGE-1
+    mastg: MASTG-TEST-0001
+    cwe: CWE-284
+    remediation_summary: Validate target URIs and enforce explicit user confirmation before deleting shared media items.
+    before: |
+      getContentResolver().delete(mediaUri, null, null);
+    after: |
+      // Confirm user intent and validate the URI authority before deletion.
+
+  - id: android-firebase-remote-config
+    title: Firebase Remote Config usage
+    category: Network
+    severity: Info
+    confidence: High
+    languages: [java, kotlin]
+    pattern: FirebaseRemoteConfig
+    regex: '\bFirebaseRemoteConfig\b'
+    summary: Application integrates Firebase Remote Config.
+    impact: Informational configuration signal; verify remote parameters do not weaken security controls or expose sensitive flags.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0019
+    cwe: CWE-16
+    remediation_summary: Avoid storing secrets or disabling security checks via Remote Config values.
+    before: |
+      FirebaseRemoteConfig rc = FirebaseRemoteConfig.getInstance();
+    after: |
+      // Keep security-critical defaults fail-closed and avoid storing secrets in Remote Config.

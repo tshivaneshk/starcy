@@ -59,3 +59,21 @@ fixtures:
   - rule_id: android-sensitive-logging
     positive: android-sensitive-logging.pos.java
     negative: android-sensitive-logging.neg.java
+  - rule_id: android-clipboard-usage
+    positive: android-clipboard-usage.pos.java
+    negative: android-clipboard-usage.neg.java
+  - rule_id: android-temp-file-creation
+    positive: android-temp-file-creation.pos.java
+    negative: android-temp-file-creation.neg.java
+  - rule_id: android-general-logging
+    positive: android-general-logging.pos.java
+    negative: android-general-logging.neg.java
+  - rule_id: android-root-detection-presence
+    positive: android-root-detection-presence.pos.java
+    negative: android-root-detection-presence.neg.java
+  - rule_id: android-content-uri-delete
+    positive: android-content-uri-delete.pos.java
+    negative: android-content-uri-delete.neg.java
+  - rule_id: android-firebase-remote-config
+    positive: android-firebase-remote-config.pos.java
+    negative: android-firebase-remote-config.neg.java
