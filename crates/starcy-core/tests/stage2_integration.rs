@@ -220,13 +220,17 @@ async fn stage2_and_stage3a_end_to_end_deterministic() -> Result<(), Box<dyn std
 
     let mut opts1 = ScanOptions::new(apk_path.clone(), tmp.path().join("run1"));
     opts1.fixed_timestamp = Some(fixed_ts);
+    opts1.offline = true;
     opts1.tool_manager = Some(tm.clone());
     opts1.config.yara_rules_dir = Some(rules_dir.clone());
+    opts1.config.intel_db_path = Some(tmp.path().join("intel1.db"));
 
     let mut opts2 = ScanOptions::new(apk_path.clone(), tmp.path().join("run2"));
     opts2.fixed_timestamp = Some(fixed_ts);
+    opts2.offline = true;
     opts2.tool_manager = Some(tm);
     opts2.config.yara_rules_dir = Some(rules_dir);
+    opts2.config.intel_db_path = Some(tmp.path().join("intel2.db"));
 
     let res1 = run_stage0_stage1(&opts1).await?;
     let res2 = run_stage0_stage1(&opts2).await?;
