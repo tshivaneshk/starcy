@@ -18,23 +18,15 @@ use zip::ZipWriter;
 
 const EM_AARCH64: u16 = 183;
 
-const WORKSPACE_APKS: &[(&str, &str)] = &[
-    (
-        "JustTrustMe.apk",
-        r"C:\Users\tshiv\Videos\Project\frida-test\MobSF\mobsf\DynamicAnalyzer\tools\onDevice\xposed\modules\JustTrustMe.apk",
-    ),
-    (
-        "ClipDump.apk",
-        r"C:\Users\tshiv\Videos\Project\frida-test\MobSF\mobsf\DynamicAnalyzer\tools\onDevice\xposed\ClipDump.apk",
-    ),
-    (
-        "Droidmon.apk",
-        r"C:\Users\tshiv\Videos\Project\frida-test\MobSF\mobsf\DynamicAnalyzer\tools\onDevice\xposed\modules\Droidmon.apk",
-    ),
-    (
-        "mobi.acpm.sslunpinning_v2_37f44f.apk",
-        r"C:\Users\tshiv\Videos\Project\frida-test\MobSF\mobsf\DynamicAnalyzer\tools\onDevice\xposed\modules\mobi.acpm.sslunpinning_v2_37f44f.apk",
-    ),
+/// Environment variable pointing to a folder containing optional real-world
+/// benchmark APKs. When unset, those extra APKs are skipped cleanly.
+const BENCH_APK_DIR_ENV: &str = "STARCY_BENCH_APK_DIR";
+
+const WORKSPACE_APK_NAMES: &[&str] = &[
+    "JustTrustMe.apk",
+    "ClipDump.apk",
+    "Droidmon.apk",
+    "mobi.acpm.sslunpinning_v2_37f44f.apk",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -581,11 +573,16 @@ async fn benchmark_suite_five_apks() -> Result<(), Box<dyn std::error::Error>> {
         rule_ids.join(", ")
     );
 
-    // APKs 2–5: Read-only MobSF workspace APKs.
-    for (name, raw_path) in WORKSPACE_APKS {
-        let apk_path = Path::new(raw_path);
+    // APKs 2–5: Optional real-world benchmark APKs from STARCY_BENCH_APK_DIR.
+    let bench_dir = std::env::var_os(BENCH_APK_DIR_ENV).map(PathBuf::from);
+    for name in WORKSPACE_APK_NAMES {
+        let Some(ref dir) = bench_dir else {
+            println!("BENCH | {name} | SKIPPED ({BENCH_APK_DIR_ENV} unset)");
+            continue;
+        };
+        let apk_path = dir.join(name);
         if !apk_path.exists() {
-            println!("BENCH | {name} | SKIPPED (not present on this host)");
+            println!("BENCH | {name} | SKIPPED (not present in {})", dir.display());
             continue;
         }
         let out_dir = temp.path().join(format!("out_{name}"));
