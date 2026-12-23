@@ -75,6 +75,9 @@ pub struct Report {
     /// Cache lifecycle mode used during this scan.
     #[serde(default)]
     pub cache_mode: CacheMode,
+    /// Path to the retained work directory (`jadx/`, `apktool/`, `extracted/`) when `--keep-cache` is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<String>,
     /// Risk score breakdown (0..=100).
     #[serde(default)]
     pub score: ScoreBreakdown,

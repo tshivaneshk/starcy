@@ -102,6 +102,7 @@ fn sample_report(
         masvs: Vec::new(),
         dynamic_hints: None,
         cache_mode: Default::default(),
+        work_dir: None,
     }
 }
 

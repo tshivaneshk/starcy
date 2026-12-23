@@ -530,6 +530,7 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             )]),
         }),
         cache_mode: CacheMode::AutoClean,
+        work_dir: None,
         score: ScoreBreakdown {
             score: 82.5,
             grade: "B".to_string(),

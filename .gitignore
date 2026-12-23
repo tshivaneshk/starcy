@@ -4,6 +4,7 @@
 *.db-wal
 *.db-shm
 .starcy-cache/
+.starcy-work/
 /out/
 starcy.cmd
 *.log

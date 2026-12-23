@@ -320,7 +320,27 @@ pub fn detect_jadx_gui_caps(jadx_gui_path: &Path) -> JadxGuiCaps {
     }
 }
 
-/// Find the best `.jadx` project file or `jadx/` directory inside `scan_dir`.
+/// Resolve the retained work directory for a scan (`work_dir` recorded in `report.json`
+/// when `--keep-cache` was used, or `scan_dir` itself for legacy layouts).
+pub fn resolve_work_dir(scan_dir: &Path) -> Option<PathBuf> {
+    let report_path = scan_dir.join("report.json");
+    if let Ok(text) = std::fs::read_to_string(&report_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(wd) = val.get("work_dir").and_then(|v| v.as_str()) {
+                let p = PathBuf::from(wd);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if scan_dir.join("jadx").is_dir() || scan_dir.join("apktool").is_dir() {
+        return Some(scan_dir.to_path_buf());
+    }
+    None
+}
+
+/// Find the best `.jadx` project file or `jadx/` directory for `scan_dir`.
 pub fn resolve_jadx_target(scan_dir: &Path) -> PathBuf {
     if let Ok(entries) = std::fs::read_dir(scan_dir) {
         for entry in entries.flatten() {
@@ -330,7 +350,8 @@ pub fn resolve_jadx_target(scan_dir: &Path) -> PathBuf {
             }
         }
     }
-    let jadx_subdir = scan_dir.join("jadx");
+    let work_base = resolve_work_dir(scan_dir).unwrap_or_else(|| scan_dir.to_path_buf());
+    let jadx_subdir = work_base.join("jadx");
     if let Ok(entries) = std::fs::read_dir(&jadx_subdir) {
         for entry in entries.flatten() {
             let p = entry.path();

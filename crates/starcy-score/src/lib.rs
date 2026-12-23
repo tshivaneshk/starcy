@@ -116,6 +116,7 @@ mod tests {
             call_graph_meta: None,
             call_graph_index: None,
             cache_mode: CacheMode::default(),
+            work_dir: None,
             score: Default::default(),
             masvs: Vec::new(),
             dynamic_hints: None,

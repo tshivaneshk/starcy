@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::error::ServeError;
-use crate::jadx_open::{open_in_jadx, validate_fqcn};
+use crate::jadx_open::{open_in_jadx, resolve_work_dir, validate_fqcn};
 
 /// HTTP header carrying the per-session authorization token.
 pub const SESSION_TOKEN_HEADER: &str = "x-starcy-token";
@@ -248,13 +248,43 @@ async fn handle_source(
         Err(e) => return error_response(StatusCode::FORBIDDEN, e.to_string()),
     };
 
-    let jadx_root = state.scan_dir.join("jadx");
+    let work_base = match resolve_work_dir(&state.scan_dir) {
+        Some(p) => p,
+        None => {
+            if let Some(snippet) = find_embedded_snippet(&state.scan_dir, &rel) {
+                let note = format!(
+                    "// Full source was not kept (re-run with --keep-cache to browse full files).\n{snippet}"
+                );
+                let lines = note.lines().count();
+                let mut resp = Json(SourceResponse {
+                    path: rel.to_string_lossy().replace('\\', "/"),
+                    content: note,
+                    lines,
+                })
+                .into_response();
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                resp.headers_mut().insert(
+                    "x-content-type-options",
+                    HeaderValue::from_static("nosniff"),
+                );
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                return resp;
+            }
+            return error_response(
+                StatusCode::NOT_FOUND,
+                "source was not kept (re-run with --keep-cache to retain jadx/apktool output)",
+            );
+        }
+    };
+    let jadx_root = work_base.join("jadx");
     let canon_root = match std::fs::canonicalize(&jadx_root) {
         Ok(p) => p,
         Err(_) => {
             return error_response(
                 StatusCode::NOT_FOUND,
-                "jadx source directory not found in scan dir",
+                "jadx source directory not found (source was not kept; use --keep-cache)",
             );
         }
     };
@@ -380,19 +410,66 @@ fn collect_source_tree(root: &Path, dir: &Path, out: &mut Vec<String>, limit: us
     }
 }
 
+fn find_embedded_snippet(scan_dir: &Path, rel: &Path) -> Option<String> {
+    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+    let text = std::fs::read_to_string(scan_dir.join("report.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let findings = val.get("findings")?.as_array()?;
+    let mut snippets = Vec::new();
+    for f in findings {
+        let Some(evs) = f.get("evidence").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for ev in evs {
+            let loc = ev
+                .get("location")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('\\', "/");
+            if loc.ends_with(&rel_norm) || rel_norm.ends_with(&loc) && !loc.is_empty() {
+                if let Some(snip) = ev.get("snippet").and_then(|v| v.as_str()) {
+                    if !snip.trim().is_empty() {
+                        snippets.push(snip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if snippets.is_empty() {
+        None
+    } else {
+        Some(snippets.join("\n\n"))
+    }
+}
+
 async fn handle_tree(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authorize_request(&headers, &state) {
         return resp;
     }
-    let jadx_dir = state.scan_dir.join("jadx");
+    let Some(work_base) = resolve_work_dir(&state.scan_dir) else {
+        return Json(serde_json::json!({
+            "root": "none",
+            "source_kept": false,
+            "message": "Full source was not kept; re-run with --keep-cache to browse decompiled files.",
+            "files": []
+        }))
+        .into_response();
+    };
+    let jadx_dir = work_base.join("jadx");
     let root = if jadx_dir.is_dir() {
         jadx_dir
     } else {
-        let apktool_dir = state.scan_dir.join("apktool");
+        let apktool_dir = work_base.join("apktool");
         if apktool_dir.is_dir() {
             apktool_dir
         } else {
-            return Json(serde_json::json!({ "root": "none", "files": [] })).into_response();
+            return Json(serde_json::json!({
+                "root": "none",
+                "source_kept": false,
+                "message": "Full source was not kept; re-run with --keep-cache to browse decompiled files.",
+                "files": []
+            }))
+            .into_response();
         }
     };
     let root_name = root
@@ -518,7 +595,7 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
       allFiles = data.files || [];
       renderList();
       if (!allFiles.length) {{
-        headerEl.textContent = 'No decompiled source files found under jadx/ or apktool/.';
+        headerEl.textContent = data.message || 'Source was not kept (re-run with --keep-cache to browse decompiled files).';
       }}
     }})
     .catch(err => {{ statusEl.textContent = 'Error: ' + err.message; }});

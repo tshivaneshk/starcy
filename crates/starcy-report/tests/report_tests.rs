@@ -344,6 +344,7 @@ fn sample_report(reversed: bool) -> Report {
         call_graph_meta: None,
         call_graph_index: None,
         cache_mode: starcy_model::CacheMode::AutoClean,
+        work_dir: None,
         score: ScoreBreakdown {
             score: 64.0,
             grade: "D".to_string(),

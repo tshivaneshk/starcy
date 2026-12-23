@@ -251,6 +251,7 @@ fn sample_report() -> Result<Report, &'static str> {
         call_graph_meta: None,
         call_graph_index: None,
         cache_mode: starcy_model::CacheMode::AutoClean,
+        work_dir: None,
         score: ScoreBreakdown {
             score: 72.0,
             grade: "C".to_string(),

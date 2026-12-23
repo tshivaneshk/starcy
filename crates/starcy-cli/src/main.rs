@@ -149,8 +149,11 @@ struct ScanArgs {
     /// GitHub token for authenticated API requests (e.g. GHSA/release lookups).
     #[arg(long = "github-token", env = "GITHUB_TOKEN")]
     github_token: Option<String>,
-    /// Write outputs directly into --out instead of creating an `<app>_<timestamp>` subfolder.
+    /// Append a timestamp to the `<app>` output subfolder instead of overwriting `out/<app>`.
     #[arg(long)]
+    timestamp_dir: bool,
+    /// Write outputs directly into `--out` (deprecated; overwriting `<out>/<app>` is now default).
+    #[arg(long, hide = true)]
     no_timestamp_dir: bool,
     /// Optional local MobSF REST API URL (reads API key from MOBSF_API_KEY env var).
     #[arg(long = "mobsf-url", value_name = "URL")]
@@ -387,8 +390,9 @@ fn resolve_scan_output_dir(
     base_out: &std::path::Path,
     input_file: &std::path::Path,
     use_timestamp_dir: bool,
+    flat_out_dir: bool,
 ) -> PathBuf {
-    if !use_timestamp_dir {
+    if flat_out_dir {
         return base_out.to_path_buf();
     }
     let stem = input_file
@@ -396,8 +400,12 @@ fn resolve_scan_output_dir(
         .and_then(|s| s.to_str())
         .unwrap_or("app");
     let app_name = sanitize_folder_segment(stem);
-    let ts = chrono::Local::now().format("%Y-%m-%d_%H%M%S");
-    base_out.join(format!("{app_name}_{ts}"))
+    if use_timestamp_dir {
+        let ts = chrono::Local::now().format("%Y-%m-%d_%H%M%S");
+        base_out.join(format!("{app_name}_{ts}"))
+    } else {
+        base_out.join(app_name)
+    }
 }
 
 async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
@@ -414,7 +422,12 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     let config = StarcyConfig::load_optional(args.config.as_deref())
         .context("failed to load Starcy configuration")?;
 
-    let run_out = std::path::absolute(resolve_scan_output_dir(&args.out, &args.file, !args.no_timestamp_dir))?;
+    let run_out = std::path::absolute(resolve_scan_output_dir(
+        &args.out,
+        &args.file,
+        args.timestamp_dir,
+        args.no_timestamp_dir,
+    ))?;
     let mut options = ScanOptions::new(args.file.clone(), run_out.clone());
     options.profile = if args.deep {
         ScanProfile::Deep
@@ -1115,7 +1128,7 @@ mod tests {
         let base = Path::new("out/my-scan");
         let apk = Path::new("C:/downloads/My Sample App v1.2.apk");
 
-        let dir = resolve_scan_output_dir(base, apk, true);
+        let dir = resolve_scan_output_dir(base, apk, true, false);
         assert_eq!(dir.parent(), Some(base));
         let leaf = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
         assert!(
@@ -1126,7 +1139,10 @@ mod tests {
         let suffix = &leaf["My_Sample_App_v1.2_".len()..];
         assert_eq!(suffix.len(), 17, "unexpected timestamp suffix: {suffix}");
 
-        let flat = resolve_scan_output_dir(base, apk, false);
+        let stable = resolve_scan_output_dir(base, apk, false, false);
+        assert_eq!(stable, base.join("My_Sample_App_v1.2"));
+
+        let flat = resolve_scan_output_dir(base, apk, false, true);
         assert_eq!(flat, base);
     }
 }

@@ -102,6 +102,9 @@ pub struct ScanOptions {
     pub output_formats: Vec<String>,
     /// Optional pre-constructed `ToolManager` (useful for tests).
     pub tool_manager: Option<ToolManager>,
+    /// Optional override for the per-scan work directory (`extracted/`, `jadx/`, `apktool/`).
+    /// When `None`, defaults to `<repo_root>/.starcy-work/<app>-<sha12>`.
+    pub work_dir: Option<PathBuf>,
     /// Cache lifecycle mode for per-app workdir management.
     pub cache_mode: CacheMode,
     /// Optional explicit tool path overrides (tool_id -> path).
@@ -132,6 +135,7 @@ impl ScanOptions {
                 "cdx".to_string(),
             ],
             tool_manager: None,
+            work_dir: None,
             cache_mode: CacheMode::AutoClean,
             tool_overrides: BTreeMap::new(),
             github_token: None,
@@ -281,7 +285,6 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
 
     let started_at = options.fixed_timestamp.unwrap_or_else(Utc::now);
-    let work_root = options.out_dir.join("work");
     let sha12 = compute_file_sha256_prefix(&options.input_path, 12)?;
     let app_slug = sanitize_workdir_name(
         options
@@ -290,14 +293,12 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             .and_then(|s| s.to_str())
             .unwrap_or("app"),
     );
-    let workdir = work_root.join(format!("{app_slug}-{sha12}"));
+    let workdir = options
+        .work_dir
+        .clone()
+        .unwrap_or_else(|| default_work_root().join(format!("{app_slug}-{sha12}")));
     match options.cache_mode {
-        CacheMode::CleanCache => {
-            if work_root.exists() {
-                let _ = std::fs::remove_dir_all(&work_root);
-            }
-        }
-        CacheMode::AutoClean => {
+        CacheMode::CleanCache | CacheMode::AutoClean => {
             if workdir.exists() {
                 let _ = std::fs::remove_dir_all(&workdir);
             }
@@ -557,8 +558,24 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     if run_stage2 {
         let tm_opt = tool_manager.as_ref().ok();
         let (jadx_res, apktool_res, checksec_res) = tokio::join!(
-            run_jadx_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
-            run_apktool_stage(tm_opt, &ctx, options, &semaphore, cache.as_ref(), timeout),
+            run_jadx_stage(
+                tm_opt,
+                &ctx,
+                options,
+                &workdir,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+            ),
+            run_apktool_stage(
+                tm_opt,
+                &ctx,
+                options,
+                &workdir,
+                &semaphore,
+                cache.as_ref(),
+                timeout,
+            ),
             run_checksec_stage(&ctx, options),
         );
 
@@ -1011,6 +1028,8 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         call_graph_meta: Some(cg_summary.meta),
         call_graph_index: Some(cg_summary.index),
         cache_mode: options.cache_mode,
+        work_dir: (options.cache_mode == CacheMode::KeepCache)
+            .then(|| workdir.to_string_lossy().to_string()),
         score: ScoreBreakdown::default(),
         masvs: Vec::new(),
         dynamic_hints: None,
@@ -1232,12 +1251,35 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("report.json"))
         .cloned();
 
+    if options.cache_mode != CacheMode::KeepCache && workdir.exists() {
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
     Ok(Stage01Output {
         context: ctx,
         report,
         report_path,
         written_outputs,
     })
+}
+
+/// Resolve the repository/install root by walking up from `current_exe()` until `rules/` exists,
+/// falling back to the current working directory.
+pub fn find_starcy_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        while let Some(d) = dir {
+            if d.join("rules").is_dir() {
+                return d.to_path_buf();
+            }
+            dir = d.parent();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_work_root() -> PathBuf {
+    find_starcy_root().join(".starcy-work")
 }
 
 fn absolutize_path(path: &Path) -> PathBuf {
@@ -1870,6 +1912,7 @@ async fn run_jadx_stage(
     tm: Option<&ToolManager>,
     ctx: &AppContext,
     options: &ScanOptions,
+    workdir: &Path,
     semaphore: &Arc<Semaphore>,
     cache: Option<&DiskCache>,
     timeout: std::time::Duration,
@@ -1928,8 +1971,8 @@ async fn run_jadx_stage(
                 };
             }
 
-            // Place output directly at <out>/jadx/ per M2 spec.
-            let tool_wd = Workdir::new(options.out_dir.clone(), ID);
+            // Place JADX output in the scan workdir (never in the report folder).
+            let tool_wd = Workdir::new(workdir.to_path_buf(), ID);
             let jadx_dir = JadxAdapter::output_dir(&tool_wd);
             let res = adapter.run(ctx, &tool_wd).await;
             let hint = install_hint(tm, ID);
@@ -2015,6 +2058,7 @@ async fn run_apktool_stage(
     tm: Option<&ToolManager>,
     ctx: &AppContext,
     options: &ScanOptions,
+    workdir: &Path,
     semaphore: &Arc<Semaphore>,
     cache: Option<&DiskCache>,
     timeout: std::time::Duration,
@@ -2073,7 +2117,7 @@ async fn run_apktool_stage(
                 };
             }
 
-            let tool_wd = Workdir::new(options.out_dir.clone(), ID);
+            let tool_wd = Workdir::new(workdir.to_path_buf(), ID);
             let apktool_dir = ApktoolAdapter::output_dir(&tool_wd);
             let res = adapter.run(ctx, &tool_wd).await;
             let hint = install_hint(tm, ID);
