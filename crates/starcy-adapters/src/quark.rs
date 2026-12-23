@@ -128,8 +128,18 @@ pub fn infer_stages_from_confidence(confidence: &str) -> u8 {
 }
 
 /// Maps a Quark behavior crime description and API calls to a canonical capability label.
+///
+/// Classifies from the crime description first; falls back to exact API class/method
+/// signatures only when the description does not match a known capability.
 pub fn classify_capability(crime: &str, api_calls: &[String]) -> &'static str {
-    let lower = format!("{} {}", crime, api_calls.join(" ")).to_ascii_lowercase();
+    let desc = crime.to_ascii_lowercase();
+    if let Some(cap) = classify_from_crime(&desc) {
+        return cap;
+    }
+    classify_from_apis(api_calls)
+}
+
+fn classify_from_crime(lower: &str) -> Option<&'static str> {
     if lower.contains("imei")
         || lower.contains("imsi")
         || lower.contains("device id")
@@ -137,63 +147,123 @@ pub fn classify_capability(crime: &str, api_calls: &[String]) -> &'static str {
         || lower.contains("android_id")
         || lower.contains("mac address")
         || lower.contains("subscriber")
-        || lower.contains("telephonymanager")
     {
-        "Device identifiers"
-    } else if lower.contains("screen")
-        || lower.contains("mediaprojection")
-        || lower.contains("screenshot")
-    {
-        "Screen capture"
+        Some("Device identifiers")
+    } else if lower.contains("screen") || lower.contains("screenshot") {
+        Some("Screen capture")
     } else if lower.contains("shell")
-        || lower.contains("exec")
-        || lower.contains("runtime;->exec")
-        || lower.contains("processbuilder")
+        || lower.contains("command line")
+        || lower.contains("execute command")
+        || lower.contains("run command")
+        || lower.contains("root command")
         || lower.contains("su ")
     {
-        "Shell exec"
-    } else if lower.contains("nfc")
-        || lower.contains("isodep")
-        || lower.contains("card communication")
-    {
-        "NFC / Card communication"
+        Some("Shell exec")
+    } else if lower.contains("nfc") || lower.contains("card communication") {
+        Some("NFC / Card communication")
     } else if lower.contains("location") || lower.contains("gps") || lower.contains("latitude") {
-        "Location tracking"
+        Some("Location tracking")
     } else if lower.contains("sms")
         || lower.contains("mms")
         || lower.contains("call log")
         || lower.contains("phone call")
     {
-        "SMS / Telephony"
+        Some("SMS / Telephony")
     } else if lower.contains("camera")
         || lower.contains("audio")
         || lower.contains("microphone")
         || lower.contains("record")
     {
-        "Camera / Audio"
-    } else if lower.contains("dexclassloader")
-        || lower.contains("dynamic")
-        || lower.contains("loadclass")
+        Some("Camera / Audio")
+    } else if lower.contains("dynamic code")
+        || lower.contains("load dex")
+        || lower.contains("dex file")
+        || lower.contains("load class")
+        || lower.contains("classloader")
+        || lower.contains("dynamically load")
     {
-        "Dynamic code loading"
+        Some("Dynamic code loading")
     } else if lower.contains("encrypt")
         || lower.contains("cipher")
         || lower.contains("keystore")
         || lower.contains("decrypt")
     {
-        "Crypto / Keystore"
+        Some("Crypto / Keystore")
     } else if lower.contains("upload")
-        || lower.contains("send")
+        || lower.contains("exfiltrat")
         || lower.contains("http")
         || lower.contains("socket")
-        || lower.contains("urlconnection")
+        || lower.contains("send data")
+        || lower.contains("remote server")
     {
-        "Network / Exfiltration"
+        Some("Network / Exfiltration")
     } else if lower.contains("file")
         || lower.contains("storage")
         || lower.contains("sdcard")
         || lower.contains("external")
     {
+        Some("File / Storage")
+    } else {
+        None
+    }
+}
+
+fn classify_from_apis(api_calls: &[String]) -> &'static str {
+    let apis: Vec<String> = api_calls.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let has_any = |needles: &[&str]| {
+        apis.iter()
+            .any(|api| needles.iter().any(|n| api.contains(n)))
+    };
+
+    if has_any(&[
+        "ljava/lang/runtime;->exec",
+        "ljava/lang/processbuilder;",
+    ]) {
+        "Shell exec"
+    } else if has_any(&[
+        "ldalvik/system/dexclassloader;",
+        "ldalvik/system/pathclassloader;",
+        "ldalvik/system/inmemorydexclassloader;",
+        "ljava/lang/classloader;->loadclass",
+    ]) {
+        "Dynamic code loading"
+    } else if has_any(&[
+        "landroid/media/projection/mediaprojection",
+    ]) {
+        "Screen capture"
+    } else if has_any(&["landroid/nfc/tech/isodep", "landroid/nfc/nfcadapter"]) {
+        "NFC / Card communication"
+    } else if has_any(&[
+        "landroid/telephony/telephonymanager;->getdeviceid",
+        "landroid/telephony/telephonymanager;->getimei",
+        "landroid/telephony/telephonymanager;->getsubscriberid",
+    ]) {
+        "Device identifiers"
+    } else if has_any(&[
+        "landroid/location/locationmanager;",
+        "fusedlocationproviderclient",
+    ]) {
+        "Location tracking"
+    } else if has_any(&["landroid/telephony/smsmanager;"]) {
+        "SMS / Telephony"
+    } else if has_any(&[
+        "landroid/hardware/camera",
+        "landroid/media/mediarecorder;",
+        "landroid/media/audiorecord;",
+    ]) {
+        "Camera / Audio"
+    } else if has_any(&[
+        "ljavax/crypto/cipher;",
+        "ljava/security/keystore;",
+    ]) {
+        "Crypto / Keystore"
+    } else if has_any(&[
+        "ljava/net/httpurlconnection;",
+        "ljava/net/socket;",
+        "lokhttp3/okhttpclient;",
+    ]) {
+        "Network / Exfiltration"
+    } else if has_any(&["ljava/io/file;", "landroid/os/environment;->getexternalstorage"]) {
         "File / Storage"
     } else {
         "Other behavior"
