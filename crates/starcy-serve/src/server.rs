@@ -487,7 +487,7 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
     let token = &state.token;
     let html = format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -495,23 +495,27 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'">
 <title>Starcy Source Browser</title>
 <style>
-  :root {{ --bg:#0B0F14; --surface:#121821; --border:#243041; --text:#E6EDF3; --muted:#8B98A9; --accent:#5B8CFF; }}
+  :root, [data-theme="dark"] {{ --bg:#0B0F14; --surface:#121821; --border:#243041; --text:#E6EDF3; --muted:#8B98A9; --accent:#5B8CFF; --hover:#18212D; --hl:rgba(245,197,66,0.22); }}
+  [data-theme="light"] {{ --bg:#F6F8FA; --surface:#FFFFFF; --border:#D0D7DE; --text:#1F2328; --muted:#57606A; --accent:#0969DA; --hover:#EEF2F6; --hl:rgba(255,212,59,0.35); }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; font-family:Inter,system-ui,sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }}
   header {{ display:flex; align-items:center; gap:12px; padding:10px 16px; background:var(--surface); border-bottom:1px solid var(--border); }}
   header a {{ color:var(--accent); text-decoration:none; font-size:13px; }}
   header h1 {{ margin:0; font-size:15px; font-weight:600; }}
+  #theme-toggle {{ background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:4px 10px; font-size:12px; cursor:pointer; }}
+  #theme-toggle:hover {{ background:var(--hover); }}
   #status {{ margin-left:auto; font-size:12px; color:var(--muted); }}
   main {{ flex:1; display:flex; min-height:0; }}
   aside {{ width:320px; min-width:220px; border-right:1px solid var(--border); background:var(--surface); display:flex; flex-direction:column; }}
   #filter {{ margin:10px; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px; }}
   #file-list {{ flex:1; overflow:auto; list-style:none; margin:0; padding:0 0 12px 0; }}
   #file-list li button {{ width:100%; text-align:left; background:none; border:0; color:var(--text); padding:6px 12px; font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  #file-list li button:hover, #file-list li button.active {{ background:#18212D; color:var(--accent); }}
+  #file-list li button:hover, #file-list li button.active {{ background:var(--hover); color:var(--accent); }}
   section {{ flex:1; display:flex; flex-direction:column; min-width:0; }}
   #file-header {{ padding:8px 14px; border-bottom:1px solid var(--border); font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12px; color:var(--muted); background:var(--surface); }}
   #code-view {{ flex:1; overflow:auto; padding:12px; font-family:"JetBrains Mono",ui-monospace,monospace; font-size:12.5px; line-height:1.5; }}
   .line {{ display:flex; gap:14px; white-space:pre; }}
+  .line.hl {{ background:var(--hl); }}
   .lno {{ min-width:44px; text-align:right; color:var(--muted); user-select:none; }}
 </style>
 </head>
@@ -520,6 +524,7 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
   <a href="/">&larr; Report</a>
   <h1>Starcy Source Browser</h1>
   <span id="status">Loading file tree...</span>
+  <button id="theme-toggle" type="button" aria-label="Toggle color theme">Theme</button>
 </header>
 <main>
   <aside>
@@ -533,6 +538,29 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
 </main>
 <script>
 (function() {{
+  const root = document.documentElement;
+  const themeBtn = document.getElementById('theme-toggle');
+  function applyTheme(mode) {{
+    root.setAttribute('data-theme', mode);
+    if (themeBtn) themeBtn.textContent = mode === 'dark' ? 'Light' : 'Dark';
+    try {{ localStorage.setItem('starcy-theme', mode); }} catch (_) {{}}
+  }}
+  try {{
+    const saved = localStorage.getItem('starcy-theme');
+    if (saved === 'light' || saved === 'dark') {{
+      applyTheme(saved);
+    }} else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {{
+      applyTheme('light');
+    }} else {{
+      applyTheme('dark');
+    }}
+  }} catch (_) {{ applyTheme('dark'); }}
+  if (themeBtn) {{
+    themeBtn.addEventListener('click', () => {{
+      const cur = root.getAttribute('data-theme') || 'dark';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    }});
+  }}
   const meta = document.querySelector('meta[name="starcy-session"]');
   const token = meta ? meta.getAttribute('content') : '';
   const headers = {{ 'X-Starcy-Token': token }};
@@ -578,7 +606,7 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
           const row = document.createElement('div');
           row.className = 'line';
           if (targetLine && lineNo === targetLine) {{
-            row.style.background = 'rgba(245,197,66,0.22)';
+            row.className = 'line hl';
             scrollEl = row;
           }}
           const no = document.createElement('span');
