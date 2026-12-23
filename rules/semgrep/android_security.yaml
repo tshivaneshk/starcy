@@ -204,7 +204,7 @@ rules:
         URL endpoint = new URL("http://api.example.com/v1/login");
       after: |
         URL endpoint = new URL("https://api.example.com/v1/login");
-    pattern-regex: '"http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com)[A-Za-z0-9._-]+[^"]*"'
+    pattern-regex: '"http://(?!localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com|www\.w3\.org|ns\.adobe\.com|xmlpull\.org|purl\.org|www\.apache\.org|schemas\.xmlsoap\.org)[A-Za-z0-9._-]+[^"]*"'
 
   - id: android-trust-all-trustmanager
     languages: [java, kotlin]

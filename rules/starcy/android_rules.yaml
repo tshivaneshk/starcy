@@ -216,7 +216,7 @@ rules:
     languages: [java, kotlin]
     pattern: '"http://'
     regex: '"http://[A-Za-z0-9._-]+[^"]*"'
-    negative_pattern: '"http://(localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com)'
+    negative_pattern: '"http://(localhost|127\.0\.0\.1|10\.0\.2\.2|schemas\.android\.com|www\.w3\.org|ns\.adobe\.com|xmlpull\.org|purl\.org|www\.apache\.org|schemas\.xmlsoap\.org)'
     summary: Source code contains a hardcoded non-local cleartext HTTP URL.
     impact: Network traffic sent to the endpoint is exposed to eavesdropping and modification on untrusted networks.
     masvs: MASVS-NETWORK-1
