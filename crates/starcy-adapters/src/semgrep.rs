@@ -268,12 +268,16 @@ pub fn normalize_semgrep(results: &[SemgrepResult], tool_id: &str) -> Vec<Findin
             let rule_id = if res.rule_id.is_empty() {
                 "semgrep.unknown".to_string()
             } else {
-                res.rule_id.clone()
+                res.rule_id
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&res.rule_id)
+                    .to_string()
             };
             let severity = map_severity(&res.severity);
-            let category = map_category(res.category.as_deref(), &rule_id);
+            let category = map_category(res.category.as_deref(), &res.rule_id);
             let id = compute_finding_id(&rule_id, &res.file, Some(line_range), &res.snippet);
-            let short_rule = rule_id.rsplit('.').next().unwrap_or(&rule_id);
+            let short_rule = rule_id.as_str();
             let title = format!("{short_rule} in {} ({})", res.file, line_range.start);
             let summary = if res.message.is_empty() {
                 format!("Semgrep rule {rule_id} matched {}", res.file)

@@ -866,6 +866,10 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     canonicalize_taint_paths(&mut taint_paths);
     canonicalize_call_graph(&mut call_graph);
 
+    // Normalize all finding paths (strip workdir / extracted / local user prefixes)
+    // BEFORE Stage 4 correlation so deduplication matches across tools.
+    sanitize_findings_paths(&mut findings, &workdir, &extracted_dir, &options.input_path);
+
     // -----------------------------------------------------------------------
     // Stage 4: Correlate (cross-tool dedup, occurrence collapse, reachability)
     // -----------------------------------------------------------------------
@@ -1036,6 +1040,12 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     };
 
     // Part C5: strip local absolute paths before Stage 6/7.
+    sanitize_findings_paths(
+        &mut report.findings,
+        &workdir,
+        &extracted_dir,
+        &options.input_path,
+    );
     sanitize_report_paths(&mut report, &extracted_dir, &options.input_path);
 
     // WP4: dedup native endpoints across ABIs and parse network_security_config.xml if present.
@@ -1332,18 +1342,33 @@ fn sanitize_workdir_name(raw: &str) -> String {
     }
 }
 
-fn sanitize_single_path(raw: &str, extracted_norm: &str, input_norm: &str) -> String {
+fn sanitize_single_path(raw: &str, workdir_norm: &str, extracted_norm: &str, input_norm: &str) -> String {
     let mut s = raw.replace('\\', "/");
-    if !extracted_norm.is_empty() {
-        let prefix = extracted_norm.trim_end_matches('/');
-        if let Some(rest) = s.strip_prefix(prefix) {
+    // Prefer stripping `workdir` first so paths remain `jadx/...`, `apktool/...`, `extracted/...`.
+    if !workdir_norm.is_empty() {
+        let prefix = workdir_norm.trim_end_matches('/');
+        if let Some(rest) = strip_prefix_ignore_ascii_case(&s, prefix) {
             s = rest.trim_start_matches('/').to_string();
         }
     }
-    if !input_norm.is_empty() && s == input_norm {
+    if !extracted_norm.is_empty() {
+        let prefix = extracted_norm.trim_end_matches('/');
+        if let Some(rest) = strip_prefix_ignore_ascii_case(&s, prefix) {
+            s = rest.trim_start_matches('/').to_string();
+        }
+    }
+    if !input_norm.is_empty() && s.eq_ignore_ascii_case(input_norm) {
         if let Some(name) = input_norm.rsplit('/').next() {
             s = name.to_string();
         }
+    }
+    // Strip any leftover `.starcy-work/<slug>/` prefix.
+    if let Some(idx) = s.find("/.starcy-work/") {
+        let after = &s[idx + "/.starcy-work/".len()..];
+        s = match after.find('/') {
+            Some(slash) => after[slash + 1..].to_string(),
+            None => after.to_string(),
+        };
     }
     for marker in ["C:/Users/", "c:/Users/", "/Users/", "/home/"] {
         if let Some(idx) = s.find(marker) {
@@ -1358,6 +1383,50 @@ fn sanitize_single_path(raw: &str, extracted_norm: &str, input_norm: &str) -> St
     s.trim_start_matches('/').to_string()
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let pbytes = prefix.as_bytes();
+    if bytes.len() >= pbytes.len() && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
+        Some(&s[pbytes.len()..])
+    } else {
+        None
+    }
+}
+
+fn sanitize_findings_paths(
+    findings: &mut [Finding],
+    workdir: &Path,
+    extracted_dir: &Path,
+    input_path: &Path,
+) {
+    let workdir_norm = workdir.to_string_lossy().replace('\\', "/");
+    let extracted_norm = extracted_dir.to_string_lossy().replace('\\', "/");
+    let input_norm = input_path.to_string_lossy().replace('\\', "/");
+
+    for finding in findings {
+        for ev in &mut finding.evidence {
+            let old = ev.file.clone();
+            let clean = sanitize_single_path(&old, &workdir_norm, &extracted_norm, &input_norm);
+            if old != clean && finding.title.contains(&old) {
+                finding.title = finding.title.replace(&old, &clean);
+            }
+            if finding.title.contains('\\') {
+                finding.title = finding.title.replace('\\', "/");
+            }
+            if !workdir_norm.is_empty() && finding.title.contains(&workdir_norm) {
+                finding.title = finding
+                    .title
+                    .replace(&format!("{}/", workdir_norm.trim_end_matches('/')), "")
+                    .replace(workdir_norm.trim_end_matches('/'), "");
+            }
+            ev.file = clean;
+        }
+        for occ in &mut finding.occurrences {
+            occ.file = sanitize_single_path(&occ.file, &workdir_norm, &extracted_norm, &input_norm);
+        }
+    }
+}
+
 /// Strips local absolute path prefixes from report evidence, occurrences, native libs, and packers.
 pub fn sanitize_report_paths(report: &mut Report, extracted_dir: &Path, input_path: &Path) {
     let extracted_norm = extracted_dir.to_string_lossy().replace('\\', "/");
@@ -1365,17 +1434,17 @@ pub fn sanitize_report_paths(report: &mut Report, extracted_dir: &Path, input_pa
 
     for finding in &mut report.findings {
         for ev in &mut finding.evidence {
-            ev.file = sanitize_single_path(&ev.file, &extracted_norm, &input_norm);
+            ev.file = sanitize_single_path(&ev.file, "", &extracted_norm, &input_norm);
         }
         for occ in &mut finding.occurrences {
-            occ.file = sanitize_single_path(&occ.file, &extracted_norm, &input_norm);
+            occ.file = sanitize_single_path(&occ.file, "", &extracted_norm, &input_norm);
         }
     }
     for lib in &mut report.native_libs {
-        lib.path = sanitize_single_path(&lib.path, &extracted_norm, &input_norm);
+        lib.path = sanitize_single_path(&lib.path, "", &extracted_norm, &input_norm);
     }
     for packer in &mut report.packers {
-        packer.file = sanitize_single_path(&packer.file, &extracted_norm, &input_norm);
+        packer.file = sanitize_single_path(&packer.file, "", &extracted_norm, &input_norm);
     }
 }
 
@@ -4440,6 +4509,7 @@ mod path_sanitization_tests {
         assert_eq!(
             sanitize_single_path(
                 r"C:\Users\alice\scans\work\extracted\lib\arm64-v8a\libapp.so",
+                "",
                 r"C:/Users/alice/scans/work/extracted",
                 r"C:/Users/alice/app.apk",
             ),
@@ -4447,18 +4517,28 @@ mod path_sanitization_tests {
         );
         assert_eq!(
             sanitize_single_path(
+                r"C:\Users\alice\repo\.starcy-work\app-abc123\jadx\sources\com\example\Main.java",
+                r"C:/Users/alice/repo/.starcy-work/app-abc123",
+                r"C:/Users/alice/repo/.starcy-work/app-abc123/extracted",
+                r"C:/Users/alice/app.apk",
+            ),
+            "jadx/sources/com/example/Main.java"
+        );
+        assert_eq!(
+            sanitize_single_path(
                 r"C:\Users\bob\Downloads\sample.apk",
+                "",
                 "",
                 r"C:/Users/bob/Downloads/sample.apk",
             ),
             "sample.apk"
         );
         assert_eq!(
-            sanitize_single_path("/home/charlie/work/classes.dex", "", ""),
+            sanitize_single_path("/home/charlie/work/classes.dex", "", "", ""),
             "work/classes.dex"
         );
         assert_eq!(
-            sanitize_single_path("/Users/dave/proj/AndroidManifest.xml", "", ""),
+            sanitize_single_path("/Users/dave/proj/AndroidManifest.xml", "", "", ""),
             "proj/AndroidManifest.xml"
         );
     }

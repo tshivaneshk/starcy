@@ -422,7 +422,7 @@ fn find_embedded_snippet(scan_dir: &Path, rel: &Path) -> Option<String> {
         };
         for ev in evs {
             let loc = ev
-                .get("location")
+                .get("file")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .replace('\\', "/");
