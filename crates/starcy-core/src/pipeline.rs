@@ -666,7 +666,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             .config
             .sidecars_dir
             .clone()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_SIDECARS_DIR));
+            .unwrap_or_else(|| find_starcy_root().join(DEFAULT_SIDECARS_DIR));
 
         let (
             starcy_rules_res,
@@ -2334,7 +2334,7 @@ async fn run_yara_stage(scan_dirs: &[ScanDir], options: &ScanOptions) -> YaraSta
         .config
         .yara_rules_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_YARA_RULES_DIR));
+        .unwrap_or_else(|| find_starcy_root().join(DEFAULT_YARA_RULES_DIR));
     let dirs = scan_dirs.to_vec();
     let t0 = Instant::now();
 
@@ -2732,7 +2732,7 @@ async fn run_starcy_rules_stage(
         .config
         .starcy_rules_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_STARCY_RULES_DIR));
+        .unwrap_or_else(|| find_starcy_root().join(DEFAULT_STARCY_RULES_DIR));
     let dirs = scan_dirs.to_vec();
     let t0 = Instant::now();
 
@@ -3027,10 +3027,19 @@ async fn run_semgrep_stage(
         .config
         .semgrep_rules_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SEMGREP_RULES_DIR));
-    if semgrep_rules_dir.is_dir() {
-        adapter = adapter.with_config(absolutize_path(&semgrep_rules_dir));
+        .unwrap_or_else(|| find_starcy_root().join(DEFAULT_SEMGREP_RULES_DIR));
+    if !semgrep_rules_dir.is_dir() {
+        return SemgrepStageResult {
+            health: degraded_health(
+                ID,
+                format!("semgrep rules directory not found: {}", semgrep_rules_dir.display()),
+                Some("verify rules/semgrep exists".to_string()),
+                0,
+            ),
+            findings: Vec::new(),
+        };
     }
+    adapter = adapter.with_config(absolutize_path(&semgrep_rules_dir));
     if let Some(c) = cache {
         adapter = adapter.with_cache(c.clone());
     }

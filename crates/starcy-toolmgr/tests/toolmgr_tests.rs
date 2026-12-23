@@ -300,7 +300,7 @@ fn discovery_finds_stub_on_path_without_tools_dir_and_respects_priority() -> Tes
     assert_eq!(found.source, DiscoverySource::PathEnv);
     assert_eq!(found.path, path_stub);
 
-    // 2. LocalTools present, but PathEnv still beats LocalTools.
+    // 2. LocalTools present -> bundled tools/ beats PathEnv.
     let local_tools = tmp.path().join("tools");
     let local_bin_dir = local_tools.join("stubtool");
     fs::create_dir_all(&local_bin_dir)?;
@@ -308,10 +308,10 @@ fn discovery_finds_stub_on_path_without_tools_dir_and_respects_priority() -> Tes
     fs::write(&local_stub, stub_body)?;
 
     cfg.tools_dir = local_tools.clone();
-    let found_path_over_local = discover_tool("stubtool", &["stubtool".to_string()], &cfg)
+    let found_local_over_path = discover_tool("stubtool", &["stubtool".to_string()], &cfg)
         .ok_or("expected stubtool to be discovered")?;
-    assert_eq!(found_path_over_local.source, DiscoverySource::PathEnv);
-    assert_eq!(found_path_over_local.path, path_stub);
+    assert_eq!(found_local_over_path.source, DiscoverySource::LocalTools);
+    assert_eq!(found_local_over_path.path, local_stub);
 
     // 3. CliOverride beats PathEnv (and LocalTools).
     let override_dir = tmp.path().join("cli_override");

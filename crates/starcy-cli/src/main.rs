@@ -311,9 +311,7 @@ fn init_tracing(quiet: bool) {
 
 /// Puts `tools/jadx/bin` on `PATH` so tools that call `jadx` themselves can find it.
 fn add_bundled_jadx_to_path() {
-    let Ok(bin) = std::path::absolute("tools/jadx/bin") else {
-        return;
-    };
+    let bin = starcy_core::find_starcy_root().join("tools").join("jadx").join("bin");
     if !bin.is_dir() {
         return;
     }
@@ -419,7 +417,12 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
         }
     }
 
-    let config = StarcyConfig::load_optional(args.config.as_deref())
+    let default_cfg_path = starcy_core::find_starcy_root().join("starcy.toml");
+    let cfg_path = args
+        .config
+        .as_deref()
+        .or_else(|| default_cfg_path.is_file().then_some(default_cfg_path.as_path()));
+    let config = StarcyConfig::load_optional(cfg_path)
         .context("failed to load Starcy configuration")?;
 
     let run_out = std::path::absolute(resolve_scan_output_dir(
@@ -848,7 +851,9 @@ fn run_doctor(
 }
 
 fn run_rules(args: RulesArgs) -> Result<ExitCode> {
-    let rules_dir = args.dir.unwrap_or_else(|| PathBuf::from("rules/starcy"));
+    let rules_dir = args
+        .dir
+        .unwrap_or_else(|| starcy_core::find_starcy_root().join("rules/starcy"));
 
     match args.action {
         RulesAction::List => {
