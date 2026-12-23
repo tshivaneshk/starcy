@@ -62,7 +62,7 @@ category = "fingerprint"
 version = "2.1.5"
 pinned = false
 executables = ["apkid"]
-version_args = ["--version"]
+version_args = ["-h"]
 requires = ["python>=3.10"]
 install_hint = "pip install apkid"
 

@@ -398,7 +398,7 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
     let config = StarcyConfig::load_optional(args.config.as_deref())
         .context("failed to load Starcy configuration")?;
 
-    let run_out = resolve_scan_output_dir(&args.out, &args.file, !args.no_timestamp_dir);
+    let run_out = std::path::absolute(resolve_scan_output_dir(&args.out, &args.file, !args.no_timestamp_dir))?;
     let mut options = ScanOptions::new(args.file.clone(), run_out.clone());
     options.profile = if args.deep {
         ScanProfile::Deep
