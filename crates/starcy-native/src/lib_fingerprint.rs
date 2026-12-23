@@ -311,9 +311,15 @@ fn parse_version_tuple(v: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+fn is_prerelease_version(ver: &str) -> bool {
+    let lower = ver.to_ascii_lowercase();
+    lower.contains("-alpha") || lower.contains("-beta") || lower.contains("-rc")
+}
+
 /// Flags stale or pre-release dependencies using the bundled `rules/androidx_latest.toml`
 /// table (informational signal, distinct from CVEs) (WP7).
 pub fn detect_outdated_or_prerelease_components(sbom: &[SbomComponent]) -> Vec<Finding> {
+    const BASELINE_DATE: &str = "2026-12-23";
     let latest_map = load_latest_versions();
     let mut findings = Vec::new();
     for comp in sbom {
@@ -323,17 +329,16 @@ pub fn detect_outdated_or_prerelease_components(sbom: &[SbomComponent]) -> Vec<F
         if !is_valid_version(ver) {
             continue;
         }
-        let ver_lower = ver.to_ascii_lowercase();
-        let is_prerelease = ver_lower.contains("-alpha")
-            || ver_lower.contains("-beta")
-            || ver_lower.contains("-rc");
+        let is_prerelease = is_prerelease_version(ver);
         let latest = latest_map.get(&comp.name);
-        let is_stale = latest.is_some_and(|lat| {
-            matches!(
-                (parse_version_tuple(ver), parse_version_tuple(lat)),
-                (Some(cur), Some(tgt)) if cur < tgt
-            )
+        let upgrade_target = latest.filter(|lat| {
+            !is_prerelease_version(lat)
+                && matches!(
+                    (parse_version_tuple(ver), parse_version_tuple(lat)),
+                    (Some(cur), Some(tgt)) if cur < tgt
+                )
         });
+        let is_stale = upgrade_target.is_some();
 
         if !is_prerelease && !is_stale {
             continue;
@@ -343,9 +348,9 @@ pub fn detect_outdated_or_prerelease_components(sbom: &[SbomComponent]) -> Vec<F
         let title = if is_prerelease {
             format!("Pre-release dependency: {} {ver}", comp.name)
         } else {
-            let lat_str = latest.map(String::as_str).unwrap_or("latest");
+            let lat_str = upgrade_target.map(String::as_str).unwrap_or("latest");
             format!(
-                "Stale dependency: {} {ver} (latest known: {lat_str})",
+                "Stale dependency: {} {ver} (latest known as of {BASELINE_DATE}: {lat_str})",
                 comp.name
             )
         };
@@ -374,18 +379,19 @@ pub fn detect_outdated_or_prerelease_components(sbom: &[SbomComponent]) -> Vec<F
                 symbol: Some(comp.name.clone()),
             }],
             remediation: Remediation {
-                summary: match latest {
+                summary: match upgrade_target {
                     Some(lat) => format!(
-                        "Upgrade `{}` from `{ver}` to `{lat}` (or newer stable release).",
+                        "Upgrade `{}` from `{ver}` to `{lat}` (or newer stable release; offline baseline as of {BASELINE_DATE}).",
                         comp.name
                     ),
                     None => format!(
-                        "Upgrade pre-release `{}` (`{ver}`) to a stable release.",
+                        "No newer stable release is known for pre-release `{}` (`{ver}`) in the offline baseline (as of {BASELINE_DATE}); check the library release notes.",
                         comp.name
                     ),
                 },
-                severity_justification:
-                    "Stale/pre-release dependency signal (not a confirmed CVE).".to_string(),
+                severity_justification: format!(
+                    "Stale/pre-release dependency signal from offline baseline as of {BASELINE_DATE} (not a confirmed CVE)."
+                ),
                 code_fix: None,
                 effort: "low".to_string(),
                 references: Vec::new(),

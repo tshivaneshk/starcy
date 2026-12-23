@@ -1,4 +1,4 @@
-# Bundled baseline of latest-known AndroidX / ecosystem versions (WP7).
+# Bundled baseline of latest-known AndroidX / ecosystem versions (as of 2026-12-23).
 # Used for stale/pre-release dependency signals (not CVEs).
 
 [latest]
