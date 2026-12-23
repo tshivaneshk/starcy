@@ -232,6 +232,16 @@ pub fn parse_semgrep(json_output: &str) -> Result<Vec<SemgrepResult>, AdapterErr
             let end_line = raw.end.line.max(start_line);
             let fix = raw.extra.fix.filter(|f| !f.trim().is_empty());
 
+            let raw_lines = raw.extra.lines.trim();
+            let snippet = if raw_lines.eq_ignore_ascii_case("requires login")
+                || raw_lines.is_empty()
+            {
+                read_source_lines(&raw.path, start_line, end_line)
+                    .unwrap_or_else(|| raw_lines.to_string())
+            } else {
+                raw_lines.to_string()
+            };
+
             SemgrepResult {
                 rule_id: raw.check_id.trim().to_string(),
                 file,
@@ -239,7 +249,7 @@ pub fn parse_semgrep(json_output: &str) -> Result<Vec<SemgrepResult>, AdapterErr
                 end_line,
                 message: raw.extra.message.trim().to_string(),
                 severity: raw.extra.severity.trim().to_string(),
-                snippet: raw.extra.lines.trim().to_string(),
+                snippet,
                 fix,
                 category,
                 cwe,
@@ -257,6 +267,29 @@ pub fn parse_semgrep(json_output: &str) -> Result<Vec<SemgrepResult>, AdapterErr
             .then_with(|| a.rule_id.cmp(&b.rule_id))
     });
     Ok(results)
+}
+
+fn read_source_lines(path: &str, start_line: u32, end_line: u32) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let start = start_line.max(1) as usize;
+    let end = end_line.max(start_line).min(start_line.saturating_add(20)) as usize;
+    let extracted: Vec<&str> = content
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let lineno = idx + 1;
+            if lineno >= start && lineno <= end {
+                Some(line)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if extracted.is_empty() {
+        None
+    } else {
+        Some(extracted.join("\n").trim().to_string())
+    }
 }
 
 /// Normalizes [`SemgrepResult`] records into canonical evidence-backed [`Finding`] values.
@@ -548,6 +581,31 @@ mod tests {
                 .map(|c| c.language.as_str()),
             Some("java")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn replaces_requires_login_with_actual_file_lines() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let src = dir.path().join("Sample.java");
+        std::fs::write(&src, "class Sample {\n    String x = \"ok\";\n    MessageDigest.getInstance(\"MD5\");\n}\n")?;
+        let json = serde_json::json!({
+            "results": [{
+                "check_id": "rules.semgrep.android-md5",
+                "path": src.to_string_lossy(),
+                "start": { "line": 3, "col": 5 },
+                "end": { "line": 3, "col": 38 },
+                "extra": {
+                    "message": "MD5 used",
+                    "severity": "WARNING",
+                    "lines": "requires login"
+                }
+            }]
+        })
+        .to_string();
+        let parsed = parse_semgrep(&json)?;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].snippet, "MessageDigest.getInstance(\"MD5\");");
         Ok(())
     }
 
