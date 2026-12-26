@@ -41,6 +41,7 @@ fn inv(path: &str) -> FileInventoryEntry {
         compressed_size_bytes: 64,
         is_dir: false,
         sha256: None,
+        split: None,
     }
 }
 
@@ -300,9 +301,13 @@ fn symlink_and_duplicate_entries_are_rejected() {
             ("res\\a.xml", b"2", None, CompressionMethod::Stored),
         ],
     );
-    let err = extract_archive(&dup_apk, &dir.path().join("o2"), &IntakeLimits::default())
-        .expect_err("duplicate should fail");
-    assert!(matches!(err, NativeError::DuplicateEntry(_)));
+    let (_inv, dups) = starcy_native::extract_archive_with_duplicates(
+        &dup_apk,
+        &dir.path().join("o2"),
+        &IntakeLimits::default(),
+    )
+    .expect("duplicate entries should be recorded instead of aborting");
+    assert_eq!(dups, vec!["res/a.xml".to_string()]);
 }
 
 #[test]

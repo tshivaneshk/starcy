@@ -100,6 +100,8 @@ mod tests {
             scan_finished_at: now,
             input_file: "app.apk".to_string(),
             hashes: Hashes::default(),
+            splits: Vec::new(),
+            stage_timings_ms: std::collections::BTreeMap::new(),
             metadata: AppMetadata::default(),
             signing: SigningInfo::default(),
             packers: Vec::new(),

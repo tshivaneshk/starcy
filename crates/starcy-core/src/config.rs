@@ -1,5 +1,6 @@
 //! Configuration schema (`starcy.toml`) with safe defaults.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,8 +12,11 @@ use starcy_native::{
 
 use crate::error::CoreError;
 
-/// Default per-tool execution timeout in seconds.
+/// Default per-tool execution timeout in seconds for light probes.
 pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 120;
+
+/// Default per-tool execution timeout in seconds for heavy decompilers/analyzers.
+pub const DEFAULT_HEAVY_TOOL_TIMEOUT_SECS: u64 = 600;
 
 /// Top-level Starcy configuration loaded from optional `starcy.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,8 +24,12 @@ pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 120;
 pub struct StarcyConfig {
     /// Maximum concurrent tool executions (bounded semaphore permits).
     pub threads: usize,
-    /// Per-tool hard timeout in seconds.
+    /// Per-tool hard timeout in seconds for light probes.
     pub timeout_secs: u64,
+    /// Per-tool hard timeout in seconds for heavy tools (`jadx`, `apktool`, `flowdroid`, `ghidra`, `blutter`, `semgrep`).
+    pub heavy_timeout_secs: u64,
+    /// Optional per-tool timeout overrides in seconds (`[tool_timeouts]`).
+    pub tool_timeouts: BTreeMap<String, u64>,
     /// Optional content-addressed cache directory for adapter outputs.
     pub cache_dir: Option<PathBuf>,
     /// Optional directory containing locally installed external tools.
@@ -70,6 +78,8 @@ impl Default for StarcyConfig {
         Self {
             threads,
             timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
+            heavy_timeout_secs: DEFAULT_HEAVY_TOOL_TIMEOUT_SECS,
+            tool_timeouts: BTreeMap::new(),
             cache_dir: None,
             tools_dir: None,
             lockfile_path: None,
@@ -116,6 +126,9 @@ impl StarcyConfig {
         if self.timeout_secs == 0 {
             self.timeout_secs = DEFAULT_TOOL_TIMEOUT_SECS;
         }
+        if self.heavy_timeout_secs == 0 {
+            self.heavy_timeout_secs = DEFAULT_HEAVY_TOOL_TIMEOUT_SECS;
+        }
         if self.intake.max_file_count == 0 {
             self.intake.max_file_count = DEFAULT_MAX_FILE_COUNT;
         }
@@ -133,6 +146,23 @@ impl StarcyConfig {
     /// Returns the per-tool hard timeout as a [`Duration`].
     pub fn tool_timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.max(1))
+    }
+
+    /// Returns the effective timeout for a specific tool ID (honoring `[tool_timeouts]`,
+    /// `heavy_timeout_secs` for decompilers/deep analyzers, and `timeout_secs` otherwise).
+    pub fn timeout_for_tool(&self, tool_id: &str) -> Duration {
+        let key = tool_id.trim().to_ascii_lowercase();
+        if let Some(&secs) = self.tool_timeouts.get(&key) {
+            return Duration::from_secs(secs.max(1));
+        }
+        if matches!(
+            key.as_str(),
+            "jadx" | "apktool" | "flowdroid" | "ghidra" | "blutter" | "semgrep" | "unity"
+        ) {
+            Duration::from_secs(self.heavy_timeout_secs.max(self.timeout_secs).max(1))
+        } else {
+            Duration::from_secs(self.timeout_secs.max(1))
+        }
     }
 
     /// Converts intake limits into `starcy_native::IntakeLimits`.

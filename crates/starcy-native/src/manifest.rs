@@ -22,6 +22,7 @@ const RES_STRING_POOL_TYPE: u16 = 0x0001;
 const RES_XML_TYPE: u16 = 0x0003;
 const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
 const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103;
+const RES_XML_CDATA_TYPE: u16 = 0x0104;
 const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180;
 
 // String pool flags.
@@ -60,6 +61,7 @@ enum ManifestEvent {
     EndElement {
         name: String,
     },
+    Text(String),
 }
 
 /// Returns true if `bytes` looks like an Android binary XML (AXML) document.
@@ -195,6 +197,19 @@ fn decode_axml_events(bytes: &[u8]) -> Result<Vec<ManifestEvent>, NativeError> {
                 depth = depth.saturating_sub(1);
                 if let Some(ev) = parse_end_element(chunk, header_size, &string_pool) {
                     events.push(ev);
+                }
+            }
+            RES_XML_CDATA_TYPE => {
+                if let Some(data_idx) = header_size
+                    .checked_add(0)
+                    .and_then(|h| read_i32_le(chunk, h))
+                {
+                    if let Some(txt) = pool_string(&string_pool, data_idx) {
+                        let trimmed = txt.trim();
+                        if !trimmed.is_empty() {
+                            events.push(ManifestEvent::Text(trimmed.to_string()));
+                        }
+                    }
                 }
             }
             _ => {
@@ -365,6 +380,9 @@ fn known_android_attr_name(res_id: u32) -> Option<&'static str> {
         0x0101_002a => Some("path"),
         0x0101_002b => Some("pathPrefix"),
         0x0101_002c => Some("pathPattern"),
+        0x0101_0012 => Some("taskAffinity"),
+        0x0101_001d => Some("launchMode"),
+        0x0101_0204 => Some("allowTaskReparenting"),
         0x0101_020c => Some("minSdkVersion"),
         0x0101_021b => Some("versionCode"),
         0x0101_021c => Some("versionName"),
@@ -461,6 +479,66 @@ fn parse_start_element(
         attrs,
         line,
     })
+}
+
+/// Reads an Android XML resource file (plain UTF-8 XML or compiled binary AXML)
+/// and returns decoded UTF-8 XML text.
+pub fn read_android_xml_file(path: &Path) -> Result<String, NativeError> {
+    let bytes = fs::read(path).map_err(|source| NativeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    decode_android_xml_bytes(&bytes)
+}
+
+/// Decodes raw Android XML bytes (plain UTF-8 XML or compiled binary AXML) into XML text.
+pub fn decode_android_xml_bytes(bytes: &[u8]) -> Result<String, NativeError> {
+    if !is_axml(bytes) {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
+    }
+    let events = decode_axml_events(bytes)?;
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    for ev in events {
+        match ev {
+            ManifestEvent::StartElement { name, attrs, .. } => {
+                xml.push('<');
+                xml.push_str(&xml_escape_text(&name));
+                for (k, v) in attrs {
+                    xml.push(' ');
+                    xml.push_str(&xml_escape_text(&k));
+                    xml.push_str("=\"");
+                    xml.push_str(&xml_escape_text(&v));
+                    xml.push('"');
+                }
+                xml.push('>');
+            }
+            ManifestEvent::EndElement { name } => {
+                xml.push_str("</");
+                xml.push_str(&xml_escape_text(&name));
+                xml.push('>');
+                xml.push('\n');
+            }
+            ManifestEvent::Text(t) => {
+                xml.push_str(&xml_escape_text(&t));
+            }
+        }
+    }
+    Ok(xml)
+}
+
+fn xml_escape_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn parse_end_element(chunk: &[u8], header_size: usize, pool: &[String]) -> Option<ManifestEvent> {
@@ -856,11 +934,16 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
                     let raw_name = find_attr(attrs, "name").unwrap_or("");
                     let qualified = qualify_component_name(&meta.package_name, raw_name);
                     if kind == ComponentKind::Activity {
-                        let has_affinity =
-                            find_attr(attrs, "taskAffinity").is_some_and(|a| !a.trim().is_empty());
+                        let raw_affinity = find_attr(attrs, "taskAffinity");
+                        let explicitly_cleared = raw_affinity.is_some_and(|a| a.trim().is_empty());
                         let is_single_task = find_attr(attrs, "launchMode")
                             .is_some_and(|m| m.eq_ignore_ascii_case("singleTask") || m == "2");
-                        if has_affinity && is_single_task {
+                        let allow_reparent = find_attr(attrs, "allowTaskReparenting")
+                            .and_then(parse_bool_attr)
+                            .unwrap_or(false);
+                        // StrandHogg 1.0/2.0: singleTask with default or custom non-empty affinity,
+                        // or allowTaskReparenting="true" without clearing taskAffinity="".
+                        if !explicitly_cleared && (is_single_task || allow_reparent) {
                             task_hijack_components.push((qualified.clone(), *line));
                         }
                     }
@@ -954,6 +1037,7 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
                 }
                 _ => {}
             },
+            ManifestEvent::Text(_) => {}
         }
     }
 
@@ -1093,6 +1177,71 @@ fn extract_metadata_and_findings(events: &[ManifestEvent]) -> ParsedManifest {
                 "CWE-926",
                 "MASVS-PLATFORM-1",
             ));
+        }
+
+        if comp.exported {
+            for filter in &comp.intent_filters {
+                let is_browsable_view = filter
+                    .actions
+                    .iter()
+                    .any(|a| a == "android.intent.action.VIEW")
+                    && filter
+                        .categories
+                        .iter()
+                        .any(|c| c == "android.intent.category.BROWSABLE");
+                for scheme in &filter.data_schemes {
+                    let s_lower = scheme.to_ascii_lowercase();
+                    if s_lower == "http" || s_lower == "https" {
+                        if is_browsable_view && !filter.auto_verify {
+                            let host_desc =
+                                filter.data_hosts.first().map(String::as_str).unwrap_or("*");
+                            let ev = manifest_evidence(
+                                pending.line,
+                                format!(
+                                    r#"<activity android:name="{}" ...><intent-filter><data android:scheme="{scheme}" android:host="{host_desc}" /></intent-filter>"#,
+                                    comp.name
+                                ),
+                                Some(comp.name.clone()),
+                            );
+                            findings.push(simple_manifest_finding(
+                                "manifest.applink_missing_autoverify",
+                                format!(
+                                    "Web deep link ({scheme}://{host_desc}) on '{}' lacks android:autoVerify=\"true\"",
+                                    comp.name
+                                ),
+                                Category::Components,
+                                Severity::Medium,
+                                ev,
+                                "Add `android:autoVerify=\"true\"` and host a valid `assetlinks.json` to prevent link hijacking.",
+                                "CWE-939",
+                                "MASVS-PLATFORM-3",
+                            ));
+                        }
+                    } else if !s_lower.is_empty() {
+                        let ev = manifest_evidence(
+                            pending.line,
+                            format!(
+                                r#"<activity android:name="{}" ...><data android:scheme="{scheme}" /></activity>"#,
+                                comp.name
+                            ),
+                            Some(comp.name.clone()),
+                        );
+                        findings.push(simple_manifest_finding(
+                            "manifest.custom_scheme_deeplink",
+                            format!(
+                                "Custom-scheme deep link ({scheme}://) registered on '{}'",
+                                comp.name
+                            ),
+                            Category::Components,
+                            Severity::Low,
+                            ev,
+                            "Prefer verified HTTPS App Links (`android:autoVerify=\"true\"`) over custom URI schemes, which any app can intercept.",
+                            "CWE-939",
+                            "MASVS-PLATFORM-3",
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1304,13 +1453,30 @@ fn build_manifest_findings(
         };
         let guard_perm = comp.permission.as_deref().or_else(|| {
             if comp.kind == ComponentKind::Provider {
-                comp.read_permission
-                    .as_deref()
-                    .or(comp.write_permission.as_deref())
+                match (
+                    comp.read_permission.as_deref(),
+                    comp.write_permission.as_deref(),
+                ) {
+                    (Some(r), Some(_w)) => Some(r),
+                    _ => None,
+                }
             } else {
                 None
             }
         });
+        let partial_provider_perm =
+            if comp.kind == ComponentKind::Provider && comp.permission.is_none() {
+                match (
+                    comp.read_permission.as_deref(),
+                    comp.write_permission.as_deref(),
+                ) {
+                    (Some(r), None) => Some(("write", r)),
+                    (None, Some(w)) => Some(("read", w)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         if let Some(perm_name) = guard_perm {
             let weak_level = perm_defs
                 .iter()
@@ -1343,6 +1509,30 @@ fn build_manifest_findings(
                     "MASVS-PLATFORM-1",
                 ));
             }
+            continue;
+        }
+        if let Some((missing_op, present_perm)) = partial_provider_perm {
+            let ev = manifest_evidence(
+                pending.line,
+                format!(
+                    r#"<provider android:name="{}" android:exported="true" (only one of read/writePermission set: {present_perm}) />"#,
+                    comp.name
+                ),
+                Some(comp.name.clone()),
+            );
+            findings.push(simple_manifest_finding(
+                "manifest.exported_provider_partial_permission",
+                format!(
+                    "Exported provider '{}' lacks {missing_op}Permission guard",
+                    comp.name
+                ),
+                Category::Components,
+                Severity::Medium,
+                ev,
+                "Guard both `android:readPermission` and `android:writePermission` with signature-level permissions or set `android:exported=\"false\"`.",
+                "CWE-926",
+                "MASVS-PLATFORM-1",
+            ));
             continue;
         }
 
@@ -1552,70 +1742,84 @@ fn simple_manifest_finding(
     }
 }
 
-/// Scans `res/xml/*paths*.xml` for overly broad `FileProvider` declarations
-/// (`<root-path>` or `<external-path>`) (WP6).
+/// Scans `res/xml/*paths*.xml` (and `.aab` `base/res/xml/*paths*.xml`) for overly broad
+/// `FileProvider` declarations (`<root-path>` or `<external-path>`). Handles both plain XML
+/// and compiled binary AXML.
 pub fn scan_fileprovider_paths(extracted_dir: &Path) -> Vec<Finding> {
-    let xml_dir = extracted_dir.join("res/xml");
-    let Ok(entries) = fs::read_dir(&xml_dir) else {
+    let mut xml_dirs = vec![
+        extracted_dir.join("res/xml"),
+        extracted_dir.join("base/res/xml"),
+    ];
+    xml_dirs.retain(|d| d.is_dir());
+    if xml_dirs.is_empty() {
         return Vec::new();
-    };
+    }
     let mut findings = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+    let mut seen_names = std::collections::BTreeSet::new();
+    for xml_dir in xml_dirs {
+        let Ok(entries) = fs::read_dir(&xml_dir) else {
             continue;
         };
-        let lower = fname.to_ascii_lowercase();
-        if !lower.ends_with(".xml") || !lower.contains("path") {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let rel = format!("res/xml/{fname}");
-        for tag in ["<root-path", "<external-path"] {
-            if content.contains(tag) {
-                let rule_id = "manifest.fileprovider_broad_path";
-                let title = format!("Overly broad FileProvider path ({tag}>) in {rel}");
-                let id = compute_finding_id(rule_id, &rel, None, tag);
-                findings.push(Finding {
-                    id,
-                    rule_id: rule_id.to_string(),
-                    title: title.clone(),
-                    category: Category::Storage,
-                    severity: Severity::Medium,
-                    confidence: Confidence::High,
-                    summary: title,
-                    impact: "Allows temporary URI grants to expose broad filesystem locations outside app-private storage.".to_string(),
-                    evidence: vec![Evidence {
-                        file: rel.clone(),
-                        line_range: None,
-                        snippet: format!("{tag} ... />"),
-                        tool: TOOL_ID.to_string(),
-                        jadx_link: None,
-                        symbol: Some(tag.to_string()),
-                    }],
-                    remediation: Remediation {
-                        summary: "Replace `<root-path>` / `<external-path>` with narrow `<files-path>` or `<cache-path>` subdirectories.".to_string(),
-                        severity_justification: "Broad FileProvider roots expand risk of arbitrary file disclosure via intent URI grants.".to_string(),
-                        code_fix: None,
-                        effort: "low".to_string(),
-                        references: vec!["https://developer.android.com/reference/androidx/core/content/FileProvider".to_string()],
-                    },
-                    standards: Standards {
-                        masvs: vec!["MASVS-STORAGE-2".to_string()],
-                        mastg: Vec::new(),
-                        cwe: vec!["CWE-22".to_string()],
-                        ..Standards::default()
-                    },
-                    cves: Vec::new(),
-                    reachability: Default::default(),
-                    sources: vec![TOOL_ID.to_string()],
-                    tags: vec!["manifest".to_string(), "fileprovider".to_string()],
-                    occurrences: Vec::new(),
-                    origin: starcy_model::Origin::FirstParty,
-                    origin_reason: format!("App-level configuration file '{rel}'"),
-                });
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if !lower.ends_with(".xml") || !lower.contains("path") {
+                continue;
+            }
+            if !seen_names.insert(lower) {
+                continue;
+            }
+            let Ok(content) = read_android_xml_file(&path) else {
+                continue;
+            };
+            let rel = format!("res/xml/{fname}");
+            for tag in ["<root-path", "<external-path"] {
+                if content.contains(tag) {
+                    let rule_id = "manifest.fileprovider_broad_path";
+                    let title = format!("Overly broad FileProvider path ({tag}>) in {rel}");
+                    let id = compute_finding_id(rule_id, &rel, None, tag);
+                    findings.push(Finding {
+                        id,
+                        rule_id: rule_id.to_string(),
+                        title: title.clone(),
+                        category: Category::Storage,
+                        severity: Severity::Medium,
+                        confidence: Confidence::High,
+                        summary: title,
+                        impact: "Allows temporary URI grants to expose broad filesystem locations outside app-private storage.".to_string(),
+                        evidence: vec![Evidence {
+                            file: rel.clone(),
+                            line_range: None,
+                            snippet: format!("{tag} ... />"),
+                            tool: TOOL_ID.to_string(),
+                            jadx_link: None,
+                            symbol: Some(tag.to_string()),
+                        }],
+                        remediation: Remediation {
+                            summary: "Replace `<root-path>` / `<external-path>` with narrow `<files-path>` or `<cache-path>` subdirectories.".to_string(),
+                            severity_justification: "Broad FileProvider roots expand risk of arbitrary file disclosure via intent URI grants.".to_string(),
+                            code_fix: None,
+                            effort: "low".to_string(),
+                            references: vec!["https://developer.android.com/reference/androidx/core/content/FileProvider".to_string()],
+                        },
+                        standards: Standards {
+                            masvs: vec!["MASVS-STORAGE-2".to_string()],
+                            mastg: Vec::new(),
+                            cwe: vec!["CWE-22".to_string()],
+                            ..Standards::default()
+                        },
+                        cves: Vec::new(),
+                        reachability: Default::default(),
+                        sources: vec![TOOL_ID.to_string()],
+                        tags: vec!["manifest".to_string(), "fileprovider".to_string()],
+                        occurrences: Vec::new(),
+                        origin: starcy_model::Origin::FirstParty,
+                        origin_reason: format!("App-level configuration file '{rel}'"),
+                    });
+                }
             }
         }
     }

@@ -7,9 +7,9 @@ use std::time::Instant;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use starcy_model::{
-    finding_id_from_primary, sort_cves, Category, Confidence, CveRef, Evidence, Finding,
-    Reachability, ReachabilityLevel, Remediation, SbomComponent, Severity, StageHealth,
-    StageStatus, Standards,
+    display_component_coord_version, finding_id_from_primary, sort_cves, Category, Confidence,
+    CveRef, Evidence, Finding, Reachability, ReachabilityLevel, Remediation, SbomComponent,
+    Severity, StageHealth, StageStatus, Standards,
 };
 use tracing::{info, warn};
 
@@ -212,7 +212,11 @@ impl IntelEngine {
 
             if ghsa_refs.is_none() && !offline {
                 let eco = comp.ecosystem.as_deref().unwrap_or("maven");
-                match self.clients.query_ghsa_package(eco, &comp.name).await {
+                match self
+                    .clients
+                    .query_ghsa_package(eco, &comp.name, comp.version.as_deref())
+                    .await
+                {
                     Ok(refs) => {
                         let fetched_at = Utc::now();
                         if let Err(err) = self
@@ -647,7 +651,7 @@ fn build_supply_chain_finding(comp: &SbomComponent, refs: &[CveRef]) -> Finding 
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("unknown");
-    let coord_version = format!("{coord}@{version}");
+    let coord_version = display_component_coord_version(comp);
 
     let max_cvss = cves.iter().filter_map(|c| c.cvss).reduce(f32::max);
     let severity = match max_cvss {
@@ -892,7 +896,10 @@ mod tests {
                             "ghsa_id": "GHSA-test-0001-abcd",
                             "cvss": { "score": 8.1 },
                             "html_url": "https://example.invalid/ghsa/1",
-                            "vulnerabilities": [{ "first_patched_version": "2.5.0" }]
+                            "vulnerabilities": [{
+                                "vulnerable_version_range": "< 2.5.0",
+                                "first_patched_version": "2.5.0"
+                            }]
                         }]))
                     }
                 }),

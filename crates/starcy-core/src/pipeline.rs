@@ -22,10 +22,10 @@ use starcy_adapters::{
     parse_gitleaks, parse_jadx_output, parse_lief, parse_osv_scanner, parse_quark, parse_semgrep,
     parse_syft_cyclonedx, quark_health, scan_directory, Aapt2Adapter, AndroguardAdapter,
     AndroguardResult, ApkidAdapter, ApkleaksAdapter, ApksignerAdapter, ApktoolAdapter,
-    BaksmaliAdapter, BlutterAdapter, Dex2JarAdapter, DiskCache, FlowdroidAdapter, GhidraAdapter,
-    GitleaksAdapter, HermesAdapter, HermesSummary, JadxAdapter, LiefAdapter, LiefResult,
-    OsvScannerAdapter, QuarkAdapter, QuarkCorroboration, RizinAdapter, SemgrepAdapter, SyftAdapter,
-    ToolAdapter, UnityAdapter, DEEP_SEMAPHORE_WEIGHT, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
+    BlutterAdapter, DiskCache, FlowdroidAdapter, GhidraAdapter, GitleaksAdapter, HermesAdapter,
+    HermesSummary, JadxAdapter, LiefAdapter, LiefResult, OsvScannerAdapter, QuarkAdapter,
+    QuarkCorroboration, RizinAdapter, SemgrepAdapter, SyftAdapter, ToolAdapter, UnityAdapter,
+    DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
 };
 use starcy_correlate::correlate_and_enrich_reachability;
 use starcy_intel::{IntelCache, IntelClients, IntelEngine};
@@ -39,8 +39,8 @@ use starcy_model::{
 use starcy_native::{
     analyze_elf_file, build_framework_aware_native_findings, check_apk_so_zip_alignment_16k,
     compute_unused_permissions, detect_abis, detect_frameworks, detect_packers, fingerprint_dir,
-    merge_components, parse_dex_dir, parse_manifest_file, resolve_native_lib_role, run_intake,
-    RulesEngine, YaraScanner,
+    inspect_apk_signing_native, merge_components, parse_dex_dir, parse_manifest_file,
+    resolve_native_lib_role, run_intake, run_intake_multi, RulesEngine, YaraScanner,
 };
 use starcy_report::{
     build_dynamic_hints, export_pdf_via_browser, render_cyclonedx, render_dynamic_hints,
@@ -67,6 +67,7 @@ const DEFAULT_SIDECARS_DIR: &str = "sidecars/python";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanProfile {
+    Fast,
     Quick,
     #[default]
     Standard,
@@ -76,8 +77,10 @@ pub enum ScanProfile {
 /// Options passed to [`run_stage0_stage1`].
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
-    /// Path to the input artifact (`.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, `.jar`).
+    /// Path to the input artifact (`.apk`, `.aab`, `.xapk`, `.apks`, `.dex`, `.jar`, or directory).
     pub input_path: PathBuf,
+    /// Optional explicit multi-APK split set (`--apk-set base.apk split_*.apk`).
+    pub input_paths: Vec<PathBuf>,
     /// Output directory where `report.json` and extracted workspace live.
     pub out_dir: PathBuf,
     /// Selected scan profile.
@@ -88,6 +91,12 @@ pub struct ScanOptions {
     pub skip_tools: BTreeSet<String>,
     /// Optional concurrency override (falls back to `config.threads`).
     pub threads_override: Option<usize>,
+    /// Optional JVM max heap cap in MB for Java decompilers (`jadx`).
+    pub jvm_xmx_mb: Option<u32>,
+    /// Emit Graphviz `call_graph.svg` (enabled automatically in Standard/Deep; opt-in in Fast).
+    pub emit_callgraph_svg: bool,
+    /// Emit real-time NDJSON `stage_started` / `stage_completed` progress lines on stdout.
+    pub json_progress: bool,
     /// Loaded configuration (`starcy.toml` or defaults).
     pub config: StarcyConfig,
     /// Offline mode (disables network intel in Stage 5 and uses SQLite cache only).
@@ -118,11 +127,15 @@ impl ScanOptions {
     pub fn new(input_path: PathBuf, out_dir: PathBuf) -> Self {
         Self {
             input_path,
+            input_paths: Vec::new(),
             out_dir,
             profile: ScanProfile::Standard,
             only_stages: BTreeSet::new(),
             skip_tools: BTreeSet::new(),
             threads_override: None,
+            jvm_xmx_mb: None,
+            emit_callgraph_svg: false,
+            json_progress: false,
             config: StarcyConfig::default(),
             offline: false,
             refresh_intel: false,
@@ -157,6 +170,10 @@ impl ScanOptions {
 
     fn is_tool_skipped(&self, tool_id: &str) -> bool {
         self.skip_tools.contains(&tool_id.to_ascii_lowercase())
+    }
+
+    fn is_fast(&self) -> bool {
+        self.profile == ScanProfile::Fast
     }
 
     fn is_quick(&self) -> bool {
@@ -278,38 +295,73 @@ pub fn write_outputs(
 ///
 /// External tool adapters (`aapt2`, `apksigner`, `apkid`) are discovered through
 /// `ToolManager` and executed under a bounded `tokio` semaphore. Missing or failing
+fn canonical_clean_path(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(s) = resolved.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{stripped}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    resolved
+}
+
+/// Executes Stages 0 and 1 (intake, manifest, signing, framework detection, packer ID).
 /// tools degrade cleanly into [`StageHealth`] entries and never crash the pipeline.
 pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, CoreError> {
-    if !options.input_path.is_file() {
+    let has_multi = !options.input_paths.is_empty();
+    let canonical_input = if options.input_path.exists() {
+        canonical_clean_path(&options.input_path)
+    } else if has_multi {
+        canonical_clean_path(&options.input_paths[0])
+    } else {
         return Err(CoreError::InputNotFound(options.input_path.clone()));
-    }
+    };
+    let canonical_inputs: Vec<PathBuf> = if has_multi {
+        options
+            .input_paths
+            .iter()
+            .map(|p| canonical_clean_path(p))
+            .collect()
+    } else {
+        vec![canonical_input.clone()]
+    };
 
     let started_at = options.fixed_timestamp.unwrap_or_else(Utc::now);
-    let sha12 = compute_file_sha256_prefix(&options.input_path, 12)?;
+    let sha12 = if canonical_input.is_file() {
+        compute_file_sha256_prefix(&canonical_input, 12)?
+    } else {
+        "bundle".to_string()
+    };
     let app_slug = sanitize_workdir_name(
-        options
-            .input_path
+        canonical_input
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("app"),
     );
-    let workdir = options
+    let workdir_raw = options
         .work_dir
         .clone()
         .unwrap_or_else(|| default_work_root().join(format!("{app_slug}-{sha12}")));
     match options.cache_mode {
         CacheMode::CleanCache | CacheMode::AutoClean => {
-            if workdir.exists() {
-                let _ = std::fs::remove_dir_all(&workdir);
+            if workdir_raw.exists() {
+                let _ = std::fs::remove_dir_all(&workdir_raw);
             }
         }
         CacheMode::KeepCache => {}
     }
-    let extracted_dir = workdir.join("extracted");
-    std::fs::create_dir_all(&workdir).map_err(|source| CoreError::Io {
-        path: workdir.clone(),
+    std::fs::create_dir_all(&workdir_raw).map_err(|source| CoreError::Io {
+        path: workdir_raw.clone(),
         source,
     })?;
+    let workdir = canonical_clean_path(&workdir_raw);
+    let extracted_dir = workdir.join("extracted");
 
     let mut stage_health: Vec<StageHealth> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
@@ -330,11 +382,26 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let deterministic = options.fixed_timestamp.is_some();
 
     let tool_manager = match options.tool_manager.clone() {
-        Some(tm) => Ok(tm),
+        Some(tm) => {
+            if options.tool_overrides.is_empty() {
+                Ok(tm)
+            } else {
+                let mut merged = tm.config().overrides.clone();
+                merged.extend(options.tool_overrides.clone());
+                Ok(tm.with_overrides(merged))
+            }
+        }
         None => ToolManager::load(
             options.config.lockfile_path.as_deref(),
             options.config.tools_dir.as_deref(),
-        ),
+        )
+        .map(|tm| {
+            if options.tool_overrides.is_empty() {
+                tm
+            } else {
+                tm.with_overrides(options.tool_overrides.clone())
+            }
+        }),
     };
 
     // Part A5: deep_preflight check when deep profile is active.
@@ -374,8 +441,13 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     // Stage 0: Intake (streaming hashes, format detection, safe extraction)
     // -----------------------------------------------------------------------
     let t0 = Instant::now();
+    emit_stage_start(options.json_progress, "stage0.intake");
     let intake_limits = options.config.intake_limits();
-    let intake = run_intake(&options.input_path, &extracted_dir, &intake_limits)?;
+    let intake = if canonical_inputs.len() > 1 || canonical_input.is_dir() {
+        run_intake_multi(&canonical_inputs, &extracted_dir, &intake_limits)?
+    } else {
+        run_intake(&canonical_input, &extracted_dir, &intake_limits)?
+    };
     let stage0_ms = if options.fixed_timestamp.is_some() {
         0
     } else {
@@ -387,7 +459,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         sha256 = %intake.hashes.sha256,
         "stage 0 intake complete"
     );
-    stage_health.push(ok_health(
+    let h0 = ok_health(
         "stage0.intake",
         format!(
             "extracted {} entries ({:?})",
@@ -396,10 +468,63 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         ),
         stage0_ms,
         false,
-    ));
+    );
+    emit_stage_done(options.json_progress, &h0);
+    stage_health.push(h0);
 
+    // S7: Report duplicate ZIP entries as a High tamper finding instead of aborting Stage 0.
+    for dup in &intake.duplicate_entries {
+        let rule_id = "archive.duplicate_zip_entry";
+        findings.push(Finding {
+            id: compute_finding_id(rule_id, dup, None, dup),
+            rule_id: rule_id.to_string(),
+            title: format!("Duplicate ZIP entry detected: {dup}"),
+            category: Category::Resilience,
+            severity: Severity::High,
+            confidence: Confidence::Confirmed,
+            summary: format!(
+                "Archive contains duplicate entry '{dup}', which can cause parser-differential tampering across Android/tooling ZIP readers."
+            ),
+            impact: "An attacker could ship different code or resources under the same entry name so static reviewers inspect a benign entry while the runtime executes a malicious duplicate.".to_string(),
+            evidence: vec![Evidence {
+                file: dup.clone(),
+                line_range: None,
+                snippet: format!("duplicate archive entry: {dup}"),
+                tool: "starcy-native".to_string(),
+                jadx_link: None,
+                symbol: Some(dup.clone()),
+            }],
+            remediation: Remediation {
+                summary: "Rebuild the package with unique ZIP entries and verify APK Signature Scheme v2/v3.".to_string(),
+                severity_justification: "Duplicate ZIP entries are a strong indicator of archive tampering or differential parsing attacks.".to_string(),
+                code_fix: None,
+                effort: "low".to_string(),
+                references: Vec::new(),
+            },
+            standards: Standards {
+                masvs: vec!["MASVS-RESILIENCE-3".to_string()],
+                mastg: Vec::new(),
+                cwe: vec!["CWE-436".to_string()],
+                cvss_score: None,
+                cvss_vector: None,
+            },
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec!["starcy-native".to_string()],
+            tags: vec!["tamper".to_string(), "zip".to_string()],
+            occurrences: Vec::new(),
+            origin: starcy_model::Origin::FirstParty,
+            origin_reason: "Detected during Stage 0 archive intake".to_string(),
+        });
+    }
+
+    let primary_apk = intake
+        .split_paths
+        .first()
+        .cloned()
+        .unwrap_or_else(|| canonical_input.clone());
     let mut ctx = AppContext {
-        input_path: options.input_path.clone(),
+        input_path: primary_apk,
         format: intake.format,
         hashes: intake.hashes,
         workdir: workdir.clone(),
@@ -408,6 +533,8 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         jadx_dir: None,
         inventory: intake.inventory,
         metadata: Default::default(),
+        splits: intake.splits,
+        split_paths: intake.split_paths,
     };
 
     // -----------------------------------------------------------------------
@@ -416,7 +543,20 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let run_stage1 = options.stage_enabled(&["stage1", "1", "identify"]);
     if run_stage1 {
         let t_manifest = Instant::now();
-        let manifest_path = extracted_dir.join(MANIFEST_FILENAME);
+        let manifest_path = {
+            let root_mf = extracted_dir.join(MANIFEST_FILENAME);
+            let aab_mf = extracted_dir
+                .join("base")
+                .join("manifest")
+                .join(MANIFEST_FILENAME);
+            if root_mf.is_file() {
+                root_mf
+            } else if aab_mf.is_file() {
+                aab_mf
+            } else {
+                root_mf
+            }
+        };
         if manifest_path.is_file() {
             match parse_manifest_file(&manifest_path) {
                 Ok(parsed) => {
@@ -489,6 +629,39 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             false,
         ));
 
+        // Native pure-Rust APK signature verification (primary path; zero Build-Tools dependency).
+        if matches!(ctx.format, starcy_model::InputFormat::Apk) && ctx.input_path.is_file() {
+            let t_sig = Instant::now();
+            match inspect_apk_signing_native(&ctx.input_path) {
+                Ok(native_sig) => {
+                    let sig_ms = if deterministic {
+                        0
+                    } else {
+                        t_sig.elapsed().as_millis() as u64
+                    };
+                    let scheme_summary = format!(
+                        "native schemes: v1={} v2={} v3={} v3.1={} v4={} certs={}",
+                        native_sig.v1,
+                        native_sig.v2,
+                        native_sig.v3,
+                        native_sig.v3_1,
+                        native_sig.v4,
+                        native_sig.certificates.len()
+                    );
+                    stage_health.push(ok_health("stage1.signing", scheme_summary, sig_ms, false));
+                    signing = native_sig;
+                }
+                Err(err) => {
+                    stage_health.push(degraded_health(
+                        "stage1.signing",
+                        format!("native APK signature inspection failed: {err}"),
+                        None,
+                        0,
+                    ));
+                }
+            }
+        }
+
         // -------------------------------------------------------------------
         // Stage 1: External adapters (aapt2, apksigner, apkid)
         // -------------------------------------------------------------------
@@ -507,12 +680,21 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
                 }
                 findings.extend(aapt2_res.findings);
 
-                // Merge apksigner results
+                // Merge apksigner results (only override native signing when apksigner
+                // produced a real cryptographic verdict; never turn a tool crash into a finding).
                 stage_health.push(normalize_duration(apksigner_res.health, deterministic));
                 if let Some(sig) = apksigner_res.signing {
                     signing = sig;
+                    findings.extend(apksigner_res.findings);
+                } else if matches!(ctx.format, starcy_model::InputFormat::Apk)
+                    && (signing.v1 || signing.v2 || signing.v3 || signing.v3_1 || signing.v4)
+                {
+                    findings.extend(starcy_adapters::normalize_signing(
+                        &signing,
+                        ctx.metadata.min_sdk,
+                        "starcy-native",
+                    ));
                 }
-                findings.extend(apksigner_res.findings);
 
                 // Merge apkid results
                 stage_health.push(normalize_duration(apkid_res.health, deterministic));
@@ -557,6 +739,9 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     let run_stage2 = options.stage_enabled(&["stage2", "2", "extract"]);
     if run_stage2 {
         let tm_opt = tool_manager.as_ref().ok();
+        emit_stage_start(options.json_progress, "jadx");
+        emit_stage_start(options.json_progress, "apktool");
+        emit_stage_start(options.json_progress, "checksec");
         let (jadx_res, apktool_res, checksec_res) = tokio::join!(
             run_jadx_stage(
                 tm_opt,
@@ -580,7 +765,9 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         );
 
         for h in jadx_res.health {
-            stage_health.push(normalize_duration(h, deterministic));
+            let h = normalize_duration(h, deterministic);
+            emit_stage_done(options.json_progress, &h);
+            stage_health.push(h);
         }
         if let Some(dir) = jadx_res.output_dir {
             ctx.jadx_dir = Some(dir);
@@ -588,14 +775,18 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         findings.extend(jadx_res.findings);
 
         for h in apktool_res.health {
-            stage_health.push(normalize_duration(h, deterministic));
+            let h = normalize_duration(h, deterministic);
+            emit_stage_done(options.json_progress, &h);
+            stage_health.push(h);
         }
         if let Some(dir) = apktool_res.output_dir {
             ctx.apktool_dir = Some(dir);
         }
         findings.extend(apktool_res.findings);
 
-        stage_health.push(normalize_duration(checksec_res.health, deterministic));
+        let cs_h = normalize_duration(checksec_res.health, deterministic);
+        emit_stage_done(options.json_progress, &cs_h);
+        stage_health.push(cs_h);
         native_libs.extend(checksec_res.native_libs);
         findings.extend(checksec_res.findings);
         suppressed.extend(checksec_res.suppressed);
@@ -612,6 +803,10 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     if run_stage3a {
         let tm_opt = tool_manager.as_ref().ok();
         let scan_dirs = collect_scan_dirs(&ctx);
+        emit_stage_start(options.json_progress, "yara-x");
+        emit_stage_start(options.json_progress, "gitleaks");
+        emit_stage_start(options.json_progress, "apkleaks");
+        emit_stage_start(options.json_progress, "secrets_native");
 
         let (yara_res, gitleaks_res, apkleaks_res, native_sec_res) = tokio::join!(
             run_yara_stage(&scan_dirs, options),
@@ -620,19 +815,27 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             run_native_secrets_stage(&scan_dirs, options),
         );
 
-        stage_health.push(normalize_duration(yara_res.health, deterministic));
+        let yh = normalize_duration(yara_res.health, deterministic);
+        emit_stage_done(options.json_progress, &yh);
+        stage_health.push(yh);
         findings.extend(yara_res.findings);
 
-        stage_health.push(normalize_duration(gitleaks_res.health, deterministic));
+        let gh = normalize_duration(gitleaks_res.health, deterministic);
+        emit_stage_done(options.json_progress, &gh);
+        stage_health.push(gh);
         secrets.extend(gitleaks_res.secrets);
         findings.extend(gitleaks_res.findings);
 
-        stage_health.push(normalize_duration(apkleaks_res.health, deterministic));
+        let ah = normalize_duration(apkleaks_res.health, deterministic);
+        emit_stage_done(options.json_progress, &ah);
+        stage_health.push(ah);
         secrets.extend(apkleaks_res.secrets);
         endpoints.extend(apkleaks_res.endpoints);
         findings.extend(apkleaks_res.findings);
 
-        stage_health.push(normalize_duration(native_sec_res.health, deterministic));
+        let nh = normalize_duration(native_sec_res.health, deterministic);
+        emit_stage_done(options.json_progress, &nh);
+        stage_health.push(nh);
         secrets.extend(native_sec_res.secrets);
         endpoints.extend(native_sec_res.endpoints);
         findings.extend(native_sec_res.findings);
@@ -667,6 +870,20 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             .sidecars_dir
             .clone()
             .unwrap_or_else(|| find_starcy_root().join(DEFAULT_SIDECARS_DIR));
+
+        for st in [
+            "starcy-rules",
+            "lib_fingerprint",
+            "dex_meta",
+            "semgrep",
+            "syft",
+            "osv-scanner",
+            "androguard",
+            "lief",
+            "quark",
+        ] {
+            emit_stage_start(options.json_progress, st);
+        }
 
         let (
             starcy_rules_res,
@@ -722,36 +939,54 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             ),
         );
 
-        stage_health.push(normalize_duration(starcy_rules_res.health, deterministic));
+        let h_sr = normalize_duration(starcy_rules_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_sr);
+        stage_health.push(h_sr);
         findings.extend(starcy_rules_res.findings);
 
-        stage_health.push(normalize_duration(lib_fp_res.health, deterministic));
+        let h_lf = normalize_duration(lib_fp_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_lf);
+        stage_health.push(h_lf);
         sbom.extend(lib_fp_res.components);
 
-        stage_health.push(normalize_duration(dex_meta_res.health, deterministic));
+        let h_dm = normalize_duration(dex_meta_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_dm);
+        stage_health.push(h_dm);
         findings.extend(dex_meta_res.findings);
 
-        stage_health.push(normalize_duration(semgrep_res.health, deterministic));
+        let h_sg = normalize_duration(semgrep_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_sg);
+        stage_health.push(h_sg);
         findings.extend(semgrep_res.findings);
 
-        stage_health.push(normalize_duration(syft_res.health, deterministic));
+        let h_sy = normalize_duration(syft_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_sy);
+        stage_health.push(h_sy);
         sbom.extend(syft_res.components);
 
-        stage_health.push(normalize_duration(osv_res.health, deterministic));
+        let h_osv = normalize_duration(osv_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_osv);
+        stage_health.push(h_osv);
         findings.extend(osv_res.findings);
 
-        stage_health.push(normalize_duration(androguard_res.health, deterministic));
+        let h_ag = normalize_duration(androguard_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_ag);
+        stage_health.push(h_ag);
         findings.extend(androguard_res.findings);
         call_graph.extend(androguard_res.call_graph);
         sbom.extend(androguard_res.libraries);
 
-        stage_health.push(normalize_duration(lief_res.health, deterministic));
+        let h_li = normalize_duration(lief_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_li);
+        stage_health.push(h_li);
         findings.extend(lief_res.findings);
         if let Some(lib_info) = lief_res.native_lib {
             native_libs.push(lib_info);
         }
 
-        stage_health.push(normalize_duration(quark_res.health, deterministic));
+        let h_qk = normalize_duration(quark_res.health, deterministic);
+        emit_stage_done(options.json_progress, &h_qk);
+        stage_health.push(h_qk);
         findings.extend(quark_res.findings);
         behavior_chains.extend(quark_res.behavior_chains);
         suppressed.extend(quark_res.suppressed);
@@ -866,9 +1101,41 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     canonicalize_taint_paths(&mut taint_paths);
     canonicalize_call_graph(&mut call_graph);
 
+    // S2: Parse NSC & FileProvider paths BEFORE Stage 4 (preferring apktool plain XML,
+    // falling back to in-process binary AXML decoding inside extracted_dir).
+    {
+        let mut nsc_roots: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ref apktool_dir) = ctx.apktool_dir {
+            nsc_roots.push(apktool_dir.as_path());
+        }
+        nsc_roots.push(&extracted_dir);
+        if let Some((nsc_summary, nsc_findings)) = starcy_native::parse_nsc_from_dirs(
+            &nsc_roots,
+            ctx.metadata.network_security_config.as_deref(),
+        ) {
+            ctx.metadata.nsc_summary = Some(nsc_summary);
+            findings.extend(nsc_findings);
+        }
+        if let Some(ref apktool_dir) = ctx.apktool_dir {
+            findings.extend(starcy_native::scan_fileprovider_paths(apktool_dir));
+        } else {
+            findings.extend(starcy_native::scan_fileprovider_paths(&extracted_dir));
+        }
+    }
+
     // Normalize all finding paths (strip workdir / extracted / local user prefixes)
     // BEFORE Stage 4 correlation so deduplication matches across tools.
     sanitize_findings_paths(&mut findings, &workdir, &extracted_dir, &options.input_path);
+
+    // S11: Apply origin attribution BEFORE Stage 4 correlation so dedup,
+    // suppressions, and reachability see accurate origins.
+    let pre_origin_resolver = crate::origin::OriginResolver::new(
+        Some(&ctx.metadata.package_name),
+        &ctx.metadata.frameworks,
+        &sbom,
+        &native_libs,
+    );
+    crate::origin::apply_origin_attribution(&mut findings, &pre_origin_resolver);
 
     // -----------------------------------------------------------------------
     // Stage 4: Correlate (cross-tool dedup, occurrence collapse, reachability)
@@ -936,9 +1203,10 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         let t5 = Instant::now();
         let engine_res = match options.config.intel_db_path.as_deref() {
             Some(db_path) => IntelCache::open(db_path).and_then(|cache| {
-                IntelClients::from_env().map(|clients| IntelEngine::new(cache, clients))
+                IntelClients::from_env_with_github_token(options.github_token.clone())
+                    .map(|clients| IntelEngine::new(cache, clients))
             }),
-            None => IntelEngine::open_default(),
+            None => IntelEngine::open_default_with_github_token(options.github_token.clone()),
         };
         match engine_res {
             Ok(engine) => {
@@ -1016,6 +1284,8 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         scan_finished_at: finished_at,
         input_file,
         hashes: ctx.hashes.clone(),
+        splits: ctx.splits.clone(),
+        stage_timings_ms: BTreeMap::new(),
         metadata: ctx.metadata.clone(),
         signing,
         packers,
@@ -1048,15 +1318,8 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     );
     sanitize_report_paths(&mut report, &extracted_dir, &options.input_path);
 
-    // WP4: dedup native endpoints across ABIs and parse network_security_config.xml if present.
+    // WP4: dedup native endpoints across ABIs (NSC & FileProvider already parsed before Stage 4).
     report.endpoints = dedup_endpoints_across_abis(std::mem::take(&mut report.endpoints));
-    if let Some((nsc_summary, nsc_findings)) = starcy_native::parse_nsc_from_dir(&extracted_dir) {
-        report.metadata.nsc_summary = Some(nsc_summary);
-        report.findings.extend(nsc_findings);
-    }
-    report
-        .findings
-        .extend(starcy_native::scan_fileprovider_paths(&extracted_dir));
     let is_flutter = report
         .metadata
         .frameworks
@@ -1198,6 +1461,44 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         .packers
         .dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
 
+    // S5: Apply user-configured [[suppressions]] from starcy.toml before Stage 6 scoring.
+    if !options.config.suppressions.is_empty() {
+        let mut unsuppressed = Vec::with_capacity(report.findings.len());
+        for f in report.findings.drain(..) {
+            let matched = options.config.suppressions.iter().find(|s| {
+                let rule_ok = s.rule_id.trim() == f.rule_id.trim();
+                let loc_ok = match s
+                    .location
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                {
+                    Some(sub) => f.evidence.iter().any(|ev| ev.file.contains(sub)),
+                    None => true,
+                };
+                rule_ok && loc_ok
+            });
+            if let Some(rule) = matched {
+                report.suppressed.push(SuppressedFinding {
+                    rule_id: f.rule_id,
+                    title: f.title,
+                    original_severity: f.severity,
+                    reason: rule.reason.clone(),
+                    applies_to: rule.rule_id.clone(),
+                    location: f.evidence.first().map(|e| e.file.clone()),
+                    source: Some("starcy.toml [[suppressions]]".to_string()),
+                });
+            } else {
+                unsuppressed.push(f);
+            }
+        }
+        report.findings = unsuppressed;
+    }
+
+    // Post-decompile refinement: downgrade exported component findings if runtime
+    // caller UID/permission checks are visible in the decompiled class.
+    refine_exported_components_with_code(&mut report.findings, ctx.jadx_dir.as_deref());
+
     // -----------------------------------------------------------------------
     // Stage 6: Score (priority sorting, 0-100 posture score, MASVS v2 matrix)
     // -----------------------------------------------------------------------
@@ -1235,6 +1536,14 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     }
     sort_stage_health(&mut report.stage_health);
 
+    // Populate per-stage timings and split provenance in the report.
+    report.splits = ctx.splits.clone();
+    report.stage_timings_ms = report
+        .stage_health
+        .iter()
+        .map(|s| (s.stage.clone(), s.duration_ms))
+        .collect();
+
     report.dynamic_hints = Some(build_dynamic_hints(&report));
 
     // -----------------------------------------------------------------------
@@ -1245,7 +1554,7 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
     } else {
         Vec::new()
     };
-    if options.write_report {
+    if options.write_report && (!options.is_fast() || options.emit_callgraph_svg) {
         if let Some(cg_index) = &report.call_graph_index {
             let cg_files = write_call_graph_artifacts(
                 &report.call_graph,
@@ -1272,6 +1581,55 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         report_path,
         written_outputs,
     })
+}
+
+/// Post-decompile refinement for `manifest.exported_component_no_permission`:
+/// when a decompiled class performs explicit runtime caller UID/permission checks,
+/// downgrade severity by one band and set confidence to `Medium` so analysts focus
+/// on truly unguarded components.
+fn refine_exported_components_with_code(findings: &mut [Finding], jadx_dir: Option<&Path>) {
+    let Some(jadx_root) = jadx_dir else {
+        return;
+    };
+    let sources_root = jadx_root.join("sources");
+    if !sources_root.is_dir() {
+        return;
+    }
+    const CALLER_CHECKS: &[&str] = &[
+        "Binder.getCallingUid",
+        "Binder.getCallingPid",
+        "enforceCallingPermission",
+        "enforceCallingOrSelfPermission",
+        "checkCallingPermission",
+        "checkCallingOrSelfPermission",
+        "getPackagesForUid",
+    ];
+    for f in findings.iter_mut() {
+        if f.rule_id != "manifest.exported_component_no_permission" {
+            continue;
+        }
+        let Some(comp_name) = f.evidence.first().and_then(|e| e.symbol.as_deref()) else {
+            continue;
+        };
+        let rel = comp_name.trim().replace('.', "/") + ".java";
+        let candidate = sources_root.join(&rel);
+        let Ok(src) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        if CALLER_CHECKS.iter().any(|needle| src.contains(needle)) {
+            f.severity = match f.severity {
+                Severity::High => Severity::Medium,
+                Severity::Medium => Severity::Low,
+                other => other,
+            };
+            f.confidence = Confidence::Medium;
+            if !f.summary.contains("Runtime caller") {
+                f.summary.push_str(
+                    " [Runtime caller permission/UID check detected in class; confirm dynamically]",
+                );
+            }
+        }
+    }
 }
 
 /// Resolve the repository/install root by walking up from `current_exe()` until `rules/` exists,
@@ -1702,39 +2060,6 @@ fn prefix_relative_path(label: &str, rel: &str) -> String {
     }
 }
 
-fn extract_dex_filename(line: &str) -> Option<String> {
-    let mut fallback: Option<String> = None;
-    for raw_token in line.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'
-            )
-    }) {
-        let token = raw_token.trim_matches(|c: char| c == '.' || c == '\\' || c == '/');
-        if token.is_empty() || token.contains("..") {
-            continue;
-        }
-        if !token.to_ascii_lowercase().ends_with(".dex") {
-            continue;
-        }
-        let Some(name) = Path::new(token)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.is_empty() && n.to_ascii_lowercase().ends_with(".dex"))
-        else {
-            continue;
-        };
-        if name.to_ascii_lowercase().starts_with("classes") {
-            return Some(name.to_string());
-        }
-        if fallback.is_none() {
-            fallback = Some(name.to_string());
-        }
-    }
-    fallback
-}
-
 struct Aapt2StageResult {
     health: StageHealth,
     badging: Option<starcy_adapters::Aapt2Badging>,
@@ -1750,6 +2075,13 @@ async fn run_aapt2_stage(
     timeout: std::time::Duration,
 ) -> Aapt2StageResult {
     const ID: &str = "aapt2";
+    if options.is_fast() {
+        return Aapt2StageResult {
+            health: skipped_health(ID, "fast profile: using native AXML manifest parser"),
+            badging: None,
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return Aapt2StageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -1841,6 +2173,13 @@ async fn run_apksigner_stage(
             };
         }
     };
+    if options.is_fast() {
+        return ApksignerStageResult {
+            health: skipped_health(ID, "fast profile: using native APK signature inspector"),
+            signing: None,
+            findings: Vec::new(),
+        };
+    }
 
     let mut adapter = ApksignerAdapter::new(path)
         .with_timeout(timeout)
@@ -1864,7 +2203,27 @@ async fn run_apksigner_stage(
     let health = health_from_result(ID, &res, hint.as_deref());
     match res {
         Ok(raw) => {
-            let signing = parse_apksigner(&raw.stdout);
+            let combined = format!("{}\n{}", raw.stdout, raw.stderr);
+            let has_verdict = raw.exit_code == Some(0)
+                || combined.contains("Verifies")
+                || combined.contains("DOES NOT VERIFY");
+            if !has_verdict {
+                // Tool failed to run properly — emit coverage gap, NEVER a fake signature finding.
+                return ApksignerStageResult {
+                    health: degraded_health(
+                        ID,
+                        format!(
+                            "apksigner exited {:?} without a signature verdict; using native inspector",
+                            raw.exit_code
+                        ),
+                        hint,
+                        raw.duration_ms,
+                    ),
+                    signing: None,
+                    findings: Vec::new(),
+                };
+            }
+            let signing = parse_apksigner(&combined);
             let findings = adapter.normalize(raw);
             ApksignerStageResult {
                 health,
@@ -1903,6 +2262,13 @@ async fn run_apkid_stage(
         };
     }
 
+    if options.is_fast() {
+        return ApkidStageResult {
+            health: skipped_health(ID, "fast profile: using native packer heuristics"),
+            packers: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
     let path = match tm.locate(ID) {
         Ok(p) => p,
         Err(err) => {
@@ -1952,6 +2318,38 @@ async fn run_apkid_stage(
     }
 }
 
+fn emit_stage_start(enabled: bool, stage: &str) {
+    if !enabled {
+        return;
+    }
+    let line = serde_json::json!({
+        "event": "stage_started",
+        "stage": stage,
+    });
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn emit_stage_done(enabled: bool, h: &StageHealth) {
+    if !enabled {
+        return;
+    }
+    let status = format!("{:?}", h.status).to_ascii_lowercase();
+    let line = serde_json::json!({
+        "event": "stage_completed",
+        "stage": h.stage,
+        "status": status,
+        "duration_ms": h.duration_ms,
+        "message": h.message,
+    });
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
 fn skipped_health(stage: &str, message: impl Into<String>) -> StageHealth {
     StageHealth {
         stage: stage.to_string(),
@@ -1974,7 +2372,7 @@ fn install_hint(tm: &ToolManager, tool_id: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 2 helpers: jadx (+ dex2jar fallback), apktool (+ baksmali fallback), checksec
+// Stage 2 helpers: jadx, apktool, checksec
 // ---------------------------------------------------------------------------
 
 struct JadxStageResult {
@@ -2024,12 +2422,17 @@ async fn run_jadx_stage(
     let mut health = Vec::new();
     let mut findings = Vec::new();
     let mut output_dir: Option<PathBuf> = None;
-    let needs_fallback;
 
     match tm.locate(ID) {
         Ok(path) => {
             let mut adapter = JadxAdapter::new(path)
-                .with_timeout(timeout)
+                .with_timeout(if options.is_fast() {
+                    timeout.min(std::time::Duration::from_secs(180))
+                } else {
+                    timeout
+                })
+                .with_fast_mode(options.is_fast())
+                .with_jvm_xmx_mb(options.jvm_xmx_mb)
                 .with_threads(options.effective_threads())
                 .with_semaphore(Arc::clone(semaphore));
             if let Some(c) = cache {
@@ -2053,29 +2456,26 @@ async fn run_jadx_stage(
             let hint = install_hint(tm, ID);
             let mut jadx_health = health_from_result(ID, &res, hint.as_deref());
 
-            match res {
-                Ok(raw) => {
-                    let summary = parse_jadx_output(&raw.stdout, &raw.stderr, &jadx_dir);
-                    if raw.exit_code == Some(3) && summary.source_file_count > 0 {
-                        jadx_health = ok_health(
-                            ID,
-                            format!(
-                                "partial decompilation ({} source files, {} error(s))",
-                                summary.source_file_count, summary.error_count
-                            ),
-                            raw.duration_ms,
-                            raw.cache_hit,
-                        );
-                    }
-                    needs_fallback = summary.source_file_count == 0
-                        && (summary.degraded || raw.exit_code.is_some_and(|code| code != 0));
-                    findings.extend(normalize_jadx(&summary, ID));
-                    if jadx_dir.is_dir() {
-                        output_dir = Some(jadx_dir);
-                    }
+            if let Ok(raw) = res {
+                let summary = parse_jadx_output(&raw.stdout, &raw.stderr, &jadx_dir);
+                if summary.source_file_count > 0
+                    && (raw.exit_code == Some(3) || raw.exit_code == Some(1))
+                {
+                    let status_msg = format!(
+                        "decompiled {} source files ({} error(s))",
+                        summary.source_file_count, summary.error_count
+                    );
+                    jadx_health = if summary.error_count == 0
+                        || summary.source_file_count >= summary.error_count.saturating_mul(4)
+                    {
+                        ok_health(ID, status_msg, raw.duration_ms, raw.cache_hit)
+                    } else {
+                        degraded_health(ID, status_msg, hint.clone(), raw.duration_ms)
+                    };
                 }
-                Err(_) => {
-                    needs_fallback = true;
+                findings.extend(normalize_jadx(&summary, ID));
+                if jadx_dir.is_dir() {
+                    output_dir = Some(jadx_dir);
                 }
             }
             health.push(jadx_health);
@@ -2088,31 +2488,6 @@ async fn run_jadx_stage(
                 install_hint(tm, ID),
                 0,
             ));
-            needs_fallback = true;
-        }
-    }
-
-    if needs_fallback && !options.is_tool_skipped("dex2jar") {
-        if let Ok(d2j_path) = tm.locate("dex2jar") {
-            let mut d2j = Dex2JarAdapter::new(d2j_path)
-                .with_timeout(timeout)
-                .with_semaphore(Arc::clone(semaphore));
-            if let Some(c) = cache {
-                d2j = d2j.with_cache(c.clone());
-            }
-            let d2j_wd = Workdir::new(ctx.workdir.join("dex2jar"), "dex2jar");
-            let _ = std::fs::create_dir_all(&d2j_wd.root);
-            let fallback_target = ctx
-                .extracted_dir
-                .as_ref()
-                .map(|d| d.join("classes.dex"))
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| ctx.input_path.clone());
-            let res = d2j
-                .run_fallback(&fallback_target, &ctx.hashes.sha256, &d2j_wd)
-                .await;
-            let hint = install_hint(tm, "dex2jar");
-            health.push(health_from_result("dex2jar", &res, hint.as_deref()));
         }
     }
 
@@ -2139,9 +2514,16 @@ async fn run_apktool_stage(
     timeout: std::time::Duration,
 ) -> ApktoolStageResult {
     const ID: &str = "apktool";
-    if options.is_quick() {
+    if options.is_quick() || options.is_fast() {
         return ApktoolStageResult {
-            health: vec![skipped_health(ID, "skipped in quick profile")],
+            health: vec![skipped_health(
+                ID,
+                if options.is_fast() {
+                    "skipped in fast profile (using jadx + native manifest)"
+                } else {
+                    "skipped in quick profile"
+                },
+            )],
             output_dir: None,
             findings: Vec::new(),
         };
@@ -2170,8 +2552,6 @@ async fn run_apktool_stage(
     let mut health = Vec::new();
     let mut findings = Vec::new();
     let mut output_dir: Option<PathBuf> = None;
-    let mut needs_fallback = false;
-    let mut malformed_dex_name: Option<String> = None;
 
     match tm.locate(ID) {
         Ok(path) => {
@@ -2198,25 +2578,11 @@ async fn run_apktool_stage(
             let hint = install_hint(tm, ID);
             health.push(health_from_result(ID, &res, hint.as_deref()));
 
-            match res {
-                Ok(raw) => {
-                    let summary = parse_apktool_output(&raw.stdout, &raw.stderr, &apktool_dir);
-                    if !summary.malformed_dex.is_empty() {
-                        needs_fallback = true;
-                        malformed_dex_name = summary
-                            .malformed_dex
-                            .iter()
-                            .find_map(|line| extract_dex_filename(line));
-                    } else if raw.exit_code.is_some_and(|code| code != 0) {
-                        needs_fallback = true;
-                    }
-                    findings.extend(normalize_apktool(&summary, ID));
-                    if apktool_dir.is_dir() {
-                        output_dir = Some(apktool_dir);
-                    }
-                }
-                Err(_) => {
-                    needs_fallback = true;
+            if let Ok(raw) = res {
+                let summary = parse_apktool_output(&raw.stdout, &raw.stderr, &apktool_dir);
+                findings.extend(normalize_apktool(&summary, ID));
+                if apktool_dir.is_dir() {
+                    output_dir = Some(apktool_dir);
                 }
             }
         }
@@ -2228,33 +2594,6 @@ async fn run_apktool_stage(
                 install_hint(tm, ID),
                 0,
             ));
-            needs_fallback = true;
-        }
-    }
-
-    if needs_fallback && !options.is_tool_skipped("baksmali") {
-        if let (Ok(bs_path), Some(ext_dir)) = (tm.locate("baksmali"), ctx.extracted_dir.as_ref()) {
-            let dex_candidate = malformed_dex_name
-                .as_deref()
-                .map(|n| ext_dir.join(n))
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    let fallback = ext_dir.join("classes.dex");
-                    fallback.is_file().then_some(fallback)
-                });
-            if let Some(dex_path) = dex_candidate {
-                let mut bs = BaksmaliAdapter::new(bs_path)
-                    .with_timeout(timeout)
-                    .with_semaphore(Arc::clone(semaphore));
-                if let Some(c) = cache {
-                    bs = bs.with_cache(c.clone());
-                }
-                let bs_wd = Workdir::new(ctx.workdir.join("baksmali"), "baksmali");
-                let _ = std::fs::create_dir_all(&bs_wd.root);
-                let res = bs.run_fallback(&dex_path, &ctx.hashes.sha256, &bs_wd).await;
-                let hint = install_hint(tm, "baksmali");
-                health.push(health_from_result("baksmali", &res, hint.as_deref()));
-            }
         }
     }
 
@@ -2476,6 +2815,13 @@ async fn run_gitleaks_stage(
     timeout: std::time::Duration,
 ) -> GitleaksStageResult {
     const ID: &str = "gitleaks";
+    if options.is_fast() {
+        return GitleaksStageResult {
+            health: skipped_health(ID, "fast profile: using native secrets scanner"),
+            secrets: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return GitleaksStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -2576,6 +2922,21 @@ async fn run_apkleaks_stage(
     timeout: std::time::Duration,
 ) -> ApkleaksStageResult {
     const ID: &str = "apkleaks";
+    if options.is_fast() || options.is_quick() {
+        return ApkleaksStageResult {
+            health: skipped_health(
+                ID,
+                if options.is_fast() {
+                    "fast profile: using native secrets scanner"
+                } else {
+                    "quick profile: skipped slow apkleaks (using gitleaks + native secrets scanner)"
+                },
+            ),
+            secrets: Vec::new(),
+            endpoints: Vec::new(),
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return ApkleaksStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -3097,7 +3458,19 @@ async fn run_semgrep_stage(
         }
     };
 
-    let mut adapter = SemgrepAdapter::new(path).with_timeout(timeout);
+    let mut adapter = SemgrepAdapter::new(path)
+        .with_jobs(options.effective_threads())
+        .with_fast_mode(options.is_fast())
+        .with_timeout(if options.is_fast() {
+            timeout.min(std::time::Duration::from_secs(90))
+        } else {
+            timeout
+        });
+    if options.is_fast() {
+        adapter = adapter.with_excludes(crate::origin::known_sdk_exclude_globs(Some(
+            &ctx.metadata.package_name,
+        )));
+    }
     let semgrep_rules_dir = options
         .config
         .semgrep_rules_dir
@@ -3268,6 +3641,12 @@ async fn run_osv_scanner_stage(
     fetched_at: DateTime<Utc>,
 ) -> OsvScannerStageResult {
     const ID: &str = "osv-scanner";
+    if options.is_fast() {
+        return OsvScannerStageResult {
+            health: skipped_health(ID, "fast profile: using syft + starcy-intel"),
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) || options.is_tool_skipped("osv_scanner") {
         return OsvScannerStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -3365,9 +3744,16 @@ async fn run_androguard_stage(
     timeout: std::time::Duration,
 ) -> AndroguardStageResult {
     const ID: &str = "androguard";
-    if options.is_quick() {
+    if options.is_quick() || options.is_fast() {
         return AndroguardStageResult {
-            health: skipped_health(ID, "skipped in quick profile"),
+            health: skipped_health(
+                ID,
+                if options.is_fast() {
+                    "skipped in fast profile (using native DEX metadata)"
+                } else {
+                    "skipped in quick profile"
+                },
+            ),
             findings: Vec::new(),
             call_graph: Vec::new(),
             libraries: Vec::new(),
@@ -3500,6 +3886,13 @@ async fn run_lief_stage(
     timeout: std::time::Duration,
 ) -> LiefStageResult {
     const ID: &str = "lief";
+    if options.is_fast() {
+        return LiefStageResult {
+            health: skipped_health(ID, "fast profile: using native goblin checksec"),
+            native_lib: None,
+            findings: Vec::new(),
+        };
+    }
     if options.is_tool_skipped(ID) {
         return LiefStageResult {
             health: skipped_health(ID, "skipped via --skip flag"),
@@ -3643,8 +4036,15 @@ async fn run_quark_stage(
     timeout: std::time::Duration,
 ) -> QuarkStageResult {
     const ID: &str = "quark";
-    if options.is_quick() {
-        return QuarkStageResult::empty(skipped_health(ID, "skipped in quick profile"));
+    if options.is_quick() || options.is_fast() {
+        return QuarkStageResult::empty(skipped_health(
+            ID,
+            if options.is_fast() {
+                "skipped in fast profile"
+            } else {
+                "skipped in quick profile"
+            },
+        ));
     }
     if options.is_tool_skipped(ID) {
         return QuarkStageResult::empty(skipped_health(ID, "skipped via --skip flag"));
@@ -4072,15 +4472,60 @@ async fn run_unity_stage(
     let binary = match tm.locate("il2cppdumper").or_else(|_| tm.locate(ID)) {
         Ok(p) => p,
         Err(err) => {
-            debug!(tool = ID, error = %err, "unity/il2cppdumper unavailable; degrading");
+            debug!(tool = ID, error = %err, "unity/il2cppdumper unavailable; running pure-Rust metadata fallback");
+            let mut dlls: Vec<String> = Vec::new();
+            let mut has_metadata = false;
+            for entry in &ctx.inventory {
+                let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+                if lower.contains("managed/") && lower.ends_with(".dll") {
+                    dlls.push(entry.path.clone());
+                }
+                if lower.ends_with("global-metadata.dat") {
+                    has_metadata = true;
+                }
+            }
+            let backend = if !dlls.is_empty() { "mono" } else { "il2cpp" };
+            let fallback_findings =
+                starcy_adapters::normalize_unity(&starcy_adapters::UnitySummary {
+                    backend: backend.to_string(),
+                    metadata_version: None,
+                    dlls: dlls.clone(),
+                    type_hints: Vec::new(),
+                    endpoints: Vec::new(),
+                    secrets: Vec::new(),
+                });
+            let msg = if !dlls.is_empty() {
+                format!(
+                    "Unity Mono fallback inventory complete ({} managed DLL(s)); il2cppdumper not required",
+                    dlls.len()
+                )
+            } else if has_metadata {
+                format!(
+                    "Unity IL2CPP metadata detected (fallback inventory only; il2cppdumper unavailable: {err})"
+                )
+            } else {
+                format!("Unity artifacts detected but il2cppdumper unavailable: {err}")
+            };
+            let status = if !dlls.is_empty() {
+                StageStatus::Ok
+            } else {
+                StageStatus::Degraded
+            };
             return FrameworkStageResult {
-                health: degraded_health(
-                    ID,
-                    format!("Unity artifacts detected but il2cppdumper unavailable: {err}"),
-                    install_hint(tm, "il2cppdumper"),
-                    0,
-                ),
-                findings: Vec::new(),
+                health: StageHealth {
+                    stage: ID.to_string(),
+                    status,
+                    message: msg,
+                    fix_command: if dlls.is_empty() {
+                        install_hint(tm, "il2cppdumper")
+                    } else {
+                        None
+                    },
+                    duration_ms: 0,
+                    cache_hit: false,
+                    stderr: None,
+                },
+                findings: fallback_findings,
             };
         }
     };
@@ -4095,8 +4540,8 @@ async fn run_unity_stage(
         return FrameworkStageResult {
             health: degraded_health(
                 ID,
-                "Dart-level analysis: not performed (Blutter source tree present; compiled executable not found)",
-                Some("Run `python tools/blutter/scripts/init_env_win.py` to build Blutter or pass --blutter-path <blutter.exe>".to_string()),
+                "Unity IL2CPP analysis: compiled Il2CppDumper executable not found",
+                install_hint(tm, "il2cppdumper"),
                 0,
             ),
             findings: Vec::new(),
@@ -4267,12 +4712,9 @@ fn select_flagged_native_libs(
     flagged.into_iter().collect()
 }
 
-fn deep_adapter_semaphore(semaphore: &Arc<Semaphore>, effective_threads: usize) -> Arc<Semaphore> {
-    if effective_threads >= DEEP_SEMAPHORE_WEIGHT as usize {
-        Arc::clone(semaphore)
-    } else {
-        Arc::new(Semaphore::new(DEEP_SEMAPHORE_WEIGHT as usize))
-    }
+fn deep_adapter_semaphore(semaphore: &Arc<Semaphore>, _effective_threads: usize) -> Arc<Semaphore> {
+    // Always reuse the shared bounded semaphore so `--threads 1` strictly caps concurrency at 1.
+    Arc::clone(semaphore)
 }
 
 async fn run_flowdroid_stage(
@@ -4325,16 +4767,12 @@ async fn run_flowdroid_stage(
     };
 
     let effective_threads = options.effective_threads();
-    let _single_permit = if effective_threads < DEEP_SEMAPHORE_WEIGHT as usize {
-        semaphore.acquire().await.ok()
-    } else {
-        None
-    };
     let sem = deep_adapter_semaphore(semaphore, effective_threads);
+    let flowdroid_timeout = timeout.max(options.config.timeout_for_tool(ID));
 
     let adapter = FlowdroidAdapter::deep(sem, cache.cloned())
         .with_jar_path(jar_path)
-        .with_timeout(timeout);
+        .with_timeout(flowdroid_timeout);
     let tool_wd = Workdir::new(ctx.workdir.join(ID), ID);
     let _ = std::fs::create_dir_all(&tool_wd.root);
 
@@ -4401,11 +4839,6 @@ async fn run_ghidra_or_rizin_stage(
     let mut ghidra_succeeded = false;
 
     let effective_threads = options.effective_threads();
-    let _single_permit = if effective_threads < DEEP_SEMAPHORE_WEIGHT as usize {
-        semaphore.acquire().await.ok()
-    } else {
-        None
-    };
     let sem = deep_adapter_semaphore(semaphore, effective_threads);
 
     if options.is_tool_skipped(GHIDRA_ID) {
@@ -4418,10 +4851,18 @@ async fn run_ghidra_or_rizin_stage(
     } else if let Some(tm) = tm {
         match tm.locate(GHIDRA_ID) {
             Ok(binary) => {
-                let adapter = GhidraAdapter::deep(Arc::clone(&sem), cache.cloned())
+                let script_path = find_starcy_root()
+                    .join("sidecars")
+                    .join("ghidra")
+                    .join("StarcyExport.java");
+                let ghidra_timeout = timeout.max(options.config.timeout_for_tool(GHIDRA_ID));
+                let mut adapter = GhidraAdapter::deep(Arc::clone(&sem), cache.cloned())
                     .with_binary(binary)
                     .with_flagged_libs(flagged_libs.to_vec())
-                    .with_timeout(timeout);
+                    .with_timeout(ghidra_timeout);
+                if script_path.is_file() {
+                    adapter = adapter.with_script_path(script_path);
+                }
                 let tool_wd = Workdir::new(ctx.workdir.join(GHIDRA_ID), GHIDRA_ID);
                 let _ = std::fs::create_dir_all(&tool_wd.root);
                 let res = adapter.run(ctx, &tool_wd).await;

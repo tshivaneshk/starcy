@@ -152,6 +152,71 @@ async fn stage01_deterministic_findings_and_graceful_degradation(
     Ok(())
 }
 
+#[tokio::test]
+async fn multi_apk_splits_extract_arm64_so_and_missing_apksigner_never_emits_finding(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let base_apk = tmp.path().join("base.apk");
+    let split_apk = tmp.path().join("split_config.arm64_v8a.apk");
+
+    let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.splitapp"
+    android:versionCode="10"
+    android:versionName="1.0.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:allowBackup="false" />
+</manifest>"#;
+
+    {
+        let f = std::fs::File::create(&base_apk)?;
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("AndroidManifest.xml", opts)?;
+        z.write_all(manifest.as_bytes())?;
+        z.start_file("classes.dex", opts)?;
+        z.write_all(b"dex\n035\0")?;
+        z.finish()?;
+    }
+    {
+        let f = std::fs::File::create(&split_apk)?;
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("lib/arm64-v8a/libsplitnative.so", opts)?;
+        z.write_all(b"\x7fELF\x02\x01\x01\x00")?;
+        z.finish()?;
+    }
+
+    let empty_tools = tmp.path().join("empty_tools");
+    std::fs::create_dir_all(&empty_tools)?;
+    let mut lock = starcy_toolmgr::ToolsLockfile::default_lockfile()?;
+    for spec in lock.tools.values_mut() {
+        spec.pinned = false;
+        spec.executables = vec!["nonexistent_starcy_test_bin".to_string()];
+    }
+    let mut disc = starcy_toolmgr::DiscoveryConfig::with_tools_dir(&empty_tools);
+    disc.include_path_env = false;
+    disc.include_android_sdk = false;
+
+    let mut opts = ScanOptions::new(base_apk.clone(), tmp.path().join("out"));
+    opts.input_paths = vec![base_apk, split_apk];
+    opts.profile = starcy_core::ScanProfile::Fast;
+    opts.offline = true;
+    opts.tool_manager = Some(ToolManager::new(lock, disc));
+    opts.output_formats = vec!["json".to_string()];
+
+    let res = run_stage0_stage1(&opts).await?;
+    assert_eq!(res.report.splits.len(), 2, "expected base + arm64 split");
+    assert!(
+        !res.report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "android.signing.verification_failed"),
+        "missing apksigner must never emit android.signing.verification_failed"
+    );
+    Ok(())
+}
+
 #[test]
 fn config_loads_from_toml_with_safe_defaults() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;

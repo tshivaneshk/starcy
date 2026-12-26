@@ -18,7 +18,7 @@ use starcy_model::{
 use tokio::sync::Semaphore;
 
 use crate::adapter::{AdapterError, ToolAdapter};
-use crate::runner::{run_command, DiskCache, RunRequest};
+use crate::runner::{DiskCache, RunRequest};
 
 /// Semaphore permit weight for heavy deep-mode analyzers (counts double).
 pub const DEEP_SEMAPHORE_WEIGHT: u32 = 2;
@@ -398,12 +398,16 @@ impl ToolAdapter for FlowdroidAdapter {
             timeout: self.timeout,
             tool_version: "unknown".into(),
             input_sha256: ctx.hashes.sha256.clone(),
-            permits: DEEP_SEMAPHORE_WEIGHT,
+            permits: DEEP_SEMAPHORE_WEIGHT.min(self.semaphore.available_permits().max(1) as u32),
         };
-        let mut raw = run_command(&req, Some(&self.semaphore), self.cache.as_ref()).await?;
-        if output_xml.is_file() {
-            raw.output_files.push(output_xml);
-        }
+        let raw = crate::runner::run_command_capturing_file(
+            &req,
+            Some(&self.semaphore),
+            self.cache.as_ref(),
+            Some(&output_xml),
+            false,
+        )
+        .await?;
         Ok(raw)
     }
 

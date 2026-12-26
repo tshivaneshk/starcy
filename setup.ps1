@@ -26,14 +26,32 @@ function Winget-Install($id, $extra) {
     & winget @a
 }
 
-function Get-ReleaseAsset($repo, $pattern, $dest) {
+function Get-PinnedAsset([string]$Url, [string]$ExpectedSha256, [string]$Dest) {
+    $tmp = "$Dest.download.tmp"
     try {
-        $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "starcy-setup" }
-        $asset = $rel.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
-        if (-not $asset) { Problem "No release file matching $pattern in $repo"; return $false }
-        Invoke-WebRequest $asset.browser_download_url -OutFile $dest -UseBasicParsing
+        if (-not $Url.StartsWith("https://")) {
+            Problem "Refusing non-HTTPS tool URL: $Url"
+            return $false
+        }
+        if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+            Problem "Refusing download without valid 64-hex SHA-256 digest: $Url"
+            return $false
+        }
+        Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $tmp).Hash.ToLowerInvariant()
+        $expected = $ExpectedSha256.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            Problem "SHA-256 mismatch for $Url (expected $expected, got $actual)"
+            return $false
+        }
+        Move-Item -LiteralPath $tmp -Destination $Dest -Force
         return $true
-    } catch { Problem "Download from $repo failed: $_"; return $false }
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Problem "Download from $Url failed: $_"
+        return $false
+    }
 }
 
 if ($InstallPrereqs) {
@@ -62,41 +80,55 @@ Step "Python packages"
 python -m pip install -r (Join-Path $Root "requirements.txt")
 if ($LASTEXITCODE -ne 0) { Problem "pip install failed" }
 
-Step "JADX"
+Step "JADX (pinned 1.5.7)"
 if (-not (Test-Path (Join-Path $Tools "jadx\bin\jadx.bat"))) {
-    $zip = Join-Path $env:TEMP "jadx.zip"
-    if (Get-ReleaseAsset "skylot/jadx" '^jadx-[\d\.]+\.zip$' $zip) {
-        Expand-Archive $zip (Join-Path $Tools "jadx") -Force
+    $zip = Join-Path $env:TEMP "starcy_jadx_1.5.7.zip"
+    if (Get-PinnedAsset "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip" "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3" $zip) {
+        Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $Tools "jadx") -Force
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     }
 }
 
-Step "Apktool"
+Step "Apktool (pinned 3.0.3)"
 $apkDir = Join-Path $Tools "apktool"
 if (-not (Test-Path (Join-Path $apkDir "*.jar"))) {
     New-Item -ItemType Directory -Force $apkDir | Out-Null
-    if (Get-ReleaseAsset "iBotPeaches/Apktool" '^apktool_[\d\.]+\.jar$' (Join-Path $apkDir "apktool.jar")) {
+    if (Get-PinnedAsset "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar" "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423" (Join-Path $apkDir "apktool.jar")) {
         Set-Content (Join-Path $apkDir "apktool.bat") '@java -jar "%~dp0apktool.jar" %*' -Encoding ASCII
     }
 }
 
-Step "apkleaks Windows quoting fix"
+Step "apkleaks safe subprocess.run patch (fixes command injection)"
 $patch = @'
-import os, shutil, apkleaks.apkleaks as m
+import re, shutil, apkleaks.apkleaks as m
 p = m.__file__
 s = open(p, encoding="utf-8").read()
-new = "os.system('\"' + comm + '\"' if os.name == \"nt\" else comm)"
-if new in s:
-    print("already patched")
-elif s.count("os.system(comm)") == 1:
-    shutil.copyfile(p, p + ".bak")
-    open(p, "w", encoding="utf-8", newline="").write(s.replace("os.system(comm)", new))
-    print("patched", p)
+safe_call = "import subprocess\n\t\tsubprocess.run(args, check=False)"
+if "subprocess.run(args, check=False)" in s:
+    print("already patched safely")
 else:
-    raise SystemExit("unexpected apkleaks source; not patched")
+    old_block = re.compile(
+        r'comm\s*=\s*"%s"\s*%\s*\(" "\.join\(quote\(arg\)\s*for\s*arg\s*in\s*args\)\)\s*'
+        r'comm\s*=\s*comm\.replace\([^)]+\)\s*'
+        r'os\.system\([^\n]+\)',
+        re.MULTILINE,
+    )
+    if old_block.search(s):
+        shutil.copyfile(p, p + ".bak")
+        s_new = old_block.sub(safe_call, s, count=1)
+        open(p, "w", encoding="utf-8", newline="").write(s_new)
+        print("patched safely", p)
+    elif s.count("os.system(comm)") == 1:
+        shutil.copyfile(p, p + ".bak")
+        open(p, "w", encoding="utf-8", newline="").write(s.replace("os.system(comm)", "import subprocess; subprocess.run(args, check=False)"))
+        print("patched safely", p)
+    else:
+        raise SystemExit("unexpected apkleaks source; not patched")
 '@
 $tmp = Join-Path $env:TEMP "starcy_patch_apkleaks.py"
 Set-Content $tmp $patch -Encoding ASCII
 python $tmp
+Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 if ($LASTEXITCODE -ne 0) { Problem "apkleaks was not patched" }
 
 if (Has freshquark) { Step "Quark rules"; freshquark }

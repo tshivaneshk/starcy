@@ -267,8 +267,8 @@ pub fn normalize_signing(info: &SigningInfo, min_sdk: Option<u32>, tool_id: &str
 
     let v1_only = info.v1 && !info.v2 && !info.v3 && !info.v3_1 && !info.v4;
     if v1_only {
-        if let Some(sdk) = min_sdk {
-            if sdk < 24 {
+        match min_sdk {
+            Some(sdk) if sdk < 24 => {
                 let rule_id = "android.signing.janus_v1_only";
                 let key = format!("v1_only_min_sdk_{sdk}");
                 let id = compute_finding_id(rule_id, "META-INF/", None, &key);
@@ -318,7 +318,211 @@ pub fn normalize_signing(info: &SigningInfo, min_sdk: Option<u32>, tool_id: &str
                     origin_reason: String::new(),
                 });
             }
+            None => {
+                let rule_id = "android.signing.v1_only_unknown_min_sdk";
+                let key = "v1_only_unknown_min_sdk";
+                let id = compute_finding_id(rule_id, "META-INF/", None, key);
+                findings.push(Finding {
+                    id,
+                    rule_id: rule_id.into(),
+                    title: "APK uses v1-only JAR signing with unknown minSdkVersion (verify Janus risk)".into(),
+                    category: Category::Manifest,
+                    severity: Severity::Medium,
+                    confidence: Confidence::High,
+                    summary: "Only JAR signing (v1) is enabled and minSdkVersion could not be determined; APK Signature Schemes v2/v3/v4 are absent.".into(),
+                    impact: "If the app supports Android API < 24, v1-only signing exposes it to Janus DEX-prepending tampering.".into(),
+                    evidence: vec![Evidence {
+                        file: "META-INF/".into(),
+                        line_range: None,
+                        snippet: "v1=true, v2=false, v3=false, v3.1=false, v4=false, minSdkVersion=unknown".into(),
+                        tool: tool_id.into(),
+                        jadx_link: None,
+                        symbol: Some(key.into()),
+                    }],
+                    remediation: Remediation {
+                        summary: "Enable APK Signature Scheme v2 (and v3) alongside v1 when signing release builds.".into(),
+                        severity_justification: "Missing v2/v3 signatures weaken APK integrity guarantees across Android versions.".into(),
+                        code_fix: None,
+                        effort: "low".into(),
+                        references: Vec::new(),
+                    },
+                    standards: Standards {
+                        masvs: vec!["MASVS-RESILIENCE-3".into()],
+                        mastg: vec!["MASTG-TEST-0038".into()],
+                        cwe: vec!["CWE-347".into()],
+                        cvss_score: None,
+                        cvss_vector: None,
+                    },
+                    cves: Vec::new(),
+                    reachability: Reachability::default(),
+                    sources: vec![tool_id.into()],
+                    tags: vec!["signing".into(), "janus".into(), "v1-only".into()],
+                    occurrences: Vec::new(),
+                    origin: Default::default(),
+                    origin_reason: String::new(),
+                });
+            }
+            _ => {}
         }
+    }
+
+    for cert in &info.certificates {
+        // Weak signing key size check (RSA/DSA < 2048 bits, EC < 224 bits).
+        if let Some(bits) = cert.key_size {
+            let algo = cert
+                .key_algorithm
+                .as_deref()
+                .unwrap_or("RSA")
+                .to_ascii_uppercase();
+            let weak_bits = ((algo.contains("RSA") || algo.contains("DSA")) && bits < 2048)
+                || (algo.contains("EC") && bits < 224);
+            if weak_bits {
+                let rule_id = "android.signing.weak_key_size";
+                let key = format!("weak_key_{algo}_{bits}");
+                findings.push(Finding {
+                    id: compute_finding_id(rule_id, "META-INF/", None, &key),
+                    rule_id: rule_id.into(),
+                    title: format!("APK signed with weak {algo} key ({bits} bits)"),
+                    category: Category::Crypto,
+                    severity: Severity::High,
+                    confidence: Confidence::Confirmed,
+                    summary: format!(
+                        "Signing certificate '{}' uses a {bits}-bit {algo} key below modern minimums.",
+                        cert.subject
+                    ),
+                    impact: "Weak signing keys increase the risk of offline key recovery and forged app updates.".into(),
+                    evidence: vec![Evidence {
+                        file: "META-INF/".into(),
+                        line_range: None,
+                        snippet: format!("DN: {}\nKey: {algo} {bits} bits", cert.subject),
+                        tool: tool_id.into(),
+                        jadx_link: None,
+                        symbol: Some(key),
+                    }],
+                    remediation: Remediation {
+                        summary: "Re-sign the release APK with at least RSA-2048 (or EC P-256) key material.".into(),
+                        severity_justification: "Weak cryptographic signing keys undermine release authenticity.".into(),
+                        code_fix: None,
+                        effort: "medium".into(),
+                        references: Vec::new(),
+                    },
+                    standards: Standards {
+                        masvs: vec!["MASVS-RESILIENCE-3".into(), "MASVS-CRYPTO-1".into()],
+                        mastg: vec!["MASTG-TEST-0038".into()],
+                        cwe: vec!["CWE-326".into()],
+                        cvss_score: None,
+                        cvss_vector: None,
+                    },
+                    cves: Vec::new(),
+                    reachability: Reachability::default(),
+                    sources: vec![tool_id.into()],
+                    tags: vec!["signing".into(), "crypto".into()],
+                    occurrences: Vec::new(),
+                    origin: Default::default(),
+                    origin_reason: String::new(),
+                });
+            }
+        }
+
+        // Weak signature algorithm check (MD5 / SHA-1).
+        if let Some(sig_alg) = cert.signature_algorithm.as_deref() {
+            let upper = sig_alg.to_ascii_uppercase();
+            if upper.contains("MD5") || upper.contains("SHA1") || upper.contains("SHA-1") {
+                let is_md5 = upper.contains("MD5");
+                let rule_id = "android.signing.weak_signature_algorithm";
+                let key = format!("weak_sig_alg_{sig_alg}");
+                findings.push(Finding {
+                    id: compute_finding_id(rule_id, "META-INF/", None, &key),
+                    rule_id: rule_id.into(),
+                    title: format!("APK certificate uses weak signature algorithm ({sig_alg})"),
+                    category: Category::Crypto,
+                    severity: if is_md5 {
+                        Severity::High
+                    } else {
+                        Severity::Medium
+                    },
+                    confidence: Confidence::Confirmed,
+                    summary: format!(
+                        "Signing certificate '{}' uses legacy digest algorithm {sig_alg}.",
+                        cert.subject
+                    ),
+                    impact: "MD5 and SHA-1 signatures are vulnerable to collision attacks.".into(),
+                    evidence: vec![Evidence {
+                        file: "META-INF/".into(),
+                        line_range: None,
+                        snippet: format!("DN: {}\nSignature algorithm: {sig_alg}", cert.subject),
+                        tool: tool_id.into(),
+                        jadx_link: None,
+                        symbol: Some(key),
+                    }],
+                    remediation: Remediation {
+                        summary: "Sign releases with SHA256withRSA or SHA256withECDSA.".into(),
+                        severity_justification:
+                            "Legacy hash algorithms weaken signature collision resistance.".into(),
+                        code_fix: None,
+                        effort: "medium".into(),
+                        references: Vec::new(),
+                    },
+                    standards: Standards {
+                        masvs: vec!["MASVS-RESILIENCE-3".into(), "MASVS-CRYPTO-1".into()],
+                        mastg: vec!["MASTG-TEST-0038".into()],
+                        cwe: vec!["CWE-327".into()],
+                        cvss_score: None,
+                        cvss_vector: None,
+                    },
+                    cves: Vec::new(),
+                    reachability: Reachability::default(),
+                    sources: vec![tool_id.into()],
+                    tags: vec!["signing".into(), "crypto".into()],
+                    occurrences: Vec::new(),
+                    origin: Default::default(),
+                    origin_reason: String::new(),
+                });
+            }
+        }
+    }
+
+    if info.v4 && !info.v2 && !info.v3 && !info.v3_1 {
+        let rule_id = "android.signing.v4_without_v2_v3";
+        findings.push(Finding {
+            id: compute_finding_id(rule_id, "META-INF/", None, rule_id),
+            rule_id: rule_id.into(),
+            title: "APK uses v4 (.idsig) signing without v2/v3 embedded scheme".into(),
+            category: Category::Manifest,
+            severity: Severity::Medium,
+            confidence: Confidence::High,
+            summary: "Detached APK Signature Scheme v4 (.idsig) was detected without embedded v2/v3 signatures.".into(),
+            impact: "Detached .idsig files can be lost or omitted outside incremental installs.".into(),
+            evidence: vec![Evidence {
+                file: "META-INF/".into(),
+                line_range: None,
+                snippet: "v4=true, v2=false, v3=false".into(),
+                tool: tool_id.into(),
+                jadx_link: None,
+                symbol: Some("v4_without_v2_v3".into()),
+            }],
+            remediation: Remediation {
+                summary: "Include embedded APK Signature Scheme v2/v3 alongside v4 .idsig.".into(),
+                severity_justification: "v4 signatures are designed to accompany v2/v3 schemes.".into(),
+                code_fix: None,
+                effort: "low".into(),
+                references: Vec::new(),
+            },
+            standards: Standards {
+                masvs: vec!["MASVS-RESILIENCE-3".into()],
+                mastg: vec!["MASTG-TEST-0038".into()],
+                cwe: vec!["CWE-347".into()],
+                cvss_score: None,
+                cvss_vector: None,
+            },
+            cves: Vec::new(),
+            reachability: Reachability::default(),
+            sources: vec![tool_id.into()],
+            tags: vec!["signing".into(), "v4".into()],
+            occurrences: Vec::new(),
+            origin: Default::default(),
+            origin_reason: String::new(),
+        });
     }
 
     findings
@@ -399,15 +603,25 @@ impl ToolAdapter for ApksignerAdapter {
     }
 
     async fn run(&self, ctx: &AppContext, out: &Workdir) -> Result<RawOutput, AdapterError> {
+        let mut args = vec![
+            OsString::from("verify"),
+            OsString::from("--verbose"),
+            OsString::from("--print-certs"),
+        ];
+        // Check for detached APK Signature Scheme v4 (.idsig) sibling file.
+        let mut idsig_os = ctx.input_path.as_os_str().to_os_string();
+        idsig_os.push(".idsig");
+        let idsig_path = PathBuf::from(&idsig_os);
+        if idsig_path.is_file() {
+            args.push(OsString::from("--v4-signature-file"));
+            args.push(idsig_os);
+        }
+        args.push(ctx.input_path.as_os_str().to_os_string());
+
         let req = RunRequest {
             tool_id: self.id().into(),
             executable: self.executable.clone(),
-            args: vec![
-                OsString::from("verify"),
-                OsString::from("--verbose"),
-                OsString::from("--print-certs"),
-                ctx.input_path.as_os_str().to_os_string(),
-            ],
+            args,
             cwd: Some(out.root.clone()),
             timeout: self.timeout,
             tool_version: self.tool_version.clone(),

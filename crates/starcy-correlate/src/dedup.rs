@@ -199,6 +199,14 @@ fn canonical_weakness_family(finding: &Finding) -> Option<&'static str> {
     if underscored.contains("cleartext") {
         return Some("weakness:cleartext_traffic");
     }
+    let title_lower = finding.title.to_ascii_lowercase();
+    if tokens.contains(&"ecb")
+        || title_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "ecb")
+    {
+        return Some("weakness:crypto_ecb");
+    }
     if tokens.contains(&"exported")
         && (tokens.contains(&"component")
             || tokens.contains(&"activity")
@@ -305,9 +313,78 @@ fn primary_line_range(finding: &Finding) -> Option<LineRange> {
         .map(|r| LineRange::new(r.start, r.end))
 }
 
+fn rule_token_similarity(a: &Finding, b: &Finding) -> f64 {
+    fn tokens(f: &Finding) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        for raw in [f.rule_id.as_str(), f.title.as_str()] {
+            for t in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
+                let lower = t.to_ascii_lowercase();
+                if lower.len() >= 3
+                    && !matches!(
+                        lower.as_str(),
+                        "the"
+                            | "and"
+                            | "for"
+                            | "with"
+                            | "from"
+                            | "this"
+                            | "that"
+                            | "into"
+                            | "android"
+                            | "app"
+                            | "file"
+                            | "found"
+                            | "detected"
+                            | "rule"
+                            | "semgrep"
+                            | "starcy"
+                            | "mobsf"
+                            | "jadx"
+                    )
+                {
+                    set.insert(lower);
+                }
+            }
+        }
+        set
+    }
+    let ta = tokens(a);
+    let tb = tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = ta.union(&tb).count() as f64;
+    inter / union
+}
+
+fn normalized_rule_key(finding: &Finding) -> String {
+    let raw_rule = finding.rule_id.trim().to_ascii_lowercase();
+    let mut normalized = raw_rule.as_str();
+    for prefix in TOOL_PREFIXES {
+        if let Some(stripped) = normalized.strip_prefix(prefix) {
+            normalized = stripped;
+            break;
+        }
+    }
+    normalized.to_string()
+}
+
 fn locations_match(a: &Finding, b: &Finding) -> bool {
     let sym_a = primary_symbol(a);
     let sym_b = primary_symbol(b);
+
+    // Require rule/token similarity when neither finding belongs to a canonical weakness family.
+    let same_canonical = canonical_weakness_family(a).is_some()
+        && canonical_weakness_family(a) == canonical_weakness_family(b);
+    if !same_canonical {
+        let ra = normalized_rule_key(a);
+        let rb = normalized_rule_key(b);
+        let same_rule = !ra.is_empty() && ra == rb;
+        if !same_rule && rule_token_similarity(a, b) < 0.35 {
+            return false;
+        }
+    }
 
     // If both carry a symbol, require symbol equality.
     if let (Some(sa), Some(sb)) = (sym_a.as_deref(), sym_b.as_deref()) {
@@ -323,7 +400,12 @@ fn locations_match(a: &Finding, b: &Finding) -> bool {
             let a_end = ra.end.saturating_add(LINE_WINDOW);
             rb.start <= a_end && rb.end >= a_start
         }
-        (None, None) => sym_a == sym_b,
+        // Do not merge unrelated symbol-less, line-less findings in the same file.
+        (None, None) => {
+            same_canonical
+                || (!normalized_rule_key(a).is_empty()
+                    && normalized_rule_key(a) == normalized_rule_key(b))
+        }
         _ => canonical_weakness_family(a).is_some() && (sym_a.is_none() || sym_b.is_none()),
     }
 }

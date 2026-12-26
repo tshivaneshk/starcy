@@ -2,10 +2,11 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use regex::Regex;
 use serde::Deserialize;
 use starcy_model::{
     compute_finding_id, AppContext, Category, CodeSnippetFix, Confidence, Evidence, Finding,
@@ -316,9 +317,24 @@ pub fn normalize_semgrep(results: &[SemgrepResult], tool_id: &str) -> Vec<Findin
             } else {
                 res.message.clone()
             };
+            let raw_snippet = res.snippet.clone();
+            let should_mask = category == Category::Secrets || {
+                let lr = rule_id.to_ascii_lowercase();
+                lr.contains("hardcoded-key")
+                    || lr.contains("static-iv")
+                    || lr.contains("secret")
+                    || lr.contains("password")
+                    || lr.contains("token")
+                    || lr.contains("api-key")
+            };
+            let snippet = if should_mask {
+                mask_semgrep_snippet(&raw_snippet)
+            } else {
+                raw_snippet
+            };
             let code_fix = res.fix.as_ref().map(|after| CodeSnippetFix {
                 language: infer_language(&res.file),
-                before: res.snippet.clone(),
+                before: snippet.clone(),
                 after: after.clone(),
             });
 
@@ -334,7 +350,7 @@ pub fn normalize_semgrep(results: &[SemgrepResult], tool_id: &str) -> Vec<Findin
                 evidence: vec![Evidence {
                     file: res.file.clone(),
                     line_range: Some(line_range),
-                    snippet: res.snippet.clone(),
+                    snippet,
                     tool: tool_id.to_string(),
                     jadx_link: None,
                     symbol: Some(rule_id),
@@ -372,11 +388,32 @@ pub fn normalize_semgrep(results: &[SemgrepResult], tool_id: &str) -> Vec<Findin
         .collect()
 }
 
+fn mask_semgrep_snippet(snippet: &str) -> String {
+    static QUOTED_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    if let Some(re) = QUOTED_RE
+        .get_or_init(|| Regex::new(r#""([^"\\]{6,})""#).ok())
+        .as_ref()
+    {
+        re.replace_all(snippet, |caps: &regex::Captures<'_>| {
+            let val = &caps[1];
+            let chars: Vec<char> = val.chars().collect();
+            let prefix: String = chars.iter().take(2).collect();
+            format!("\"{prefix}**** (len={})\"", chars.len())
+        })
+        .into_owned()
+    } else {
+        snippet.to_string()
+    }
+}
+
 /// Stage 3 adapter wrapping `semgrep --json` over decompiled Java/Kotlin sources.
 #[derive(Debug, Clone)]
 pub struct SemgrepAdapter {
     executable: PathBuf,
     configs: Vec<PathBuf>,
+    excludes: Vec<String>,
+    jobs: Option<usize>,
+    fast_mode: bool,
     tool_version: String,
     timeout: Duration,
     cache: Option<DiskCache>,
@@ -389,11 +426,32 @@ impl SemgrepAdapter {
         Self {
             executable,
             configs: Vec::new(),
+            excludes: Vec::new(),
+            jobs: None,
+            fast_mode: false,
             tool_version: "unknown".into(),
             timeout: Duration::from_secs(300),
             cache: None,
             semaphore: None,
         }
+    }
+
+    /// Adds path globs/prefixes to exclude from Semgrep traversal (e.g. bundled SDKs).
+    pub fn with_excludes(mut self, excludes: Vec<String>) -> Self {
+        self.excludes = excludes;
+        self
+    }
+
+    /// Sets parallel worker job count passed via `--jobs`.
+    pub fn with_jobs(mut self, jobs: usize) -> Self {
+        self.jobs = Some(jobs.max(1));
+        self
+    }
+
+    /// Enables fast-profile limits (`--max-target-bytes`, `--timeout`, no registry checks).
+    pub fn with_fast_mode(mut self, fast: bool) -> Self {
+        self.fast_mode = fast;
+        self
     }
 
     /// Adds a Semgrep rule config path or directory.
@@ -464,15 +522,26 @@ impl ToolAdapter for SemgrepAdapter {
             OsString::from("--json"),
             OsString::from("--quiet"),
             OsString::from("--no-git-ignore"),
+            OsString::from("--metrics=off"),
+            OsString::from("--disable-version-check"),
         ];
-        if self.configs.is_empty() {
+        if let Some(jobs) = self.jobs {
+            args.push(OsString::from("--jobs"));
+            args.push(OsString::from(jobs.to_string()));
+        }
+        if self.fast_mode {
+            args.push(OsString::from("--max-target-bytes"));
+            args.push(OsString::from("1000000"));
+            args.push(OsString::from("--timeout"));
+            args.push(OsString::from("15"));
+        }
+        for ex in &self.excludes {
+            args.push(OsString::from("--exclude"));
+            args.push(OsString::from(ex));
+        }
+        for cfg in &self.configs {
             args.push(OsString::from("--config"));
-            args.push(OsString::from("auto"));
-        } else {
-            for cfg in &self.configs {
-                args.push(OsString::from("--config"));
-                args.push(cfg.as_os_str().to_os_string());
-            }
+            args.push(cfg.as_os_str().to_os_string());
         }
         args.push(target.as_os_str().to_os_string());
 

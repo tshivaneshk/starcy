@@ -170,6 +170,18 @@ pub fn parse_network_security_config_xml(
     }
 
     // Emit actionable findings from parsed NSC summary.
+    if summary.base_cleartext_permitted == Some(true) {
+        findings.push(nsc_finding(
+            "manifest.nsc_cleartext_permitted",
+            "Network Security Config permits cleartext HTTP traffic (base-config)",
+            Severity::Medium,
+            &summary.file,
+            "<base-config cleartextTrafficPermitted=\"true\">",
+            "Set `cleartextTrafficPermitted=\"false\"` in `<base-config>` and serve all endpoints over HTTPS.",
+            "CWE-319",
+        ));
+    }
+
     if summary.base_trusts_user_ca {
         findings.push(nsc_finding(
             "manifest.nsc_user_ca",
@@ -188,6 +200,17 @@ pub fn parse_network_security_config_xml(
         } else {
             rule.domains.join(", ")
         };
+        if rule.cleartext_permitted == Some(true) {
+            findings.push(nsc_finding(
+                "manifest.nsc_domain_cleartext_permitted",
+                &format!("NSC permits cleartext HTTP traffic for {domain_label}"),
+                Severity::Medium,
+                &summary.file,
+                &format!("domain-config ({domain_label}) cleartextTrafficPermitted=\"true\""),
+                "Remove `cleartextTrafficPermitted=\"true\"` from `<domain-config>` rules and enforce HTTPS.",
+                "CWE-319",
+            ));
+        }
         if rule.trusts_user_ca {
             findings.push(nsc_finding(
                 "manifest.nsc_user_ca",
@@ -218,16 +241,44 @@ pub fn parse_network_security_config_xml(
     (summary, findings)
 }
 
-/// Attempts to locate and parse `res/xml/network_security_config.xml` inside `extracted_dir`.
+/// Attempts to locate and parse `network_security_config.xml` (or the custom `@xml/...`
+/// resource referenced by the manifest) inside `extracted_dir` or an `apktool/` decode directory.
+/// Supports both plain XML and compiled binary AXML.
 pub fn parse_nsc_from_dir(
     extracted_dir: &Path,
 ) -> Option<(NetworkSecurityConfigSummary, Vec<Finding>)> {
-    let candidate = extracted_dir.join("res/xml/network_security_config.xml");
-    let xml = std::fs::read_to_string(&candidate).ok()?;
-    Some(parse_network_security_config_xml(
-        &xml,
-        "res/xml/network_security_config.xml",
-    ))
+    parse_nsc_from_dirs(&[extracted_dir], None)
+}
+
+/// Searches candidate resource roots (e.g. `apktool/`, `extracted/`, `extracted/base/`)
+/// for the network security config XML, decoding binary AXML in-process when needed.
+pub fn parse_nsc_from_dirs(
+    roots: &[&Path],
+    manifest_ref: Option<&str>,
+) -> Option<(NetworkSecurityConfigSummary, Vec<Finding>)> {
+    let mut names = vec!["network_security_config.xml".to_string()];
+    if let Some(r) = manifest_ref {
+        if let Some(stem) = r.trim().strip_prefix("@xml/") {
+            let custom = format!("{stem}.xml");
+            if !custom.contains('/') && !custom.contains('\\') && !custom.contains("..") {
+                names.insert(0, custom);
+            }
+        }
+    }
+    for root in roots {
+        for sub in ["res/xml", "base/res/xml"] {
+            for name in &names {
+                let candidate = root.join(sub).join(name);
+                if candidate.is_file() {
+                    if let Ok(xml) = crate::manifest::read_android_xml_file(&candidate) {
+                        let rel = format!("res/xml/{name}");
+                        return Some(parse_network_security_config_xml(&xml, &rel));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn collect_attrs(e: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {

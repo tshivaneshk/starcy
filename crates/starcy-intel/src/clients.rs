@@ -6,7 +6,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use reqwest::{header, Client, Method, RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
-use starcy_model::{CveRef, SbomComponent};
+use starcy_model::{clean_component_version, normalize_purl, CveRef, SbomComponent};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::cache::{EpssScore, KevEntry};
@@ -20,7 +23,215 @@ const DEFAULT_KEV_URL: &str =
 const DEFAULT_EPSS_BASE_URL: &str = "https://api.first.org";
 
 const OSV_BATCH_SIZE: usize = 100;
+const OSV_MAX_CONCURRENT_DETAIL_FETCHES: usize = 8;
 const EPSS_BATCH_SIZE: usize = 100;
+
+/// Builds a schema-valid OSV `/v1/querybatch` entry for `comp`, returning `None`
+/// when the component lacks a concrete version or supported ecosystem.
+pub fn build_osv_query(comp: &SbomComponent) -> Option<Value> {
+    let raw_ver = comp
+        .version
+        .as_deref()
+        .map(clean_component_version)
+        .filter(|v| !v.is_empty() && *v != "*" && !v.eq_ignore_ascii_case("unknown"))?;
+
+    if let Some(osv_eco) = comp.ecosystem.as_deref().and_then(map_osv_ecosystem) {
+        let norm_ver = if osv_eco == "Go" {
+            raw_ver.trim_start_matches('v')
+        } else {
+            raw_ver
+        };
+        let norm_name = comp.name.trim();
+        if norm_name.is_empty() {
+            return None;
+        }
+        return Some(json!({
+            "package": {
+                "name": norm_name,
+                "ecosystem": osv_eco,
+            },
+            "version": norm_ver,
+        }));
+    }
+
+    // Fall back to versioned purl ONLY when its ecosystem is recognized by OSV
+    // and NEVER combine `package.purl@ver` with a top-level `version` field.
+    let purl = normalize_purl(
+        comp.ecosystem.as_deref(),
+        &comp.name,
+        Some(raw_ver),
+        comp.purl.as_deref(),
+    )?;
+    let eco = purl
+        .strip_prefix("pkg:")
+        .and_then(|s| s.split('/').next())?;
+    map_osv_ecosystem(eco)?;
+    Some(json!({ "package": { "purl": purl } }))
+}
+
+fn normalize_semver_str(raw: &str) -> &str {
+    raw.trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V')
+        .trim()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SimpleSemver {
+    parts: Vec<u64>,
+    prerelease: Option<String>,
+}
+
+fn parse_simple_semver(raw: &str) -> Option<SimpleSemver> {
+    let cleaned = normalize_semver_str(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let no_build = cleaned.split('+').next().unwrap_or(cleaned);
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_ascii_lowercase())),
+        None => (no_build, None),
+    };
+    let mut parts = Vec::new();
+    for seg in core.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(SimpleSemver {
+        parts,
+        prerelease: pre,
+    })
+}
+
+fn cmp_simple_semver(a: &SimpleSemver, b: &SimpleSemver) -> std::cmp::Ordering {
+    let len = a.parts.len().max(b.parts.len());
+    for i in 0..len {
+        let av = a.parts.get(i).copied().unwrap_or(0);
+        let bv = b.parts.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    match (&a.prerelease, &b.prerelease) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+    }
+}
+
+/// Evaluates whether `version` falls inside a GHSA `vulnerable_version_range` string
+/// (e.g. `">= 0.1.0, < 0.35.0"` or `"<= 1.2.3"`).
+pub fn version_in_range(version: &str, range_expr: &str) -> bool {
+    let Some(cur) = parse_simple_semver(version) else {
+        return false;
+    };
+    let trimmed = range_expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_clause = false;
+    for clause in trimmed.split(',') {
+        let c = clause.trim();
+        if c.is_empty() {
+            continue;
+        }
+        saw_clause = true;
+        let (op, target_raw) = if let Some(rest) = c.strip_prefix(">=") {
+            (">=", rest)
+        } else if let Some(rest) = c.strip_prefix("<=") {
+            ("<=", rest)
+        } else if let Some(rest) = c.strip_prefix("==") {
+            ("=", rest)
+        } else if let Some(rest) = c.strip_prefix('>') {
+            (">", rest)
+        } else if let Some(rest) = c.strip_prefix('<') {
+            ("<", rest)
+        } else if let Some(rest) = c.strip_prefix('=') {
+            ("=", rest)
+        } else {
+            ("=", c)
+        };
+        let Some(target) = parse_simple_semver(target_raw) else {
+            return false;
+        };
+        let ord = cmp_simple_semver(&cur, &target);
+        let ok = match op {
+            ">=" => ord.is_ge(),
+            "<=" => ord.is_le(),
+            ">" => ord.is_gt(),
+            "<" => ord.is_lt(),
+            "=" => ord.is_eq(),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    saw_clause
+}
+
+fn version_matches_ghsa_item(item: &Value, package: Option<&str>, version: &str) -> bool {
+    let Some(vulns) = item.get("vulnerabilities").and_then(Value::as_array) else {
+        return false;
+    };
+    let pkg_lc = package.map(|p| p.trim().to_ascii_lowercase());
+    let cur_semver = parse_simple_semver(version);
+
+    for v in vulns {
+        if let Some(target_pkg) = pkg_lc.as_deref() {
+            if let Some(vp) = v
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+            {
+                let vp_lc = vp.trim().to_ascii_lowercase();
+                if vp_lc != target_pkg
+                    && !target_pkg.ends_with(&vp_lc)
+                    && !vp_lc.ends_with(target_pkg)
+                {
+                    continue;
+                }
+            }
+        }
+        let range = v
+            .get("vulnerable_version_range")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let patched = v
+            .get("first_patched_version")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+
+        let in_range = if !range.is_empty() {
+            version_in_range(version, range)
+        } else if let (Some(cur), Some(fix)) = (cur_semver.as_ref(), parse_simple_semver(patched)) {
+            cmp_simple_semver(cur, &fix).is_lt()
+        } else {
+            false
+        };
+        if !in_range {
+            continue;
+        }
+        if !patched.is_empty() {
+            if let (Some(cur), Some(fix)) = (cur_semver.as_ref(), parse_simple_semver(patched)) {
+                if cmp_simple_semver(cur, &fix).is_ge() {
+                    continue;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
 
 /// Configurable endpoints and retry parameters for all upstream intelligence feeds.
 #[derive(Debug, Clone)]
@@ -155,7 +366,8 @@ impl IntelClients {
         Ok(results)
     }
 
-    /// Queries OSV.dev using `/v1/querybatch` and resolves full details via `/v1/vulns/<id>`.
+    /// Queries OSV.dev using `/v1/querybatch` with HTTP 400 bisection and concurrent
+    /// `/v1/vulns/<id>` detail fetches.
     ///
     /// Returns a list of `(component_key, Vec<CveRef>)` aligned with the queried components.
     pub async fn query_osv_batch(
@@ -166,71 +378,58 @@ impl IntelClients {
             return Ok(Vec::new());
         }
 
-        let base = trim_trailing_slash(&self.endpoints.osv_base_url);
-        let batch_url = format!("{base}/v1/querybatch");
         let now = Utc::now();
-
         let mut per_component_ids: Vec<(String, String, Vec<String>)> =
             Vec::with_capacity(components.len());
         let mut all_vuln_ids = BTreeSet::new();
 
         for chunk in components.chunks(OSV_BATCH_SIZE) {
-            let queries: Vec<Value> = chunk
-                .iter()
-                .map(|c| {
-                    let mut pkg = json!({ "name": c.name });
-                    if let Some(eco) = c.ecosystem.as_deref().and_then(map_osv_ecosystem) {
-                        pkg["ecosystem"] = json!(eco);
-                    }
-                    let mut q = json!({ "package": pkg });
-                    if let Some(ver) = c.version.as_deref().filter(|v| !v.is_empty()) {
-                        q["version"] = json!(ver);
-                    }
-                    q
-                })
-                .collect();
-
-            let payload = json!({ "queries": queries });
-            let body = self
-                .send_with_retry("osv", || {
-                    self.http.request(Method::POST, &batch_url).json(&payload)
-                })
-                .await?;
-
-            let results_arr = body
-                .get("results")
-                .and_then(Value::as_array)
-                .ok_or_else(|| IntelError::Parse {
-                    source_name: "osv".to_string(),
-                    message: "missing 'results' array in querybatch response".to_string(),
-                })?;
-
-            for (comp, item) in chunk.iter().zip(results_arr.iter()) {
-                let ids: Vec<String> = item
-                    .get("vulns")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.get("id").and_then(Value::as_str))
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for id in &ids {
-                    all_vuln_ids.insert(id.clone());
+            let mut valid_indices = Vec::new();
+            let mut valid_queries = Vec::new();
+            for (idx, comp) in chunk.iter().enumerate() {
+                if let Some(q) = build_osv_query(comp) {
+                    valid_indices.push(idx);
+                    valid_queries.push(q);
                 }
+            }
+
+            let mut chunk_ids: Vec<Vec<String>> = vec![Vec::new(); chunk.len()];
+            if !valid_queries.is_empty() {
+                let resolved = self.query_osv_queries_resilient(&valid_queries).await?;
+                for (orig_idx, ids) in valid_indices.into_iter().zip(resolved) {
+                    for id in &ids {
+                        all_vuln_ids.insert(id.clone());
+                    }
+                    chunk_ids[orig_idx] = ids;
+                }
+            }
+
+            for (comp, ids) in chunk.iter().zip(chunk_ids) {
                 per_component_ids.push((component_cache_key(comp), comp.name.clone(), ids));
             }
         }
 
         let mut vuln_details: HashMap<String, Value> = HashMap::new();
+        let sem = Arc::new(Semaphore::new(OSV_MAX_CONCURRENT_DETAIL_FETCHES));
+        let mut join_set = JoinSet::new();
         for id in all_vuln_ids {
-            match self.fetch_osv_vuln(&id).await {
-                Ok(detail) => {
-                    vuln_details.insert(id, detail);
-                }
-                Err(err) => {
-                    warn!(vuln_id = %id, error = %err, "failed to fetch OSV vuln detail");
+            let client = self.clone();
+            let permit_sem = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = permit_sem.acquire().await.ok();
+                let res = client.fetch_osv_vuln(&id).await;
+                (id, res)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((id, res)) = joined {
+                match res {
+                    Ok(detail) => {
+                        vuln_details.insert(id, detail);
+                    }
+                    Err(err) => {
+                        warn!(vuln_id = %id, error = %err, "failed to fetch OSV vuln detail");
+                    }
                 }
             }
         }
@@ -267,6 +466,72 @@ impl IntelClients {
         Ok(output)
     }
 
+    async fn query_osv_queries_resilient(
+        &self,
+        queries: &[Value],
+    ) -> Result<Vec<Vec<String>>, IntelError> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = trim_trailing_slash(&self.endpoints.osv_base_url);
+        let batch_url = format!("{base}/v1/querybatch");
+
+        let mut stack: Vec<(usize, usize)> = vec![(0, queries.len())];
+        let mut results: Vec<Vec<String>> = vec![Vec::new(); queries.len()];
+        while let Some((start, end)) = stack.pop() {
+            let slice = &queries[start..end];
+            let payload = json!({ "queries": slice });
+            match self
+                .send_with_retry("osv", || {
+                    self.http.request(Method::POST, &batch_url).json(&payload)
+                })
+                .await
+            {
+                Ok(body) => {
+                    let results_arr =
+                        body.get("results")
+                            .and_then(Value::as_array)
+                            .ok_or_else(|| IntelError::Parse {
+                                source_name: "osv".to_string(),
+                                message: "missing 'results' array in querybatch response"
+                                    .to_string(),
+                            })?;
+                    for (offset, item) in results_arr.iter().enumerate() {
+                        if start + offset >= end {
+                            break;
+                        }
+                        let ids: Vec<String> = item
+                            .get("vulns")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.get("id").and_then(Value::as_str))
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        results[start + offset] = ids;
+                    }
+                }
+                Err(IntelError::UpstreamStatus { status: 400, .. }) => {
+                    if slice.len() == 1 {
+                        warn!(
+                            query = %slice[0],
+                            "skipping single malformed OSV query rejected with HTTP 400"
+                        );
+                        results[start] = Vec::new();
+                    } else {
+                        let mid = start + slice.len() / 2;
+                        stack.push((mid, end));
+                        stack.push((start, mid));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(results)
+    }
+
     /// Queries NVD API 2.0 (`/rest/json/cves/2.0`) by keyword search.
     pub async fn query_nvd_keyword(
         &self,
@@ -297,12 +562,23 @@ impl IntelClients {
         Ok(parse_nvd_response(&body, Some(keyword), Utc::now()))
     }
 
-    /// Queries GitHub Security Advisory DB (`/advisories`) for a given ecosystem and package.
+    /// Queries GitHub Security Advisory DB (`/advisories`) for a given ecosystem, package,
+    /// and concrete version (returning empty when no concrete version is available).
     pub async fn query_ghsa_package(
         &self,
         ecosystem: &str,
         package_name: &str,
+        version: Option<&str>,
     ) -> Result<Vec<CveRef>, IntelError> {
+        let Some(ver) = version
+            .map(clean_component_version)
+            .filter(|v| !v.is_empty() && *v != "*" && !v.eq_ignore_ascii_case("unknown"))
+        else {
+            return Ok(Vec::new());
+        };
+        let norm_ver = normalize_semver_str(ver);
+        let affects = format!("{package_name}@{norm_ver}");
+
         let base = trim_trailing_slash(&self.endpoints.ghsa_base_url);
         let url = format!("{base}/advisories");
         let token = self.endpoints.github_token.clone();
@@ -314,7 +590,7 @@ impl IntelClients {
                     .http
                     .request(Method::GET, &url)
                     .header(header::ACCEPT, "application/vnd.github+json")
-                    .query(&[("ecosystem", gh_eco), ("affects", package_name)]);
+                    .query(&[("ecosystem", gh_eco), ("affects", affects.as_str())]);
                 if let Some(tok) = token.as_deref() {
                     req = req.bearer_auth(tok);
                 }
@@ -322,7 +598,12 @@ impl IntelClients {
             })
             .await?;
 
-        Ok(parse_ghsa_response(&body, Some(package_name), Utc::now()))
+        Ok(parse_ghsa_response_for_version(
+            &body,
+            Some(package_name),
+            Some(norm_ver),
+            Utc::now(),
+        ))
     }
 
     async fn send_with_retry<F>(
@@ -579,12 +860,28 @@ pub fn parse_ghsa_response(
     package: Option<&str>,
     fetched_at: DateTime<Utc>,
 ) -> Vec<CveRef> {
+    parse_ghsa_response_for_version(json, package, None, fetched_at)
+}
+
+/// Parses a GHSA JSON array and enforces mandatory version-range matching when
+/// `version` is provided so out-of-range historical CVEs are dropped.
+pub fn parse_ghsa_response_for_version(
+    json: &Value,
+    package: Option<&str>,
+    version: Option<&str>,
+    fetched_at: DateTime<Utc>,
+) -> Vec<CveRef> {
     let Some(items) = json.as_array() else {
         return Vec::new();
     };
 
     let mut out = Vec::new();
     for item in items {
+        if let Some(ver) = version.filter(|v| !v.trim().is_empty()) {
+            if !version_matches_ghsa_item(item, package, ver) {
+                continue;
+            }
+        }
         let id = item
             .get("cve_id")
             .and_then(Value::as_str)
@@ -990,5 +1287,76 @@ mod tests {
             parse_osv_vuln(&db_specific_str, Some("pkg"), now).and_then(|r| r.cvss),
             Some(5.4)
         );
+    }
+
+    #[test]
+    fn ghsa_version_range_filters_out_of_range_advisories() {
+        let now = Utc::now();
+        let payload = json!([
+            {
+                "cve_id": "CVE-2019-11840",
+                "cvss": { "score": 5.9 },
+                "vulnerabilities": [{
+                    "package": { "name": "golang.org/x/crypto" },
+                    "vulnerable_version_range": "< 0.0.0-20190320",
+                    "first_patched_version": "0.1.0"
+                }]
+            },
+            {
+                "cve_id": "CVE-2024-45337",
+                "cvss": { "score": 9.1 },
+                "vulnerabilities": [{
+                    "package": { "name": "golang.org/x/crypto" },
+                    "vulnerable_version_range": "< 0.31.0",
+                    "first_patched_version": "0.31.0"
+                }]
+            },
+            {
+                "cve_id": "CVE-2026-99999",
+                "cvss": { "score": 7.5 },
+                "vulnerabilities": [{
+                    "package": { "name": "golang.org/x/crypto" },
+                    "vulnerable_version_range": ">= 0.30.0, < 0.40.0",
+                    "first_patched_version": "0.40.0"
+                }]
+            }
+        ]);
+
+        let matched = parse_ghsa_response_for_version(
+            &payload,
+            Some("golang.org/x/crypto"),
+            Some("v0.38.0"),
+            now,
+        );
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "CVE-2026-99999");
+    }
+
+    #[test]
+    fn build_osv_query_strips_go_v_prefix_and_skips_versionless() {
+        let go_comp = SbomComponent {
+            name: "golang.org/x/crypto".into(),
+            version: Some("v0.38.0".into()),
+            purl: Some("pkg:golang/golang.org/x/crypto@v0.38.0".into()),
+            ecosystem: Some("golang".into()),
+            location: None,
+            licenses: Vec::new(),
+            cve_status: None,
+        };
+        let q = build_osv_query(&go_comp).expect("valid go query");
+        assert_eq!(q["package"]["ecosystem"], "Go");
+        assert_eq!(q["version"], "0.38.0");
+        assert!(q["package"].get("purl").is_none());
+
+        let no_ver = SbomComponent {
+            version: None,
+            purl: Some("pkg:maven/org.chromium/chromium".into()),
+            ecosystem: Some("maven".into()),
+            name: "org.chromium:chromium".into(),
+            location: None,
+            licenses: Vec::new(),
+            cve_status: None,
+        };
+        assert!(build_osv_query(&no_ver).is_none());
     }
 }

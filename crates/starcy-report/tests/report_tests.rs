@@ -297,6 +297,8 @@ fn sample_report(reversed: bool) -> Report {
             md5: "0123456789abcdef0123456789abcdef".to_string(),
             size_bytes: 1_048_576,
         },
+        splits: Vec::new(),
+        stage_timings_ms: std::collections::BTreeMap::new(),
         metadata: AppMetadata {
             package_name: "com.example.app".to_string(),
             app_name: Some("Example App".to_string()),

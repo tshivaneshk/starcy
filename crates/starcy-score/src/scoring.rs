@@ -586,8 +586,16 @@ pub fn compute_coverage(
     let critical_degraded: Vec<&str> = stage_health
         .iter()
         .filter(|s| {
-            matches!(s.stage.as_str(), "jadx" | "androguard" | "manifest")
-                && matches!(s.status, StageStatus::Degraded | StageStatus::Failed)
+            matches!(
+                s.stage.as_str(),
+                "stage0.intake"
+                    | "stage1.manifest"
+                    | "manifest"
+                    | "stage1.signing"
+                    | "dex_meta"
+                    | "jadx"
+                    | "androguard"
+            ) && matches!(s.status, StageStatus::Degraded | StageStatus::Failed)
         })
         .map(|s| s.stage.as_str())
         .collect();

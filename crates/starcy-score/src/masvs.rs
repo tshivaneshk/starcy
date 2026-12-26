@@ -610,6 +610,8 @@ mod tests {
             scan_finished_at: now,
             input_file: "app.apk".to_string(),
             hashes: Hashes::default(),
+            splits: Vec::new(),
+            stage_timings_ms: std::collections::BTreeMap::new(),
             metadata: AppMetadata {
                 uses_cleartext_traffic: Some(false),
                 frameworks: vec![FrameworkKind::Flutter],
@@ -691,6 +693,8 @@ mod tests {
             scan_finished_at: now,
             input_file: "app.apk".to_string(),
             hashes: Hashes::default(),
+            splits: Vec::new(),
+            stage_timings_ms: std::collections::BTreeMap::new(),
             metadata: AppMetadata {
                 uses_cleartext_traffic: Some(false),
                 frameworks: vec![FrameworkKind::Flutter],

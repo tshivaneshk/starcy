@@ -15,23 +15,30 @@ schema_version = 1
 display_name = "JADX"
 kind = "binary"
 category = "decompiler"
-version = "1.5.1"
-pinned = false
+version = "1.5.7"
+url = "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip"
+archive_sha256 = "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3"
+jar_rel_path = "../lib/jadx-1.5.7-all.jar"
+sha256 = "31d8d8add65e5c7fcc130c9acc006a45466a1345155d722fb6577e0975136ecf"
+pinned = true
 executables = ["jadx"]
 version_args = ["--version"]
 requires = ["java>=17"]
-install_hint = "Install JADX via winget/scoop/choco or place release in tools/jadx/"
+install_hint = "Run setup.ps1 (verified pinned JADX 1.5.7) or place release in tools/jadx/"
 
 [tools.apktool]
 display_name = "Apktool"
 kind = "binary"
 category = "extractor"
-version = "2.10.0"
-pinned = false
+version = "3.0.3"
+url = "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar"
+jar_rel_path = "apktool.jar"
+sha256 = "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423"
+pinned = true
 executables = ["apktool"]
 version_args = ["--version"]
 requires = ["java>=17"]
-install_hint = "Install Apktool (wrapper + jar) on PATH or in tools/apktool/"
+install_hint = "Run setup.ps1 (verified pinned Apktool 3.0.3) or place jar in tools/apktool/"
 
 [tools.aapt2]
 display_name = "Android Asset Packaging Tool 2 (aapt2)"
@@ -39,6 +46,13 @@ kind = "sdk_tool"
 category = "sdk"
 version = "35.0.0"
 pinned = false
+allowed_sha256s = [
+    "4c7300d84054aa5e970323166cd078c88cf653110e15a30fbe9f8fe55a6857c0",
+    "cbfe5deda5f7074ce47b6f33818b456ee8046a076a11af13e29c837d3c80c564",
+    "90481d1cbee3a170007701363391059ac3f9f22c4a4916b0423d591a22ac22d6",
+    "babf3122e515ddb954c5ac4669e085ce990536c035e3072de30127bddd6e3608",
+    "0dcb0ba0cd02fefa8a49191e24a4c149119734f63583d2adf5efd449c9952d20",
+]
 executables = ["aapt2"]
 version_args = ["version"]
 requires = []
@@ -49,7 +63,14 @@ display_name = "Android APK Signer (apksigner)"
 kind = "sdk_tool"
 category = "sdk"
 version = "35.0.0"
+jar_rel_path = "lib/apksigner.jar"
 pinned = false
+allowed_sha256s = [
+    "eefdd6aed9db9fb849e4c98a50d8741e19d1b674ba6547220bcb9c3ed152123a",
+    "00ef9948f843fe395d2440ae3ef41405b8040a6d5d46493bd1902ac0ee6deae7",
+    "3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec",
+    "71e18adf733f5e112d1f062dbe6b0c2eb439a4d7c773d083c42a703c66f56df1",
+]
 executables = ["apksigner"]
 version_args = ["--version"]
 requires = ["java>=17"]
@@ -70,8 +91,11 @@ install_hint = "pip install apkid"
 display_name = "Gitleaks"
 kind = "binary"
 category = "secrets"
-version = "8.21.2"
-pinned = false
+version = "8.30.1"
+url = "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip"
+archive_sha256 = "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e"
+sha256 = "17157e2ee8b76fc8b1d8bee607a250e34b8a8023c8bc81822d4b5ee4d78fcb7c"
+pinned = true
 executables = ["gitleaks"]
 version_args = ["version"]
 requires = []
@@ -103,8 +127,11 @@ install_hint = "pip install semgrep"
 display_name = "Syft"
 kind = "binary"
 category = "sbom"
-version = "1.17.0"
-pinned = false
+version = "1.58.0"
+url = "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_windows_amd64.zip"
+archive_sha256 = "ded1dc54ffa38b527ec49d075ae3725ed1b772582c0388a848cfdaebbae73d5f"
+sha256 = "7d55c7fc2457822143dacde5233dba101e33a730839a4ec70bc73a3e78bbd1d7"
+pinned = true
 executables = ["syft"]
 version_args = ["version"]
 requires = []
@@ -114,8 +141,10 @@ install_hint = "Install Syft from Anchore releases or scoop/choco into tools/syf
 display_name = "OSV-Scanner"
 kind = "binary"
 category = "sca"
-version = "1.9.1"
-pinned = false
+version = "2.8.0"
+url = "https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_windows_amd64.exe"
+sha256 = "ab2fb619a98d3288f99d275e4076054abf70d0acdc79b27a88c083533d2aed47"
+pinned = true
 executables = ["osv-scanner"]
 version_args = ["--version"]
 requires = []
@@ -162,6 +191,7 @@ kind = "binary"
 category = "graph"
 version = "12.2.0"
 pinned = false
+allowed_sha256s = ["ad5364041d54c4179bcdec2e6fe90f291969c3f410f80dd36d0cecee53d0feae"]
 executables = ["dot"]
 version_args = ["-V"]
 requires = []
@@ -189,12 +219,26 @@ version_args = ["--version"]
 requires = ["python>=3.10"]
 install_hint = "pip install hermes-dec (or place Hermes tool in tools/hermes/)"
 
+[tools.il2cppdumper]
+display_name = "Il2CppDumper"
+kind = "binary"
+category = "unity"
+version = "6.7.46"
+url = "https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-win-v6.7.46.zip"
+pinned = false
+executables = ["Il2CppDumper", "il2cppdumper"]
+version_args = []
+requires = []
+install_hint = "Place Il2CppDumper release in tools/il2cppdumper/ (needed only for Unity IL2CPP apps)"
+
 [tools.flowdroid]
 display_name = "FlowDroid"
 kind = "jar"
 category = "taint"
 version = "2.13.0"
-pinned = false
+url = "https://github.com/secure-software-engineering/FlowDroid/releases/download/v2.13.0/soot-infoflow-cmd-2.13.0-jar-with-dependencies.jar"
+sha256 = "20b1ded27e550bfda28fc1b074ac788eb8e67b9bbe15ef56406eee9688caccf5"
+pinned = true
 executables = ["soot-infoflow-cmd-jar-with-dependencies.jar", "flowdroid.jar", "flowdroid"]
 version_args = ["-h"]
 requires = ["java>=17"]
@@ -204,8 +248,9 @@ install_hint = "Place FlowDroid release jar in tools/flowdroid/"
 display_name = "Ghidra (analyzeHeadless)"
 kind = "binary"
 category = "native"
-version = "11.2.1"
+version = "12.2"
 pinned = false
+allowed_sha256s = ["dd7b9d17d32ed70a71df82a43a21cdaed6c4ce67064e30f8642c149f81c2ae07"]
 executables = ["analyzeHeadless", "analyzeHeadless.bat", "ghidraRun", "ghidraRun.bat"]
 version_args = []
 requires = ["java>=17"]
@@ -215,8 +260,11 @@ install_hint = "Install Ghidra and add support/ to PATH or place in tools/ghidra
 display_name = "Rizin"
 kind = "binary"
 category = "native"
-version = "0.7.4"
-pinned = false
+version = "0.9.1"
+url = "https://github.com/rizinorg/rizin/releases/download/v0.9.1/rizin-windows-shared64-v0.9.1.zip"
+archive_sha256 = "45ffa004e26653eaee8d262b8e6eeae09402a7d319c1f20a2ba794bd6af1cc28"
+allowed_sha256s = ["4e23543e17d41242152cd38f8bbeafd161ce50af970848794de407f86cc5cca7"]
+pinned = true
 executables = ["rizin", "rz", "rz-bin"]
 version_args = ["-v"]
 requires = []
@@ -227,7 +275,10 @@ display_name = "baksmali"
 kind = "jar"
 category = "smali"
 version = "2.5.2"
-pinned = false
+url = "https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar"
+jar_rel_path = "baksmali.jar"
+sha256 = "4d0666b95627073ad5f83fd5f707f36ed1c16d95fc523b2283009d7b63a2eb85"
+pinned = true
 executables = ["baksmali", "baksmali.jar"]
 version_args = ["--version"]
 requires = ["java>=17"]
@@ -238,7 +289,10 @@ display_name = "dex2jar"
 kind = "binary"
 category = "decompiler"
 version = "2.4"
-pinned = false
+url = "https://github.com/pxb1988/dex2jar/releases/download/v2.4/dex-tools-v2.4.zip"
+jar_rel_path = "lib/dex-tools-v2.4.jar"
+sha256 = "93b2adf1e39448dc1f1ba9268096f1bf3e05813f1fcbde7a883eace70cceed02"
+pinned = true
 executables = ["d2j-dex2jar"]
 version_args = ["--help"]
 requires = ["java>=17"]

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -731,6 +732,90 @@ fn compile_rule(def: StarcyRule, file: String) -> Result<CompiledRule, NativeErr
     })
 }
 
+fn strip_inline_comment(s: &str) -> &str {
+    // Strip trailing `// ...` comments outside quotes (simple heuristic).
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if !in_single && !in_double && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return &s[..i];
+        }
+        i += 1;
+    }
+    s
+}
+
+fn should_mask_rule_snippet(rule_id: &str, category: Category) -> bool {
+    if category == Category::Secrets {
+        return true;
+    }
+    let lower = rule_id.to_ascii_lowercase();
+    lower.contains("hardcoded-key")
+        || lower.contains("static-iv")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("token")
+        || lower.contains("api-key")
+}
+
+/// Masks quoted secret literals and raw byte-array initializers inside code snippets
+/// so raw keys/IVs never appear verbatim in JSON, SARIF, or HTML reports.
+pub fn mask_snippet_secrets(snippet: &str) -> String {
+    static QUOTED_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static BYTES_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let after_quoted = if let Some(re) = QUOTED_RE
+        .get_or_init(|| Regex::new(r#""([^"\\]{6,})""#).ok())
+        .as_ref()
+    {
+        re.replace_all(snippet, |caps: &regex::Captures<'_>| {
+            let val = &caps[1];
+            // Preserve short cipher/algorithm labels like "AES/GCM/NoPadding".
+            if matches!(
+                val,
+                "AES/GCM/NoPadding"
+                    | "AES/CBC/PKCS5Padding"
+                    | "AES/ECB/PKCS5Padding"
+                    | "AndroidKeyStore"
+                    | "PBKDF2WithHmacSHA256"
+            ) {
+                return format!("\"{val}\"");
+            }
+            let chars: Vec<char> = val.chars().collect();
+            let len = chars.len();
+            let prefix: String = chars.iter().take(2).collect();
+            format!("\"{prefix}**** (len={len})\"")
+        })
+        .into_owned()
+    } else {
+        snippet.to_string()
+    };
+
+    if let Some(re) = BYTES_RE
+        .get_or_init(|| {
+            Regex::new(r#"(?s)(new\s+byte\s*\[\s*\]\s*\{|byteArrayOf\s*\()[^})]{6,}([})])"#).ok()
+        })
+        .as_ref()
+    {
+        re.replace_all(&after_quoted, |caps: &regex::Captures<'_>| {
+            format!("{}/* redacted bytes */{}", &caps[1], &caps[2])
+        })
+        .into_owned()
+    } else {
+        after_quoted
+    }
+}
+
 fn rule_matches_language(rule: &CompiledRule, norm_lang: &str) -> bool {
     rule.languages.is_empty() || rule.languages.iter().any(|l| l == norm_lang)
 }
@@ -747,8 +832,16 @@ fn scan_with_single_rule(
     for m in rule.regex.find_iter(content) {
         let (start_line, end_line, span_text) = expand_to_full_lines(content, m.start(), m.end());
 
+        // Scope negative_pattern to the matched expression (stripping trailing line comments)
+        // so an unrelated comment or second statement on the same line cannot suppress a hit.
         if let Some(neg) = &rule.negative_regex {
-            if neg.is_match(span_text) {
+            let line_start = content[..m.start()].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_end = m.start()
+                + content[m.start()..]
+                    .find('\n')
+                    .unwrap_or(content.len() - m.start());
+            let expr_slice = strip_inline_comment(&content[line_start..line_end]);
+            if neg.is_match(expr_slice) {
                 continue;
             }
         }
@@ -767,7 +860,12 @@ fn scan_with_single_rule(
             adjust_severity_for_context(&rule.def.id, rule.def.severity, content, start_line);
 
         let line_range = LineRange::new(start_line, end_line);
-        let snippet = truncate_snippet(span_text.trim());
+        let raw_snippet = truncate_snippet(span_text.trim());
+        let snippet = if should_mask_rule_snippet(&rule.def.id, rule.def.category) {
+            mask_snippet_secrets(&raw_snippet)
+        } else {
+            raw_snippet
+        };
         let symbol = extract_symbol_from_path(norm_path);
         let id = compute_finding_id(&rule.def.id, norm_path, Some(line_range), &symbol);
 
@@ -1207,8 +1305,8 @@ public class SafeActivity {
         let report = test_rules_fixtures(&rules_dir).expect("run android rule fixtures");
         let failures: Vec<&FixtureResult> = report.results.iter().filter(|r| !r.passed).collect();
         assert_eq!(
-            report.total_rules, 26,
-            "expected 26 rules from android_rules.yaml"
+            report.total_rules, 30,
+            "expected 30 rules from android_rules.yaml"
         );
         assert_eq!(
             report.total_fixtures, 52,

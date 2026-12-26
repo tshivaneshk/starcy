@@ -86,18 +86,25 @@ fn default_lockfile_parses_all_required_tools() -> TestResult {
         "rizin",
         "baksmali",
         "dex2jar",
+        "il2cppdumper",
     ];
     for id in required {
         assert!(lock.tools.contains_key(id), "missing tool entry: {id}");
         let spec = &lock.tools[id];
-        assert!(
-            !spec.pinned,
-            "tool {id} should not be falsely marked pinned without verified hashes"
-        );
-        assert!(
-            spec.url.is_none() && spec.sha256.is_none(),
-            "tool {id} should not contain placeholder/fake url or sha256"
-        );
+        if spec.pinned {
+            assert!(
+                spec.url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("https://")),
+                "pinned tool {id} must have an https:// url"
+            );
+            assert!(
+                spec.sha256.is_some()
+                    || spec.archive_sha256.is_some()
+                    || !spec.allowed_sha256s.is_empty(),
+                "pinned tool {id} must specify a verified SHA-256 digest"
+            );
+        }
     }
     Ok(())
 }

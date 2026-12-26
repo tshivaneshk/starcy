@@ -19,7 +19,7 @@ use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::adapter::{AdapterError, ToolAdapter};
-use crate::runner::{run_command, DiskCache, RunRequest};
+use crate::runner::{DiskCache, RunRequest};
 use crate::secrets_native::{
     cleartext_endpoint_to_finding, mask_secret, parse_endpoint_url, secret_to_finding,
     shannon_entropy_x100,
@@ -232,13 +232,18 @@ impl ToolAdapter for ApkleaksAdapter {
             permits: 1,
         };
 
-        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
-        if report_path.is_file() {
-            if let Ok(json_text) = std::fs::read_to_string(&report_path) {
-                raw.stdout = json_text;
-                raw.output_files.push(report_path);
-            }
-        } else {
+        let mut raw = crate::runner::run_command_capturing_file(
+            &req,
+            self.semaphore.as_deref(),
+            self.cache.as_ref(),
+            Some(&report_path),
+            true,
+        )
+        .await?;
+        // Ensure apkleaks.json never remains on disk unmasked.
+        let _ = std::fs::remove_file(&report_path);
+        let trimmed = raw.stdout.trim();
+        if trimmed.is_empty() || (!trimmed.starts_with('{') && !trimmed.starts_with('[')) {
             // APKLeaks deletes its report when it finds nothing, and still exits 0
             // when its own JADX step failed.
             let log = format!("{}\n{}", raw.stdout, raw.stderr);

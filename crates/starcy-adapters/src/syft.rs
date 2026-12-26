@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use starcy_model::{AppContext, Finding, RawOutput, Requirement, SbomComponent, Workdir};
+use starcy_model::{
+    normalize_purl, AppContext, Finding, RawOutput, Requirement, SbomComponent, Workdir,
+};
 use tokio::sync::Semaphore;
 
 use crate::adapter::{AdapterError, ToolAdapter};
@@ -94,14 +96,33 @@ pub fn parse_syft_cyclonedx(json_output: &str) -> Result<Vec<SbomComponent>, Ada
             if raw_name.is_empty() {
                 return None;
             }
+            let raw_purl = comp
+                .purl
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            let ecosystem = raw_purl.and_then(ecosystem_from_purl);
             let group = comp
                 .group
                 .as_deref()
                 .map(str::trim)
                 .filter(|g| !g.is_empty());
-            let name = match group {
-                Some(g) => format!("{g}:{raw_name}"),
-                None => raw_name.to_string(),
+            let name = match (ecosystem.as_deref(), group) {
+                (Some("maven" | "gradle" | "java"), Some(g)) | (None, Some(g)) => {
+                    if raw_name.starts_with(g) && raw_name.contains(':') {
+                        raw_name.to_string()
+                    } else {
+                        format!("{g}:{raw_name}")
+                    }
+                }
+                (Some(_), Some(g)) => {
+                    if raw_name.starts_with(g) {
+                        raw_name.to_string()
+                    } else {
+                        format!("{g}/{raw_name}")
+                    }
+                }
+                (_, None) => raw_name.to_string(),
             };
             let version = comp
                 .version
@@ -109,13 +130,7 @@ pub fn parse_syft_cyclonedx(json_output: &str) -> Result<Vec<SbomComponent>, Ada
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(ToOwned::to_owned);
-            let purl = comp
-                .purl
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(ToOwned::to_owned);
-            let ecosystem = purl.as_deref().and_then(ecosystem_from_purl);
+            let purl = normalize_purl(ecosystem.as_deref(), &name, version.as_deref(), raw_purl);
             let location = comp
                 .properties
                 .iter()

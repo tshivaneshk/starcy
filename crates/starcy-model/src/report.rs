@@ -8,9 +8,10 @@ use crate::analysis::{
     SbomComponent, SecretFinding, StageHealth, TaintPath,
 };
 use crate::component::{AppMetadata, PackerDetection, SigningInfo};
-use crate::context::Hashes;
+use crate::context::{Hashes, SplitArtifact};
 use crate::finding::{Finding, Severity};
 use crate::hints::DynamicHints;
+use std::collections::BTreeMap;
 
 /// Top-level Starcy scan report serialized to `report.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,6 +29,12 @@ pub struct Report {
     pub input_file: String,
     /// Streaming cryptographic hashes of the input artifact.
     pub hashes: Hashes,
+    /// Split APK artifacts included in this scan (when multi-APK bundle).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SplitArtifact>,
+    /// Per-stage wall-clock timing in milliseconds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_timings_ms: BTreeMap<String, u64>,
     /// Extracted application metadata and manifest model.
     pub metadata: AppMetadata,
     /// APK signing verification details.

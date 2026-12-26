@@ -37,6 +37,7 @@ fn base_ctx(inventory: Vec<&str>, frameworks: Vec<FrameworkKind>) -> AppContext 
                 compressed_size_bytes: 64,
                 is_dir: false,
                 sha256: None,
+                split: None,
             })
             .collect(),
         metadata: AppMetadata {
@@ -44,6 +45,8 @@ fn base_ctx(inventory: Vec<&str>, frameworks: Vec<FrameworkKind>) -> AppContext 
             frameworks,
             ..AppMetadata::default()
         },
+        splits: Vec::new(),
+        split_paths: Vec::new(),
     }
 }
 

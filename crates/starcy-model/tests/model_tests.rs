@@ -392,6 +392,8 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             md5: "c".repeat(32),
             size_bytes: 12345,
         },
+        splits: Vec::new(),
+        stage_timings_ms: std::collections::BTreeMap::new(),
         metadata: metadata.clone(),
         signing: SigningInfo {
             verified: true,
@@ -596,8 +598,11 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             compressed_size_bytes: 256,
             is_dir: false,
             sha256: None,
+            split: None,
         }],
         metadata,
+        splits: Vec::new(),
+        split_paths: Vec::new(),
     };
     let ctx_roundtrip: AppContext = serde_json::from_str(&serde_json::to_string(&ctx)?)?;
     assert_eq!(ctx, ctx_roundtrip);

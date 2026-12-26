@@ -278,26 +278,44 @@ async fn handle_source(
             );
         }
     };
-    let jadx_root = work_base.join("jadx");
-    let canon_root = match std::fs::canonicalize(&jadx_root) {
+    let canon_work = match std::fs::canonicalize(&work_base) {
         Ok(p) => p,
         Err(_) => {
             return error_response(
                 StatusCode::NOT_FOUND,
-                "jadx source directory not found (source was not kept; use --keep-cache)",
+                "source work directory not found (re-run with --keep-cache)",
             );
         }
     };
-
-    let candidate = canon_root.join(&rel);
-    let canon_target = match std::fs::canonicalize(&candidate) {
-        Ok(p) => p,
-        Err(_) => return error_response(StatusCode::NOT_FOUND, "source file not found"),
-    };
-
-    if !canon_target.starts_with(&canon_root) {
-        return error_response(StatusCode::FORBIDDEN, "source path escapes jadx directory");
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let mut candidates = Vec::with_capacity(4);
+    if rel_str.starts_with("jadx/")
+        || rel_str.starts_with("apktool/")
+        || rel_str.starts_with("extracted/")
+    {
+        candidates.push(canon_work.join(&rel));
+    } else {
+        candidates.push(canon_work.join("jadx").join(&rel));
+        candidates.push(canon_work.join("apktool").join(&rel));
+        candidates.push(canon_work.join("extracted").join(&rel));
+        candidates.push(canon_work.join(&rel));
     }
+
+    let mut found_target: Option<PathBuf> = None;
+    for candidate in candidates {
+        if let Ok(canon_target) = std::fs::canonicalize(&candidate) {
+            if !canon_target.starts_with(&canon_work) {
+                return error_response(StatusCode::FORBIDDEN, "source path escapes work directory");
+            }
+            if canon_target.is_file() {
+                found_target = Some(canon_target);
+                break;
+            }
+        }
+    }
+    let Some(canon_target) = found_target else {
+        return error_response(StatusCode::NOT_FOUND, "source file not found");
+    };
 
     let meta = match tokio::fs::metadata(&canon_target).await {
         Ok(m) if m.is_file() => m,
@@ -573,10 +591,13 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
 
   function clear(el) {{ while (el.firstChild) el.removeChild(el.firstChild); }}
 
-  function renderList() {{
+  function renderList(ensureFile) {{
     const q = (filterEl.value || '').toLowerCase();
     clear(listEl);
-    const shown = allFiles.filter(f => !q || f.toLowerCase().indexOf(q) !== -1).slice(0, 1000);
+    let shown = allFiles.filter(f => !q || f.toLowerCase().indexOf(q) !== -1).slice(0, 1000);
+    if (ensureFile && allFiles.indexOf(ensureFile) !== -1 && shown.indexOf(ensureFile) === -1) {{
+      shown = [ensureFile].concat(shown.slice(0, 999));
+    }}
     shown.forEach(file => {{
       const li = document.createElement('li');
       const btn = document.createElement('button');
@@ -590,9 +611,12 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
     statusEl.textContent = shown.length + ' / ' + allFiles.length + ' files';
   }}
 
-  function loadFile(file, btn, targetLine) {{
+  function loadFile(file, btn, targetLine, targetEndLine) {{
     listEl.querySelectorAll('button.active').forEach(b => b.classList.remove('active'));
-    if (btn) btn.classList.add('active');
+    if (btn) {{
+      btn.classList.add('active');
+      if (btn.scrollIntoView) btn.scrollIntoView({{ block: 'nearest' }});
+    }}
     headerEl.textContent = 'Loading ' + file + '...';
     clear(viewEl);
     fetch('/api/source?path=' + encodeURIComponent(file), {{ headers }})
@@ -601,13 +625,14 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
         headerEl.textContent = targetLine ? (file + ':' + targetLine) : file;
         const lines = (data.content || '').split(/\r?\n/);
         let scrollEl = null;
+        const endLine = targetEndLine && targetEndLine >= targetLine ? targetEndLine : targetLine;
         lines.forEach((line, idx) => {{
           const lineNo = idx + 1;
           const row = document.createElement('div');
           row.className = 'line';
-          if (targetLine && lineNo === targetLine) {{
+          if (targetLine && lineNo >= targetLine && lineNo <= endLine) {{
             row.className = 'line hl';
-            scrollEl = row;
+            if (!scrollEl) scrollEl = row;
           }}
           const no = document.createElement('span');
           no.className = 'lno';
@@ -625,18 +650,21 @@ async fn handle_browse(State(state): State<AppState>) -> Response {
 
   const params = new URLSearchParams(window.location.search);
   const initialFile = params.get('file');
-  const initialLine = parseInt(params.get('line') || '0', 10) || 0;
+  const rawLine = params.get('line') || '0';
+  const lineParts = rawLine.split('-');
+  const initialLine = parseInt(lineParts[0] || '0', 10) || 0;
+  const initialEndLine = parseInt(lineParts[1] || '0', 10) || initialLine;
 
-  filterEl.addEventListener('input', renderList);
+  filterEl.addEventListener('input', () => renderList());
   fetch('/api/tree', {{ headers }})
     .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
     .then(data => {{
       allFiles = data.files || [];
-      renderList();
+      const match = initialFile ? allFiles.find(f => f === initialFile || f.endsWith(initialFile) || initialFile.endsWith(f)) : null;
+      renderList(match);
       if (initialFile) {{
-        const match = allFiles.find(f => f === initialFile || f.endsWith(initialFile) || initialFile.endsWith(f));
         const btn = match ? Array.from(listEl.querySelectorAll('button')).find(b => b.textContent === match) : null;
-        loadFile(match || initialFile, btn, initialLine);
+        loadFile(match || initialFile, btn, initialLine, initialEndLine);
       }} else if (!allFiles.length) {{
         headerEl.textContent = data.message || 'Source was not kept (re-run with --keep-cache to browse decompiled files).';
       }}

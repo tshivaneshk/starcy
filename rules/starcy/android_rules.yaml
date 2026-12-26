@@ -149,10 +149,10 @@ rules:
     severity: High
     confidence: High
     languages: [java, kotlin]
-    pattern: new IvParameterSpec("
-    regex: 'IvParameterSpec\(\s*"[^"]+"\.getBytes\([^)]*\)\s*\)'
+    pattern: IvParameterSpec(
+    regex: 'IvParameterSpec\(\s*(?:"[^"]+"\.(?:getBytes|toByteArray|encodeToByteArray)\([^)]*\)|new\s+byte\s*\[\s*\]\s*\{[^}]+\}|byteArrayOf\([^)]+\)|Base64(?:\.getDecoder\(\))?\.decode\(\s*"[^"]+"[^)]*\))\s*\)'
     negative_pattern: 'SecureRandom'
-    summary: An initialization vector is constructed from a hardcoded string literal.
+    summary: An initialization vector is constructed from a hardcoded string, byte array, or Base64 literal.
     impact: Reusing static IVs compromises semantic security and allows attackers to detect repeated plaintexts.
     masvs: MASVS-CRYPTO-2
     mastg: MASTG-TEST-0016
@@ -171,10 +171,10 @@ rules:
     severity: High
     confidence: High
     languages: [java, kotlin]
-    pattern: new SecretKeySpec("
-    regex: 'SecretKeySpec\(\s*"[^"]+"\.getBytes\([^)]*\)\s*,'
+    pattern: SecretKeySpec(
+    regex: 'SecretKeySpec\(\s*(?:"[^"]+"\.(?:getBytes|toByteArray|encodeToByteArray)\([^)]*\)|new\s+byte\s*\[\s*\]\s*\{[^}]+\}|byteArrayOf\([^)]+\)|Base64(?:\.getDecoder\(\))?\.decode\(\s*"[^"]+"[^)]*\))\s*,'
     negative_pattern: 'AndroidKeyStore'
-    summary: A symmetric encryption key is hardcoded directly as a string literal in source code.
+    summary: A symmetric encryption key is hardcoded directly as a string, byte array, or Base64 literal in source code.
     impact: Anyone who decompiles the APK can extract the key and decrypt protected data or forge messages.
     masvs: MASVS-CRYPTO-2
     mastg: MASTG-TEST-0013
@@ -531,3 +531,80 @@ rules:
       FirebaseRemoteConfig rc = FirebaseRemoteConfig.getInstance();
     after: |
       // Keep security-critical defaults fail-closed and avoid storing secrets in Remote Config.
+
+  - id: android-tapjacking-unfiltered-touches
+    title: Tapjacking protection explicitly disabled
+    category: Components
+    severity: Medium
+    confidence: High
+    languages: [java, kotlin]
+    pattern: setFilterTouchesWhenObscured(false)
+    regex: '(setFilterTouchesWhenObscured\s*\(\s*false\s*\)|filterTouchesWhenObscured\s*=\s*false)'
+    summary: A view or control explicitly disables touch filtering when obscured by another overlay window.
+    impact: Malicious overlay apps can trick users into tapping sensitive buttons (clickjacking / tapjacking).
+    masvs: MASVS-PLATFORM-3
+    mastg: MASTG-TEST-0035
+    cwe: CWE-1021
+    remediation_summary: Enable `setFilterTouchesWhenObscured(true)` on sensitive views and dialogs.
+    before: |
+      confirmButton.setFilterTouchesWhenObscured(false);
+    after: |
+      confirmButton.setFilterTouchesWhenObscured(true);
+
+  - id: android-webview-allow-file-access
+    title: WebView enables local file:// access
+    category: Components
+    severity: Medium
+    confidence: High
+    languages: [java, kotlin]
+    pattern: setAllowFileAccess(true)
+    regex: '(setAllowFileAccess\s*\(\s*true\s*\)|allowFileAccess\s*=\s*true)'
+    summary: WebView explicitly permits loading content via `file://` URLs.
+    impact: Combined with untrusted links or XSS, local file access may expose readable files inside the app sandbox.
+    masvs: MASVS-PLATFORM-2
+    mastg: MASTG-TEST-0033
+    cwe: CWE-200
+    remediation_summary: Set `setAllowFileAccess(false)` and serve bundled assets via `WebViewAssetLoader`.
+    before: |
+      webView.getSettings().setAllowFileAccess(true);
+    after: |
+      webView.getSettings().setAllowFileAccess(false);
+
+  - id: android-webview-mixed-content-always-allow
+    title: WebView permits mixed HTTP/HTTPS content
+    category: Network
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: MIXED_CONTENT_ALWAYS_ALLOW
+    regex: '(setMixedContentMode\s*\(\s*(?:WebSettings\.)?MIXED_CONTENT_ALWAYS_ALLOW\s*\)|setMixedContentMode\s*\(\s*0\s*\)|mixedContentMode\s*=\s*(?:WebSettings\.)?MIXED_CONTENT_ALWAYS_ALLOW)'
+    summary: WebView is configured to always allow loading insecure HTTP subresources inside HTTPS pages.
+    impact: Network attackers can inject malicious scripts or tamper with subresources loaded inside HTTPS WebViews.
+    masvs: MASVS-NETWORK-1
+    mastg: MASTG-TEST-0022
+    cwe: CWE-319
+    remediation_summary: Configure `WebSettings.MIXED_CONTENT_NEVER_ALLOW` on production WebViews.
+    before: |
+      webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+    after: |
+      webView.getSettings().setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+
+  - id: android-pending-intent-implicit-mutable
+    title: Implicit mutable PendingIntent created
+    category: Components
+    severity: High
+    confidence: High
+    languages: [java, kotlin]
+    pattern: PendingIntent.get
+    regex: 'PendingIntent\.(getActivity|getBroadcast|getService|getActivities)\([^;]*new\s+Intent\s*\(\s*"[^"]+"\s*\)[^;]*FLAG_MUTABLE'
+    summary: An implicit Intent (action-only without explicit component/package) is wrapped in a mutable PendingIntent.
+    impact: Malicious apps intercepting the implicit PendingIntent can hijack the target component or inject extras.
+    masvs: MASVS-PLATFORM-1
+    mastg: MASTG-TEST-0030
+    cwe: CWE-927
+    remediation_summary: Set an explicit component/package on the Intent and use `PendingIntent.FLAG_IMMUTABLE`.
+    before: |
+      PendingIntent pi = PendingIntent.getBroadcast(ctx, 0, new Intent("com.example.ACTION"), PendingIntent.FLAG_MUTABLE);
+    after: |
+      Intent explicit = new Intent("com.example.ACTION").setPackage(ctx.getPackageName());
+      PendingIntent pi = PendingIntent.getBroadcast(ctx, 0, explicit, PendingIntent.FLAG_IMMUTABLE);

@@ -12,7 +12,7 @@ use tracing::{debug, warn};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
-use starcy_model::{FileInventoryEntry, Hashes, InputFormat};
+use starcy_model::{FileInventoryEntry, Hashes, InputFormat, SplitArtifact};
 
 use crate::error::NativeError;
 
@@ -73,6 +73,12 @@ pub struct IntakeResult {
     pub extracted_dir: PathBuf,
     /// Deterministic sorted inventory of extracted files.
     pub inventory: Vec<FileInventoryEntry>,
+    /// Duplicate archive entry paths detected (potential ZIP parser differential tampering).
+    pub duplicate_entries: Vec<String>,
+    /// Split APK artifacts included in this scan (empty for single-file inputs).
+    pub splits: Vec<SplitArtifact>,
+    /// Canonical paths to split APKs holding code/resources (used by JADX).
+    pub split_paths: Vec<PathBuf>,
 }
 
 /// Detects the input format using file extension with magic-byte fallback.
@@ -293,6 +299,224 @@ fn check_compression_ratio(
     Ok(())
 }
 
+/// Runs Stage 0 intake over a set of split APKs (or a directory containing APKs),
+/// extracting `base.apk` plus every split APK's native libs, assets, DEX files, and
+/// split manifests so nothing in `split_config.<abi>.apk` or feature splits is missed.
+pub fn run_intake_multi(
+    inputs: &[PathBuf],
+    dest_dir: &Path,
+    limits: &IntakeLimits,
+) -> Result<IntakeResult, NativeError> {
+    if inputs.len() == 1 && inputs[0].is_file() {
+        return run_intake(&inputs[0], dest_dir, limits);
+    }
+
+    let mut apk_paths: Vec<PathBuf> = Vec::new();
+    for p in inputs {
+        if p.is_dir() {
+            for ent in WalkDir::new(p)
+                .max_depth(2)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                let fp = ent.path();
+                if fp.is_file()
+                    && fp
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+                {
+                    apk_paths.push(fp.to_path_buf());
+                }
+            }
+        } else if p.is_file() {
+            apk_paths.push(p.to_path_buf());
+        }
+    }
+    if apk_paths.is_empty() {
+        return Err(NativeError::UnsupportedFormat(
+            "no APK files found in multi-APK input set".to_string(),
+        ));
+    }
+    apk_paths.sort();
+    apk_paths.dedup();
+    if apk_paths.len() == 1 {
+        return run_intake(&apk_paths[0], dest_dir, limits);
+    }
+
+    fs::create_dir_all(dest_dir).map_err(|source| NativeError::Io {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+
+    // Order base APK first, then all remaining splits deterministically.
+    let base_idx = apk_paths
+        .iter()
+        .position(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let l = n.to_ascii_lowercase();
+                l == "base.apk" || l == "base-master.apk"
+            })
+        })
+        .unwrap_or(0);
+    let base_apk = apk_paths.remove(base_idx);
+    let mut ordered = Vec::with_capacity(apk_paths.len() + 1);
+    ordered.push(base_apk);
+    ordered.extend(apk_paths);
+
+    let mut splits: Vec<SplitArtifact> = Vec::with_capacity(ordered.len());
+    let mut split_paths: Vec<PathBuf> = Vec::with_capacity(ordered.len());
+    let mut combined_hasher = Sha256::new();
+    let mut total_size: u64 = 0;
+    let mut duplicate_entries: Vec<String> = Vec::new();
+    let mut base_hashes: Option<Hashes> = None;
+
+    for (idx, apk) in ordered.iter().enumerate() {
+        let name = apk
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("split.apk")
+            .to_string();
+        let h = compute_hashes(apk)?;
+        combined_hasher.update(name.as_bytes());
+        combined_hasher.update(b":");
+        combined_hasher.update(h.sha256.as_bytes());
+        combined_hasher.update(b"\n");
+        total_size = total_size.saturating_add(h.size_bytes);
+        splits.push(SplitArtifact {
+            name: name.clone(),
+            sha256: h.sha256.clone(),
+            size_bytes: h.size_bytes,
+        });
+        split_paths.push(apk.clone());
+
+        if idx == 0 {
+            let (_inv, dups) = extract_archive_with_duplicates(apk, dest_dir, limits)?;
+            duplicate_entries.extend(dups);
+            base_hashes = Some(h);
+        } else {
+            let stem = apk
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("split")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let split_stage = dest_dir.join("splits").join(&stem);
+            if let Ok((_sinv, sdups)) = extract_archive_with_duplicates(apk, &split_stage, limits) {
+                duplicate_entries.extend(sdups);
+                // Promote native libs, assets, and split DEX files into root dest_dir so
+                // checksec, dex_meta, lib_fingerprint, and secrets_native scan all splits.
+                promote_split_artifacts(&split_stage, dest_dir, &stem);
+            }
+        }
+    }
+
+    let bundle_sha256 = hex::encode(combined_hasher.finalize());
+    let hashes = if splits.len() == 1 {
+        base_hashes.unwrap_or(Hashes {
+            sha256: bundle_sha256,
+            sha1: String::new(),
+            md5: String::new(),
+            size_bytes: total_size,
+        })
+    } else {
+        Hashes {
+            sha256: bundle_sha256,
+            sha1: base_hashes
+                .as_ref()
+                .map(|h| h.sha1.clone())
+                .unwrap_or_default(),
+            md5: base_hashes
+                .as_ref()
+                .map(|h| h.md5.clone())
+                .unwrap_or_default(),
+            size_bytes: total_size,
+        }
+    };
+
+    let inventory = build_inventory_from_dir(dest_dir)?;
+    Ok(IntakeResult {
+        format: InputFormat::Apk,
+        hashes,
+        extracted_dir: dest_dir.to_path_buf(),
+        inventory,
+        duplicate_entries,
+        splits,
+        split_paths,
+    })
+}
+
+fn promote_split_artifacts(split_stage: &Path, dest_dir: &Path, stem: &str) {
+    // 1. Copy native libs (`lib/**`) into `dest_dir/lib/**` (if not already present).
+    let lib_src = split_stage.join("lib");
+    if lib_src.is_dir() {
+        for ent in WalkDir::new(&lib_src)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !ent.file_type().is_file() {
+                continue;
+            }
+            if let Ok(rel) = ent.path().strip_prefix(split_stage) {
+                let dst = dest_dir.join(rel);
+                if !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(ent.path(), &dst);
+                }
+            }
+        }
+    }
+    // 2. Copy split `classes*.dex` into `dest_dir/split_<stem>_classes*.dex`.
+    if let Ok(entries) = fs::read_dir(split_stage) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    if fname.starts_with("classes") && fname.ends_with(".dex") {
+                        let dst = dest_dir.join(format!("split_{stem}_{fname}"));
+                        if !dst.exists() {
+                            let _ = fs::copy(&p, &dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3. Copy non-colliding `assets/**` files.
+    let assets_src = split_stage.join("assets");
+    if assets_src.is_dir() {
+        for ent in WalkDir::new(&assets_src)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if !ent.file_type().is_file() {
+                continue;
+            }
+            if let Ok(rel) = ent.path().strip_prefix(split_stage) {
+                let dst = dest_dir.join(rel);
+                if !dst.exists() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(ent.path(), &dst);
+                }
+            }
+        }
+    }
+}
+
 /// Runs full Stage 0 intake: detects format, computes streaming hashes, safely extracts
 /// archive contents (or copies direct `.dex`), and returns a sorted file inventory.
 pub fn run_intake(
@@ -300,6 +524,9 @@ pub fn run_intake(
     dest_dir: &Path,
     limits: &IntakeLimits,
 ) -> Result<IntakeResult, NativeError> {
+    if input_path.is_dir() {
+        return run_intake_multi(&[input_path.to_path_buf()], dest_dir, limits);
+    }
     let format = detect_input_format(input_path);
     let hashes = compute_hashes(input_path)?;
 
@@ -308,13 +535,92 @@ pub fn run_intake(
         source,
     })?;
 
-    let inventory = match format {
-        InputFormat::Dex => copy_dex_input(input_path, dest_dir, limits, &hashes)?,
-        InputFormat::Apk
-        | InputFormat::Aab
-        | InputFormat::Xapk
-        | InputFormat::Apks
-        | InputFormat::Jar => extract_archive(input_path, dest_dir, limits)?,
+    let mut splits: Vec<SplitArtifact> = Vec::new();
+    let mut split_paths: Vec<PathBuf> = Vec::new();
+
+    let (inventory, duplicate_entries) = match format {
+        InputFormat::Dex => (
+            copy_dex_input(input_path, dest_dir, limits, &hashes)?,
+            Vec::new(),
+        ),
+        InputFormat::Apk | InputFormat::Aab | InputFormat::Jar => {
+            if let Some(name) = input_path.file_name().and_then(|n| n.to_str()) {
+                splits.push(SplitArtifact {
+                    name: name.to_string(),
+                    sha256: hashes.sha256.clone(),
+                    size_bytes: hashes.size_bytes,
+                });
+                split_paths.push(input_path.to_path_buf());
+            }
+            extract_archive_with_duplicates(input_path, dest_dir, limits)?
+        }
+        InputFormat::Xapk | InputFormat::Apks => {
+            let (mut inv, mut dups) =
+                extract_archive_with_duplicates(input_path, dest_dir, limits)?;
+            let inner_apks = find_inner_apks(dest_dir);
+            if !inner_apks.is_empty() {
+                if let Some(base_apk) = pick_base_inner_apk(&inner_apks) {
+                    if !dest_dir.join("AndroidManifest.xml").is_file() {
+                        if let Ok((_inner_inv, inner_dups)) =
+                            extract_archive_with_duplicates(&base_apk, dest_dir, limits)
+                        {
+                            dups.extend(inner_dups);
+                        }
+                    }
+                    if let Ok(bh) = compute_hashes(&base_apk) {
+                        splits.push(SplitArtifact {
+                            name: base_apk
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("base.apk")
+                                .to_string(),
+                            sha256: bh.sha256,
+                            size_bytes: bh.size_bytes,
+                        });
+                    }
+                    split_paths.push(base_apk.clone());
+                    for apk in inner_apks {
+                        if apk == base_apk {
+                            continue;
+                        }
+                        let stem = apk
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("split")
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect::<String>();
+                        if let Ok(sh) = compute_hashes(&apk) {
+                            splits.push(SplitArtifact {
+                                name: apk
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("split.apk")
+                                    .to_string(),
+                                sha256: sh.sha256,
+                                size_bytes: sh.size_bytes,
+                            });
+                        }
+                        split_paths.push(apk.clone());
+                        let split_stage = dest_dir.join("splits").join(&stem);
+                        if let Ok((_sinv, sdups)) =
+                            extract_archive_with_duplicates(&apk, &split_stage, limits)
+                        {
+                            dups.extend(sdups);
+                            promote_split_artifacts(&split_stage, dest_dir, &stem);
+                        }
+                    }
+                    inv = build_inventory_from_dir(dest_dir)?;
+                }
+            }
+            (inv, dups)
+        }
         InputFormat::Unknown => {
             return Err(NativeError::UnsupportedFormat(
                 input_path.display().to_string(),
@@ -327,7 +633,54 @@ pub fn run_intake(
         hashes,
         extracted_dir: dest_dir.to_path_buf(),
         inventory,
+        duplicate_entries,
+        splits,
+        split_paths,
     })
+}
+
+fn find_inner_apks(dest_dir: &Path) -> Vec<PathBuf> {
+    let mut apks = Vec::new();
+    for entry in WalkDir::new(dest_dir)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+        {
+            apks.push(p.to_path_buf());
+        }
+    }
+    apks.sort();
+    apks
+}
+
+fn pick_base_inner_apk(apks: &[PathBuf]) -> Option<PathBuf> {
+    if apks.is_empty() {
+        return None;
+    }
+    if let Some(p) = apks.iter().find(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l == "base.apk" || l == "base-master.apk"
+        })
+    }) {
+        return Some(p.clone());
+    }
+    if let Some(p) = apks.iter().find(|p| {
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            !n.to_ascii_lowercase().starts_with("config.")
+                && !n.to_ascii_lowercase().starts_with("split_")
+        })
+    }) {
+        return Some(p.clone());
+    }
+    apks.first().cloned()
 }
 
 /// Handles a standalone `.dex` input by streaming it into `dest_dir`.
@@ -385,6 +738,7 @@ fn copy_dex_input(
         compressed_size_bytes: copied,
         is_dir: false,
         sha256: Some(hashes.sha256.clone()),
+        split: None,
     }])
 }
 
@@ -400,6 +754,16 @@ pub fn extract_archive(
     dest_dir: &Path,
     limits: &IntakeLimits,
 ) -> Result<Vec<FileInventoryEntry>, NativeError> {
+    let (inventory, _dups) = extract_archive_with_duplicates(archive_path, dest_dir, limits)?;
+    Ok(inventory)
+}
+
+/// Hardened streaming extractor that records duplicate ZIP entries instead of aborting.
+pub fn extract_archive_with_duplicates(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limits: &IntakeLimits,
+) -> Result<(Vec<FileInventoryEntry>, Vec<String>), NativeError> {
     fs::create_dir_all(dest_dir).map_err(|source| NativeError::Io {
         path: dest_dir.to_path_buf(),
         source,
@@ -424,6 +788,7 @@ pub fn extract_archive(
 
     let mut inventory = Vec::with_capacity(archive.len().min(4096));
     let mut seen_files = HashSet::new();
+    let mut duplicate_entries = Vec::new();
     let mut total_written = 0u64;
     let mut buf = vec![0u8; STREAM_BUFFER_SIZE];
 
@@ -463,14 +828,30 @@ pub fn extract_archive(
                 compressed_size_bytes: 0,
                 is_dir: true,
                 sha256: None,
+                split: None,
             });
             continue;
         }
 
-        let safe_rel = sanitize_zip_entry_path(&raw_name)?;
+        let normalized_raw = if raw_name.starts_with("META-INF/")
+            && raw_name.ends_with(".kotlin_module")
+            && raw_name.contains(':')
+        {
+            // Kotlin/Gradle multiplatform module metadata legitimately uses `:` in
+            // filenames (e.g. `META-INF/core.network:model.kotlin_module`), which is
+            // illegal on Windows NTFS. Sanitize `:` -> `_` safely before extraction.
+            raw_name.replace(':', "_")
+        } else {
+            raw_name.clone()
+        };
+        let safe_rel = sanitize_zip_entry_path(&normalized_raw)?;
         let rel_str = normalized_rel_string(&safe_rel);
         if !seen_files.insert(rel_str.clone()) {
-            return Err(NativeError::DuplicateEntry(rel_str));
+            warn!(entry = %rel_str, "duplicate ZIP entry detected (keeping first entry)");
+            if !duplicate_entries.contains(&rel_str) {
+                duplicate_entries.push(rel_str);
+            }
+            continue;
         }
 
         let declared_size = entry.size();
@@ -556,11 +937,13 @@ pub fn extract_archive(
             compressed_size_bytes: compressed_size,
             is_dir: false,
             sha256: Some(hex::encode(hasher.finalize())),
+            split: None,
         });
     }
 
     inventory.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.is_dir.cmp(&b.is_dir)));
-    Ok(inventory)
+    duplicate_entries.sort();
+    Ok((inventory, duplicate_entries))
 }
 
 /// Builds a deterministic sorted file inventory from an already-extracted directory.
@@ -587,6 +970,7 @@ pub fn build_inventory_from_dir(root: &Path) -> Result<Vec<FileInventoryEntry>, 
             compressed_size_bytes: 0,
             is_dir: meta.is_dir(),
             sha256: None,
+            split: None,
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.is_dir.cmp(&b.is_dir)));

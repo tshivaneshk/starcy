@@ -22,6 +22,10 @@ pub const EPSS_TTL_SECS: i64 = 24 * 60 * 60;
 /// Default TTL for OSV/NVD/GHSA component query responses (12 hours).
 pub const ADVISORY_TTL_SECS: i64 = 12 * 60 * 60;
 
+/// Schema version for the local SQLite intel cache (`PRAGMA user_version`).
+/// Bump whenever table columns change so stale caches auto-rebuild cleanly.
+pub const INTEL_SCHEMA_VERSION: i32 = 2;
+
 /// Canonical CISA Known Exploited Vulnerabilities (KEV) entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KevEntry {
@@ -100,6 +104,9 @@ impl IntelCache {
             }
         }
         let conn = Connection::open(&path_buf)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         Self::init_schema(&conn)?;
         Ok(Self {
             path: path_buf,
@@ -136,6 +143,43 @@ impl IntelCache {
     }
 
     fn init_schema(conn: &Connection) -> Result<(), IntelError> {
+        let current_version: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let epss_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'epss_scores'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+
+        let epss_has_score = if epss_exists {
+            let mut stmt = conn.prepare("PRAGMA table_info(epss_scores)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            cols.iter().any(|c| c == "score")
+                && cols.iter().any(|c| c == "percentile")
+                && cols.iter().any(|c| c == "date")
+                && cols.iter().any(|c| c == "fetched_at")
+        } else {
+            true
+        };
+
+        if current_version != INTEL_SCHEMA_VERSION || !epss_has_score {
+            conn.execute_batch(
+                "
+                DROP TABLE IF EXISTS kev_entries;
+                DROP TABLE IF EXISTS epss_scores;
+                DROP TABLE IF EXISTS component_queries;
+                DROP TABLE IF EXISTS feed_meta;
+                ",
+            )?;
+        }
+
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS kev_entries (
@@ -174,6 +218,7 @@ impl IntelCache {
             );
             ",
         )?;
+        conn.pragma_update(None, "user_version", INTEL_SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -509,4 +554,75 @@ fn parse_ts(value: &str) -> Result<DateTime<Utc>, IntelError> {
 fn is_within_ttl(fetched_at: DateTime<Utc>, now: DateTime<Utc>, ttl_secs: i64) -> bool {
     let age = now.signed_duration_since(fetched_at);
     age < Duration::seconds(ttl_secs)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn migrates_legacy_epss_schema_and_survives_concurrent_access() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("intel.db");
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE epss_scores (
+                    cve_id TEXT PRIMARY KEY,
+                    epss REAL NOT NULL,
+                    fetched_at TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy epss table");
+        }
+
+        let cache = IntelCache::open(&db_path).expect("open migrated cache");
+        let now = Utc::now();
+        cache
+            .store_epss_scores(
+                &[EpssScore {
+                    cve_id: "CVE-2024-0001".to_string(),
+                    score: 0.42,
+                    percentile: Some(0.91),
+                    date: "2026-12-26".to_string(),
+                }],
+                now,
+            )
+            .expect("store epss after migration");
+        let fetched = cache
+            .get_epss_score("CVE-2024-0001", now, false)
+            .expect("read epss after migration");
+        assert!(fetched.is_some());
+
+        let path = Arc::new(db_path);
+        let handles: Vec<_> = (0..3)
+            .map(|i| {
+                let p = Arc::clone(&path);
+                std::thread::spawn(move || {
+                    let c = IntelCache::open(p.as_path()).expect("open thread cache");
+                    let cve = format!("CVE-2025-000{i}");
+                    c.store_epss_scores(
+                        &[EpssScore {
+                            cve_id: cve.clone(),
+                            score: 0.1 * (i as f32 + 1.0),
+                            percentile: None,
+                            date: "2026-12-26".to_string(),
+                        }],
+                        Utc::now(),
+                    )
+                    .expect("concurrent write");
+                    assert!(c
+                        .get_epss_score(&cve, Utc::now(), false)
+                        .expect("concurrent read")
+                        .is_some());
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+    }
 }

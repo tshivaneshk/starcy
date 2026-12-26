@@ -31,6 +31,8 @@ fn sample_report() -> Result<Report, &'static str> {
             md5: "0123456789abcdef0123456789abcdef".to_string(),
             size_bytes: 1_234_567,
         },
+        splits: Vec::new(),
+        stage_timings_ms: std::collections::BTreeMap::new(),
         metadata: AppMetadata {
             package_name: "com.example.bank".to_string(),
             app_name: Some("Example Bank".to_string()),

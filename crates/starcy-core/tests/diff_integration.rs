@@ -73,6 +73,8 @@ fn sample_report(
             md5: "0".repeat(32),
             size_bytes: 1024,
         },
+        splits: Vec::new(),
+        stage_timings_ms: std::collections::BTreeMap::new(),
         metadata: AppMetadata {
             package_name: "com.example.diffapp".to_string(),
             app_name: Some("DiffApp".to_string()),

@@ -2,6 +2,7 @@
 //! Stage 3a ELF `checksec`, in-process YARA-X scanning, native YAML rule
 //! engine, library fingerprinting, and DEX metadata inspection.
 
+pub mod apksig;
 pub mod checksec;
 pub mod dex_meta;
 pub mod error;
@@ -12,6 +13,8 @@ pub mod manifest;
 pub mod nsc;
 pub mod rules_engine;
 pub mod yara_scan;
+
+pub use apksig::inspect_apk_signing_native;
 
 pub use checksec::{
     analyze_elf_bytes, analyze_elf_file, build_framework_aware_native_findings,
@@ -29,22 +32,24 @@ pub use framework::{
     HERMES_BYTECODE_MAGIC,
 };
 pub use intake::{
-    build_inventory_from_dir, compute_hashes, detect_input_format, extract_archive, run_intake,
-    sanitize_zip_entry_path, IntakeLimits, IntakeResult, DEFAULT_MAX_COMPRESSION_RATIO,
-    DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_FILE_COUNT, DEFAULT_MAX_TOTAL_BYTES, STREAM_BUFFER_SIZE,
+    build_inventory_from_dir, compute_hashes, detect_input_format, extract_archive,
+    extract_archive_with_duplicates, run_intake, run_intake_multi, sanitize_zip_entry_path,
+    IntakeLimits, IntakeResult, DEFAULT_MAX_COMPRESSION_RATIO, DEFAULT_MAX_ENTRY_BYTES,
+    DEFAULT_MAX_FILE_COUNT, DEFAULT_MAX_TOTAL_BYTES, STREAM_BUFFER_SIZE,
 };
 pub use lib_fingerprint::{
     detect_outdated_or_prerelease_components, fingerprint_apk_zip, fingerprint_dir,
     fingerprint_metadata_entry, fingerprint_package_prefixes, is_valid_version, merge_components,
 };
 pub use manifest::{
-    is_axml, parse_manifest_bytes, parse_manifest_file, scan_fileprovider_paths, ParsedManifest,
+    decode_android_xml_bytes, is_axml, parse_manifest_bytes, parse_manifest_file,
+    read_android_xml_file, scan_fileprovider_paths, ParsedManifest,
 };
-pub use nsc::{parse_network_security_config_xml, parse_nsc_from_dir};
+pub use nsc::{parse_network_security_config_xml, parse_nsc_from_dir, parse_nsc_from_dirs};
 pub use rules_engine::{
-    detect_language_from_path, scan_dir_with_native_rules, test_rules_fixtures, FixtureReport,
-    FixtureResult, RuleSummary, RulesEngine, StarcyRule, DEFAULT_MAX_RULE_FILE_BYTES,
-    STARCY_RULES_TOOL_NAME,
+    detect_language_from_path, mask_snippet_secrets, scan_dir_with_native_rules,
+    test_rules_fixtures, FixtureReport, FixtureResult, RuleSummary, RulesEngine, StarcyRule,
+    DEFAULT_MAX_RULE_FILE_BYTES, STARCY_RULES_TOOL_NAME,
 };
 pub use yara_scan::{
     scan_dir_with_rules, YaraMatch, YaraScanner, DEFAULT_MAX_SCAN_FILE_BYTES, YARA_TOOL_NAME,

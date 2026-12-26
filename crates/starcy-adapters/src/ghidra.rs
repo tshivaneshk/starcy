@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 
 use crate::adapter::{AdapterError, ToolAdapter};
 use crate::flowdroid::DEEP_SEMAPHORE_WEIGHT;
-use crate::runner::{run_command, DiskCache, RunRequest};
+use crate::runner::{DiskCache, RunRequest};
 
 /// Function record emitted by the Ghidra headless analysis script.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,9 +429,15 @@ impl ToolAdapter for GhidraAdapter {
             "-deleteProject".into(),
         ];
         if let Some(script) = &self.script_path {
-            args.push("-postScript".into());
-            args.push(script.clone().into_os_string());
-            args.push(report_json.clone().into_os_string());
+            if let Some(script_dir) = script.parent() {
+                args.push("-scriptPath".into());
+                args.push(script_dir.as_os_str().to_os_string());
+            }
+            if let Some(script_name) = script.file_name() {
+                args.push("-postScript".into());
+                args.push(script_name.to_os_string());
+                args.push(report_json.clone().into_os_string());
+            }
         }
 
         let req = RunRequest {
@@ -442,12 +448,16 @@ impl ToolAdapter for GhidraAdapter {
             timeout: self.timeout,
             tool_version: "unknown".into(),
             input_sha256: ctx.hashes.sha256.clone(),
-            permits: DEEP_SEMAPHORE_WEIGHT,
+            permits: DEEP_SEMAPHORE_WEIGHT.min(self.semaphore.available_permits().max(1) as u32),
         };
-        let mut raw = run_command(&req, Some(&self.semaphore), self.cache.as_ref()).await?;
-        if report_json.is_file() {
-            raw.output_files.push(report_json);
-        }
+        let raw = crate::runner::run_command_capturing_file(
+            &req,
+            Some(&self.semaphore),
+            self.cache.as_ref(),
+            Some(&report_json),
+            false,
+        )
+        .await?;
         Ok(raw)
     }
 

@@ -217,7 +217,7 @@ async fn nvd_and_ghsa_clients_and_headers() {
     assert_eq!(nvd[0].source, "nvd");
 
     let ghsa = clients
-        .query_ghsa_package("maven", "com.example:lib")
+        .query_ghsa_package("maven", "com.example:lib", Some("4.1.0"))
         .await
         .expect("ghsa query");
     assert_eq!(saw_gh_auth.load(Ordering::SeqCst), 1);

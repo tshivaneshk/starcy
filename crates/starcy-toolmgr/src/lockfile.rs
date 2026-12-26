@@ -36,6 +36,15 @@ pub struct ToolSpec {
     pub url: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Optional SHA-256 digest of the upstream release archive (for `setup.ps1` / download checks).
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
+    /// Optional companion JAR path relative to the discovered executable (e.g. `apktool.jar` for `apktool.bat`).
+    #[serde(default)]
+    pub jar_rel_path: Option<String>,
+    /// Optional list of additional verified SHA-256 digests (e.g. multi-version SDK build-tools).
+    #[serde(default)]
+    pub allowed_sha256s: Vec<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -56,9 +65,13 @@ impl ToolSpec {
         self.display_name.as_deref().unwrap_or(id)
     }
 
-    /// Returns `true` only when `pinned = true` and both `url` and `sha256` are present.
+    /// Returns `true` only when `pinned = true` and both `url` and at least one SHA-256 digest are present.
     pub fn is_pinned_download(&self) -> bool {
-        self.pinned && self.url.is_some() && self.sha256.is_some()
+        self.pinned
+            && self.url.is_some()
+            && (self.sha256.is_some()
+                || self.archive_sha256.is_some()
+                || !self.allowed_sha256s.is_empty())
     }
 }
 
@@ -121,13 +134,30 @@ impl ToolsLockfile {
                     ))
                 })?;
             }
+            if let Some(sha) = &spec.archive_sha256 {
+                normalize_sha256(sha).map_err(|_| {
+                    ToolError::LockfileInvalid(format!(
+                        "tool '{id}' has invalid archive_sha256 digest format"
+                    ))
+                })?;
+            }
+            for sha in &spec.allowed_sha256s {
+                normalize_sha256(sha).map_err(|_| {
+                    ToolError::LockfileInvalid(format!(
+                        "tool '{id}' has invalid allowed_sha256s digest format"
+                    ))
+                })?;
+            }
             if spec.pinned {
                 if spec.url.as_deref().unwrap_or("").trim().is_empty() {
                     return Err(ToolError::LockfileInvalid(format!(
                         "tool '{id}' is marked pinned=true but is missing url"
                     )));
                 }
-                if spec.sha256.is_none() {
+                if spec.sha256.is_none()
+                    && spec.archive_sha256.is_none()
+                    && spec.allowed_sha256s.is_empty()
+                {
                     return Err(ToolError::LockfileInvalid(format!(
                         "tool '{id}' is marked pinned=true but is missing sha256"
                     )));

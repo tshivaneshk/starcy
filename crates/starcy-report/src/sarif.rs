@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
-use starcy_model::{Evidence, Finding, Report, Severity};
+use starcy_model::{Evidence, Finding, Report, Severity, StageStatus};
 
 use crate::error::ReportError;
 use crate::json_out::{compare_findings, sort_json_keys};
@@ -29,6 +29,10 @@ pub fn render_sarif(report: &Report) -> Result<String, ReportError> {
     }
 
     let rules: Vec<Value> = rules_map.into_values().collect();
+    let execution_successful = !report
+        .stage_health
+        .iter()
+        .any(|h| h.status == StageStatus::Failed);
 
     let mut run = json!({
         "tool": {
@@ -41,7 +45,7 @@ pub fn render_sarif(report: &Report) -> Result<String, ReportError> {
         },
         "invocations": [
             {
-                "executionSuccessful": true,
+                "executionSuccessful": execution_successful,
                 "endTimeUtc": report.scan_finished_at.to_rfc3339(),
             }
         ],
@@ -92,6 +96,20 @@ fn normalize_uri(path: &str) -> String {
     crate::json_out::sanitize_relative_path(path)
 }
 
+fn security_severity_score(finding: &Finding) -> String {
+    let score = finding
+        .standards
+        .cvss_score
+        .unwrap_or(match finding.severity {
+            Severity::Critical => 9.5,
+            Severity::High => 7.5,
+            Severity::Medium => 5.0,
+            Severity::Low => 2.5,
+            Severity::Info => 0.5,
+        });
+    format!("{:.1}", score.clamp(0.0, 10.0))
+}
+
 fn build_rule(finding: &Finding, rule_id: &str) -> Value {
     let mut tags = finding.tags.clone();
     tags.sort();
@@ -105,6 +123,7 @@ fn build_rule(finding: &Finding, rule_id: &str) -> Value {
     let mut cwe = finding.standards.cwe.clone();
     cwe.sort();
     cwe.dedup();
+    let sec_sev = security_severity_score(finding);
 
     let mut rule = json!({
         "id": rule_id,
@@ -124,6 +143,7 @@ fn build_rule(finding: &Finding, rule_id: &str) -> Value {
         },
         "properties": {
             "category": finding.category,
+            "security-severity": sec_sev,
             "tags": tags,
             "masvs": masvs,
             "mastg": mastg,
@@ -204,6 +224,7 @@ fn build_result(finding: &Finding, rule_id: &str) -> Value {
             "findingId": finding.id,
             "category": finding.category,
             "severity": finding.severity,
+            "security-severity": security_severity_score(finding),
             "confidence": finding.confidence,
             "reachability": finding.reachability,
             "cwe": cwe,
@@ -239,6 +260,17 @@ fn build_location(ev: &Evidence) -> Value {
         }
         if let Some(p_obj) = physical.as_object_mut() {
             p_obj.insert("region".to_string(), region);
+        }
+    } else if !ev.snippet.is_empty() {
+        // Preserve snippet even when a finding has no line_range.
+        if let Some(p_obj) = physical.as_object_mut() {
+            p_obj.insert(
+                "region".to_string(),
+                json!({
+                    "startLine": 1,
+                    "snippet": { "text": ev.snippet },
+                }),
+            );
         }
     }
 

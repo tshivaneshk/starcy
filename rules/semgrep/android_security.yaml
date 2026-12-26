@@ -150,12 +150,12 @@ rules:
         byte[] ivBytes = new byte[12];
         new SecureRandom().nextBytes(ivBytes);
         GCMParameterSpec spec = new GCMParameterSpec(128, ivBytes);
-    pattern-regex: 'new\s+IvParameterSpec\(\s*"[^"]+"\.getBytes\([^)]*\)\s*\)'
+    pattern-regex: 'IvParameterSpec\(\s*(?:"[^"]+"\.(?:getBytes|toByteArray|encodeToByteArray)\([^)]*\)|new\s+byte\s*\[\s*\]\s*\{[^}]+\}|byteArrayOf\([^)]+\)|Base64(?:\.getDecoder\(\))?\.decode\(\s*"[^"]+"[^)]*\))\s*\)'
 
   - id: android-crypto-hardcoded-key
     languages: [java, kotlin]
     severity: ERROR
-    message: SecretKeySpec is constructed from a hardcoded string literal key.
+    message: SecretKeySpec is constructed from a hardcoded string, byte array, or Base64 literal key.
     metadata:
       category: Secrets
       severity: High
@@ -168,7 +168,7 @@ rules:
       after: |
         KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         kg.init(new KeyGenParameterSpec.Builder("app_key", KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT).build());
-    pattern-regex: 'new\s+SecretKeySpec\(\s*"[^"]+"\.getBytes\([^)]*\)\s*,'
+    pattern-regex: 'SecretKeySpec\(\s*(?:"[^"]+"\.(?:getBytes|toByteArray|encodeToByteArray)\([^)]*\)|new\s+byte\s*\[\s*\]\s*\{[^}]+\}|byteArrayOf\([^)]+\)|Base64(?:\.getDecoder\(\))?\.decode\(\s*"[^"]+"[^)]*\))\s*,'
 
   - id: android-insecure-random
     languages: [java, kotlin]

@@ -19,6 +19,17 @@ pub struct Hashes {
     pub size_bytes: u64,
 }
 
+/// Metadata for a single APK split artifact inside a multi-APK bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SplitArtifact {
+    /// Filename of the split APK (e.g. `base.apk`, `split_config.arm64_v8a.apk`).
+    pub name: String,
+    /// Lowercase hex SHA-256 digest of the split APK.
+    pub sha256: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+}
+
 /// Entry in the extracted archive file inventory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInventoryEntry {
@@ -35,6 +46,9 @@ pub struct FileInventoryEntry {
     /// Optional lowercase hex SHA-256 of the file contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Source split APK filename when extracted from a multi-APK bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
 }
 
 /// Shared immutable/accumulated context passed to adapters across stages.
@@ -63,6 +77,12 @@ pub struct AppContext {
     /// Extracted application metadata from Stage 1.
     #[serde(default)]
     pub metadata: AppMetadata,
+    /// Split APK artifacts belonging to this scan (empty for single-file inputs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SplitArtifact>,
+    /// Full local paths to split APKs holding code/resources (used by JADX multi-APK input).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_paths: Vec<PathBuf>,
 }
 
 /// Working directory handle handed to a `ToolAdapter::run` invocation.

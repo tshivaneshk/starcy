@@ -180,6 +180,18 @@ pub async fn run_command(
     semaphore: Option<&Semaphore>,
     cache: Option<&DiskCache>,
 ) -> Result<RawOutput, AdapterError> {
+    run_command_capturing_file(req, semaphore, cache, None, false).await
+}
+
+/// Runs an external tool and optionally captures `output_file` into `RawOutput.stdout`
+/// **before** writing to `DiskCache`, optionally deleting the file immediately afterwards.
+pub async fn run_command_capturing_file(
+    req: &RunRequest,
+    semaphore: Option<&Semaphore>,
+    cache: Option<&DiskCache>,
+    output_file: Option<&Path>,
+    delete_after_read: bool,
+) -> Result<RawOutput, AdapterError> {
     let cache_key = req.cache_key();
     if let Some(c) = cache {
         match c.get(&cache_key) {
@@ -301,7 +313,7 @@ pub async fn run_command(
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let raw = RawOutput {
+    let mut raw = RawOutput {
         tool_id: req.tool_id.clone(),
         exit_code: status.code(),
         stdout,
@@ -310,6 +322,21 @@ pub async fn run_command(
         duration_ms,
         cache_hit: false,
     };
+
+    if let Some(report_path) = output_file {
+        if report_path.is_file() {
+            if let Ok(content) = std::fs::read_to_string(report_path) {
+                raw.stdout = content;
+            }
+            if delete_after_read {
+                let _ = std::fs::remove_file(report_path);
+            } else {
+                raw.output_files.push(report_path.to_path_buf());
+            }
+        } else if delete_after_read {
+            let _ = std::fs::remove_file(report_path);
+        }
+    }
 
     if status.success() {
         if let Some(c) = cache {

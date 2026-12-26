@@ -35,6 +35,34 @@ fn load_sdk_prefixes() -> &'static [SdkPrefixRule] {
     })
 }
 
+/// Returns directory exclude globs for bundled third-party SDKs so fast-profile SAST
+/// scans (`semgrep`) focus on first-party code while inventory stages still see every SDK.
+pub fn known_sdk_exclude_globs(app_package: Option<&str>) -> Vec<String> {
+    let app_pkg_lc = app_package
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('.', "/").to_ascii_lowercase());
+    let mut globs = vec![
+        "androidx/*".to_string(),
+        "android/support/*".to_string(),
+        "kotlin/*".to_string(),
+        "kotlinx/*".to_string(),
+        "com/google/android/gms/*".to_string(),
+        "com/google/firebase/*".to_string(),
+        "com/google/protobuf/*".to_string(),
+        "okhttp3/*".to_string(),
+        "okio/*".to_string(),
+        "retrofit2/*".to_string(),
+    ];
+    if !app_pkg_lc
+        .as_deref()
+        .is_some_and(|p| p.starts_with("org/chromium"))
+    {
+        globs.push("org/chromium/*".to_string());
+    }
+    globs
+}
+
 /// Resolves finding origins deterministically from app metadata, native lib roles,
 /// SBOM versions, and `rules/sdk_prefixes.toml`.
 #[derive(Debug, Clone)]

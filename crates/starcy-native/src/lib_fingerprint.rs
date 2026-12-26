@@ -91,6 +91,10 @@ const PACKAGE_PREFIX_MAP: &[(&str, &str, &str)] = &[
         "org.jetbrains.kotlinx",
         "kotlinx-serialization-core",
     ),
+    ("kotlin/", "org.jetbrains.kotlin", "kotlin-stdlib"),
+    ("org/chromium/", "org.chromium", "chromium"),
+    ("com/facebook/react/", "com.facebook.react", "react-android"),
+    ("io/flutter/", "io.flutter", "flutter_embedding"),
     ("org/json/", "org.json", "json"),
     (
         "net/sqlcipher/",

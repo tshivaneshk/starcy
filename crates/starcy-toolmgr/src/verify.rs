@@ -69,12 +69,53 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), ToolError> {
 }
 
 /// Verifies a tool path against its `ToolSpec` prior to execution.
+///
+/// Resolves symlinks (e.g. WinGet shims) before hashing. When `spec.jar_rel_path`
+/// is set and the discovered executable is a wrapper script (`.bat`/`.cmd`/`.sh`),
+/// verifies the companion JAR instead.
 pub fn verify_before_exec(path: &Path, spec: &ToolSpec) -> Result<VerificationStatus, ToolError> {
-    match spec.sha256.as_deref() {
-        Some(expected) => {
-            verify_sha256(path, expected)?;
-            Ok(VerificationStatus::Verified)
-        }
-        None => Ok(VerificationStatus::Unpinned),
+    let mut allowed: Vec<String> = Vec::new();
+    if let Some(primary) = spec.sha256.as_deref() {
+        allowed.push(normalize_sha256(primary)?);
     }
+    for extra in &spec.allowed_sha256s {
+        allowed.push(normalize_sha256(extra)?);
+    }
+    if allowed.is_empty() {
+        return Ok(VerificationStatus::Unpinned);
+    }
+
+    let target = resolve_verification_target(path, spec);
+    let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    let actual = sha256_file(&canon)?;
+    if allowed.iter().any(|exp| exp == &actual) {
+        Ok(VerificationStatus::Verified)
+    } else {
+        let expected = allowed.first().cloned().unwrap_or_default();
+        Err(ToolError::ChecksumMismatch {
+            path: canon,
+            expected,
+            actual,
+        })
+    }
+}
+
+fn resolve_verification_target(path: &Path, spec: &ToolSpec) -> std::path::PathBuf {
+    if let Some(rel) = spec.jar_rel_path.as_deref() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_wrapper = matches!(ext.as_str(), "bat" | "cmd" | "sh" | "");
+        if is_wrapper {
+            if let Some(parent) = path.parent() {
+                let candidate = parent.join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }

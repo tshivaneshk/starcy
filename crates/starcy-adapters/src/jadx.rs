@@ -192,6 +192,8 @@ pub struct JadxAdapter {
     tool_version: String,
     timeout: Duration,
     threads: Option<usize>,
+    fast_mode: bool,
+    jvm_xmx_mb: Option<u32>,
     cache: Option<DiskCache>,
     semaphore: Option<Arc<Semaphore>>,
 }
@@ -204,9 +206,23 @@ impl JadxAdapter {
             tool_version: "unknown".into(),
             timeout: Duration::from_secs(600),
             threads: None,
+            fast_mode: false,
+            jvm_xmx_mb: None,
             cache: None,
             semaphore: None,
         }
+    }
+
+    /// Enables fast-profile flags (`--no-res --no-imports`, omitting `--deobf`).
+    pub fn with_fast_mode(mut self, fast: bool) -> Self {
+        self.fast_mode = fast;
+        self
+    }
+
+    /// Caps the JVM max heap size via `JAVA_OPTS=-Xmx<mb>m` for multi-worker scans.
+    pub fn with_jvm_xmx_mb(mut self, mb: Option<u32>) -> Self {
+        self.jvm_xmx_mb = mb;
+        self
     }
 
     /// Configures tool version for cache keying.
@@ -279,13 +295,25 @@ impl ToolAdapter for JadxAdapter {
             OsString::from("-d"),
             jadx_dir.as_os_str().to_os_string(),
             OsString::from("--show-bad-code"),
-            OsString::from("--deobf"),
         ];
+        if self.fast_mode {
+            args.push(OsString::from("--no-res"));
+            args.push(OsString::from("--no-imports"));
+        } else {
+            args.push(OsString::from("--deobf"));
+        }
         if let Some(threads) = self.threads {
             args.push(OsString::from("-j"));
             args.push(OsString::from(threads.to_string()));
         }
-        args.push(ctx.input_path.as_os_str().to_os_string());
+        // When a split APK bundle is provided, pass the primary APK (plus any DEX splits).
+        if ctx.split_paths.len() > 1 {
+            for sp in &ctx.split_paths {
+                args.push(sp.as_os_str().to_os_string());
+            }
+        } else {
+            args.push(ctx.input_path.as_os_str().to_os_string());
+        }
 
         let req = RunRequest {
             tool_id: self.id().into(),

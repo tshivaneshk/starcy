@@ -77,7 +77,8 @@ pub use rizin::{
     RizinSymbol,
 };
 pub use runner::{
-    degraded_health, health_from_result, ok_health, run_command, CacheKey, DiskCache, RunRequest,
+    degraded_health, health_from_result, ok_health, run_command, run_command_capturing_file,
+    CacheKey, DiskCache, RunRequest,
 };
 pub use secrets_native::{
     cleartext_endpoint_to_finding, dedup_endpoints_across_abis, ignored_endpoint_reason,

@@ -27,8 +27,11 @@ use tracing_subscriber::EnvFilter;
     about = "Android static security analysis engine (Stages 0-7)"
 )]
 struct Cli {
+    /// Print version and protocol capability JSON and exit.
+    #[arg(long)]
+    version_json: bool,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -55,6 +58,7 @@ enum Commands {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProfileArg {
+    Fast,
     Quick,
     Standard,
     Deep,
@@ -63,6 +67,7 @@ enum ProfileArg {
 impl From<ProfileArg> for ScanProfile {
     fn from(value: ProfileArg) -> Self {
         match value {
+            ProfileArg::Fast => Self::Fast,
             ProfileArg::Quick => Self::Quick,
             ProfileArg::Standard => Self::Standard,
             ProfileArg::Deep => Self::Deep,
@@ -93,8 +98,11 @@ impl From<FailOnArg> for Severity {
 
 #[derive(Debug, Args)]
 struct ScanArgs {
-    /// Input artifact path (.apk, .aab, .xapk, .apks, .dex, .jar).
+    /// Input artifact path (.apk, .aab, .xapk, .apks, .dex, .jar, or split APK directory).
     file: PathBuf,
+    /// Optional explicit multi-APK split set (`--apk-set base.apk split_*.apk`).
+    #[arg(long = "apk-set", num_args = 1..)]
+    apk_set: Vec<PathBuf>,
     /// Output directory for report.json and extracted workspace.
     #[arg(short, long, default_value = "starcy-out")]
     out: PathBuf,
@@ -110,6 +118,15 @@ struct ScanArgs {
     /// Maximum concurrent tool executions.
     #[arg(long)]
     threads: Option<usize>,
+    /// Optional JVM max heap cap in MB for Java decompilers (e.g. 1536).
+    #[arg(long)]
+    jvm_xmx_mb: Option<u32>,
+    /// Emit Graphviz call_graph.svg even in fast profile.
+    #[arg(long)]
+    emit_callgraph_svg: bool,
+    /// Emit structured NDJSON progress events on stdout (suppresses spinner).
+    #[arg(long)]
+    json_progress: bool,
     /// Optional path to starcy.toml configuration file.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -323,7 +340,15 @@ fn add_bundled_jadx_to_path() {
 async fn main() -> ExitCode {
     add_bundled_jadx_to_path();
     let cli = Cli::parse();
-    let quiet = matches!(&cli.command, Commands::Scan(args) if args.quiet);
+    if cli.version_json {
+        println!(
+            "{{\"name\":\"starcy\",\"version\":\"{}\",\"protocol_version\":1,\"profiles\":[\"fast\",\"quick\",\"standard\",\"deep\"]}}",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
+    let quiet =
+        matches!(&cli.command, Some(Commands::Scan(args)) if args.quiet || args.json_progress);
     init_tracing(quiet);
 
     match run(cli).await {
@@ -336,7 +361,11 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode> {
-    match cli.command {
+    let Some(command) = cli.command else {
+        eprintln!("error: a subcommand is required (try `starcy --help`)");
+        return Ok(ExitCode::FAILURE);
+    };
+    match command {
         Commands::Scan(args) => run_scan(*args).await,
         Commands::Tools(args) => run_tools(args),
         Commands::Serve(args) => run_serve(args).await,
@@ -347,6 +376,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::RegisterProtocol => run_register_protocol(),
         Commands::Doctor(args) => {
             let profile_name = match args.profile {
+                ProfileArg::Fast => "fast",
                 ProfileArg::Quick => "quick",
                 ProfileArg::Standard => "standard",
                 ProfileArg::Deep => "deep",
@@ -420,6 +450,10 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
         args.no_timestamp_dir,
     ))?;
     let mut options = ScanOptions::new(args.file.clone(), run_out.clone());
+    options.input_paths = args.apk_set.clone();
+    options.jvm_xmx_mb = args.jvm_xmx_mb;
+    options.emit_callgraph_svg = args.emit_callgraph_svg;
+    options.json_progress = args.json_progress;
     options.profile = if args.deep {
         ScanProfile::Deep
     } else {
@@ -498,7 +532,7 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
         None => None,
     };
 
-    let spinner = if args.quiet {
+    let spinner = if args.quiet || args.json_progress {
         ProgressBar::hidden()
     } else {
         let pb = ProgressBar::new_spinner();
@@ -510,11 +544,49 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
         pb
     };
 
+    if args.json_progress {
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "scan_started",
+                "input": args.file.display().to_string(),
+                "profile": format!("{:?}", options.profile).to_ascii_lowercase(),
+                "splits": options.input_paths.len().max(1),
+            })
+        );
+    }
+
     let output = run_stage0_stage1(&options).await.context("scan failed")?;
 
-    spinner.finish_with_message("Scan complete");
+    if !args.json_progress {
+        spinner.finish_with_message("Scan complete");
+    }
 
     let report = &output.report;
+    if args.json_progress {
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "scan_completed",
+                "report_json": output.report_path.as_ref().map(|p| p.display().to_string()),
+                "findings": report.findings.len(),
+                "score": report.score.score,
+                "grade": report.score.grade,
+                "low_confidence": report.score.low_confidence,
+                "splits": report.splits.len(),
+            })
+        );
+        if let Some(threshold) = args.fail_on {
+            if report
+                .findings
+                .iter()
+                .any(|f| f.severity.rank() >= Severity::from(threshold).rank())
+            {
+                return Ok(ExitCode::from(2));
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut written_outputs = output.written_outputs.clone();
     let mut diff_summary = None;
     if let Some(ref baseline) = baseline_report {
@@ -560,10 +632,20 @@ async fn run_scan(args: ScanArgs) -> Result<ExitCode> {
             );
         }
         println!("Output:   {}", run_out.display());
-        println!(
-            "Score:    {:.1}/100 ({})",
-            report.score.score, report.score.grade
-        );
+        if report.score.low_confidence {
+            let cov_pct = report
+                .score
+                .coverage
+                .as_ref()
+                .map(|c| c.stage_coverage_pct)
+                .unwrap_or(0.0);
+            println!("Score:    Withheld - Insufficient coverage ({cov_pct:.1}% stages ok)");
+        } else {
+            println!(
+                "Score:    {:.1}/100 ({})",
+                report.score.score, report.score.grade
+            );
+        }
         println!("Findings: {}", report.findings.len());
         for h in &report.stage_health {
             let status = match h.status {

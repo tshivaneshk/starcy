@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 use tracing::warn;
 
 use crate::adapter::{AdapterError, ToolAdapter};
-use crate::runner::{run_command, DiskCache, RunRequest};
+use crate::runner::{DiskCache, RunRequest};
 use crate::secrets_native::{mask_secret, secret_to_finding, shannon_entropy_x100};
 
 #[derive(Debug, Deserialize)]
@@ -218,14 +218,15 @@ impl ToolAdapter for GitleaksAdapter {
             permits: 1,
         };
 
-        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
-        if report_path.is_file() {
-            if let Ok(json_text) = std::fs::read_to_string(&report_path) {
-                raw.stdout = json_text;
-            }
-            // Delete gitleaks.json immediately after parsing so raw values never stay on disk.
-            let _ = std::fs::remove_file(&report_path);
-        }
+        let raw = crate::runner::run_command_capturing_file(
+            &req,
+            self.semaphore.as_deref(),
+            self.cache.as_ref(),
+            Some(&report_path),
+            true,
+        )
+        .await?;
+        let _ = std::fs::remove_file(&report_path);
         Ok(raw)
     }
 
