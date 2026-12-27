@@ -870,10 +870,9 @@ mod tests {
         );
         let (code, body) = raw_request(handle.addr, &req).await;
         assert_eq!(code, 200);
-        assert!(body.contains(&format!(
-            r#"<meta name="starcy-session" content="{}">"#,
-            handle.token
-        )));
+        // SEC-02: Session token is delivered in the launch URL fragment, never injected into HTML.
+        assert!(!body.contains(&handle.token));
+        assert!(handle.url.contains(&format!("#token={}", handle.token)));
         assert!(body
             .to_ascii_lowercase()
             .contains("cache-control: no-store"));
