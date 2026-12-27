@@ -237,16 +237,42 @@ pub async fn run_command_capturing_file(
     delete_after_read: bool,
 ) -> Result<RawOutput, AdapterError> {
     let allow_cache = match output_file {
-        Some(_) => delete_after_read,
+        Some(_) => true,
         None => !has_output_path_arg(&req.args),
     };
     let cache_key = req.cache_key();
     if allow_cache {
         if let Some(c) = cache {
             match c.get(&cache_key) {
-                Ok(Some(hit)) => {
-                    debug!(tool = %req.tool_id, key = %cache_key.digest(), "adapter cache hit");
-                    return Ok(hit);
+                Ok(Some(mut hit)) => {
+                    let recorded_files_present = hit.output_files.iter().all(|p| p.exists());
+                    if !recorded_files_present {
+                        debug!(
+                            tool = %req.tool_id,
+                            key = %cache_key.digest(),
+                            "ignoring cache hit because recorded output file(s) are missing"
+                        );
+                    } else {
+                        let mut restored_ok = true;
+                        if let Some(report_path) = output_file {
+                            if !delete_after_read {
+                                if let Some(parent) = report_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                if std::fs::write(report_path, hit.stdout.as_bytes()).is_ok() {
+                                    if !hit.output_files.contains(&report_path.to_path_buf()) {
+                                        hit.output_files.push(report_path.to_path_buf());
+                                    }
+                                } else {
+                                    restored_ok = false;
+                                }
+                            }
+                        }
+                        if restored_ok {
+                            debug!(tool = %req.tool_id, key = %cache_key.digest(), "adapter cache hit");
+                            return Ok(hit);
+                        }
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -801,6 +827,111 @@ mod tests {
         assert!(
             out2.join("decompiled.java").is_file(),
             "second run must produce output files"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cache_hit_rejected_when_recorded_output_file_missing_and_restored_for_captured_file(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let cache = DiskCache::new(dir.path().join("cache"));
+        let sem = Semaphore::new(2);
+
+        #[cfg(windows)]
+        let (exec, args) = (
+            PathBuf::from("cmd"),
+            vec![OsString::from("/C"), OsString::from("echo fresh-run")],
+        );
+        #[cfg(not(windows))]
+        let (exec, args) = (
+            PathBuf::from("sh"),
+            vec![OsString::from("-c"), OsString::from("echo fresh-run")],
+        );
+
+        let req = RunRequest {
+            tool_id: "missing-file-test".into(),
+            executable: exec.clone(),
+            args: args.clone(),
+            cwd: None,
+            timeout: Duration::from_secs(5),
+            tool_version: "1.0".into(),
+            input_sha256: "feedface".into(),
+            permits: 1,
+        };
+        // Seed cache with a recorded output file that no longer exists on disk.
+        let missing = dir.path().join("deleted-output.txt");
+        let seeded = RawOutput {
+            tool_id: req.tool_id.clone(),
+            exit_code: Some(0),
+            stdout: "stale-cached".into(),
+            stderr: String::new(),
+            output_files: vec![missing],
+            duration_ms: 1,
+            cache_hit: false,
+        };
+        cache.put(&req.cache_key(), &seeded)?;
+
+        let res = run_command(&req, Some(&sem), Some(&cache)).await?;
+        assert!(
+            !res.cache_hit,
+            "must NOT return cache hit when recorded output_files entry is missing"
+        );
+        assert!(res.stdout.contains("fresh-run"));
+
+        // Now test run_command_capturing_file with delete_after_read=false restores the file.
+        let report_path = dir.path().join("report.json");
+        #[cfg(windows)]
+        let (cap_exec, cap_args) = {
+            let script = dir.path().join("cap.cmd");
+            std::fs::write(&script, "@echo off\r\necho ok>\"%1\"\r\n")?;
+            (script, vec![report_path.as_os_str().to_os_string()])
+        };
+        #[cfg(not(windows))]
+        let (cap_exec, cap_args) = {
+            let script = dir.path().join("cap.sh");
+            std::fs::write(&script, "#!/bin/sh\necho ok > \"$1\"\n")?;
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms)?;
+            (script, vec![report_path.as_os_str().to_os_string()])
+        };
+        let req_file = RunRequest {
+            tool_id: "cap-file-test".into(),
+            executable: cap_exec,
+            args: cap_args,
+            cwd: None,
+            timeout: Duration::from_secs(5),
+            tool_version: "1.0".into(),
+            input_sha256: "cafebabe".into(),
+            permits: 1,
+        };
+        let f1 = run_command_capturing_file(
+            &req_file,
+            Some(&sem),
+            Some(&cache),
+            Some(&report_path),
+            false,
+        )
+        .await?;
+        assert!(!f1.cache_hit);
+        assert!(report_path.is_file());
+
+        // Clear the output file before run 2; missing recorded output_files triggers a fresh run.
+        std::fs::remove_file(&report_path)?;
+        let f2 = run_command_capturing_file(
+            &req_file,
+            Some(&sem),
+            Some(&cache),
+            Some(&report_path),
+            false,
+        )
+        .await?;
+        assert!(
+            report_path.is_file(),
+            "run 2 must leave captured output file present on disk (cache_hit={})",
+            f2.cache_hit
         );
         Ok(())
     }

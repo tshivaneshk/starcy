@@ -326,7 +326,8 @@ impl ToolAdapter for JadxAdapter {
             permits: 2,
         };
 
-        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
+        // JADX writes its output tree to disk; do not rely on metadata-only cache.
+        let mut raw = run_command(&req, self.semaphore.as_deref(), None).await?;
         if let Some(proj) = find_jadx_project_file(&jadx_dir) {
             raw.output_files.push(proj);
         }
@@ -420,7 +421,8 @@ impl Dex2JarAdapter {
             permits: 1,
         };
 
-        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
+        // JADX writes its output tree to disk; do not rely on metadata-only cache.
+        let mut raw = run_command(&req, self.semaphore.as_deref(), None).await?;
         if jar_path.is_file() {
             raw.output_files.push(jar_path);
         }

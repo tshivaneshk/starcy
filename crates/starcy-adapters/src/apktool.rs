@@ -248,7 +248,8 @@ impl ToolAdapter for ApktoolAdapter {
             permits: 2,
         };
 
-        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
+        // apktool/baksmali write output trees to disk; do not rely on metadata-only cache.
+        let mut raw = run_command(&req, self.semaphore.as_deref(), None).await?;
         let manifest = apktool_dir.join("AndroidManifest.xml");
         if manifest.is_file() {
             raw.output_files.push(manifest);
@@ -342,7 +343,8 @@ impl BaksmaliAdapter {
             permits: 1,
         };
 
-        let mut raw = run_command(&req, self.semaphore.as_deref(), self.cache.as_ref()).await?;
+        // apktool/baksmali write output trees to disk; do not rely on metadata-only cache.
+        let mut raw = run_command(&req, self.semaphore.as_deref(), None).await?;
         if target_dir.is_dir() {
             raw.output_files.push(target_dir);
         }
