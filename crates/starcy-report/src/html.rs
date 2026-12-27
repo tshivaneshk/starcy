@@ -3126,8 +3126,26 @@ const REPORT_JS: &str = r##"(function () {
     }
     if (modalBody) {
       renderCodeLines(modalBody, entry.snippet || "", entry.line_start || 1, 0, 0);
-      const meta = document.querySelector('meta[name="starcy-session"]');
-      const sessionToken = meta ? meta.getAttribute("content") : "";
+      function getSessionToken() {
+        try {
+          const hash = (window.location.hash || "").replace(/^#/, "");
+          if (hash) {
+            const params = new URLSearchParams(hash);
+            const fromHash = params.get("token");
+            if (fromHash) {
+              try { sessionStorage.setItem("starcy-token", fromHash); } catch (_) {}
+              if (window.history && typeof window.history.replaceState === "function") {
+                window.history.replaceState(null, "", window.location.pathname + window.location.search);
+              }
+              return fromHash;
+            }
+          }
+          return sessionStorage.getItem("starcy-token") || "";
+        } catch (_) {
+          return "";
+        }
+      }
+      const sessionToken = getSessionToken();
       const rawPath = (entry.copy_path || "").replace(/:\d+$/, "").replace(/\\/g, "/");
       const relPath = rawPath.replace(/^jadx\//, "");
       if (sessionToken && relPath) {

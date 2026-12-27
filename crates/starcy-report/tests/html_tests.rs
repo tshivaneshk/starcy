@@ -278,6 +278,25 @@ fn sample_report() -> Result<Report, &'static str> {
 }
 
 #[test]
+fn report_js_reads_session_token_from_location_hash() -> Result<(), Box<dyn std::error::Error>> {
+    let report = sample_report()?;
+    let html = render_html(&report)?;
+    assert!(
+        html.contains("location.hash"),
+        "report JS must read session token from location.hash"
+    );
+    assert!(
+        html.contains("sessionStorage"),
+        "report JS must persist session token in sessionStorage"
+    );
+    assert!(
+        !html.contains(r#"querySelector('meta[name="starcy-session"]')"#),
+        "report JS must not rely on injected meta[name=\"starcy-session\"]"
+    );
+    Ok(())
+}
+
+#[test]
 fn hostile_xss_payloads_are_strictly_escaped() -> Result<(), Box<dyn std::error::Error>> {
     let mut report = sample_report()?;
     let img_xss = "<img src=x onerror=alert(1)>";
