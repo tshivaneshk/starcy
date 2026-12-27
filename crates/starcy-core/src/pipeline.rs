@@ -1123,6 +1123,95 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
         }
     }
 
+    // DET-05: Android API 34–36 manifest + source checks.
+    findings.extend(starcy_native::check_api34_manifest(&ctx.metadata));
+    if ctx.metadata.target_sdk.unwrap_or(0) >= 34 {
+        let mut src_roots: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ref jadx_dir) = ctx.jadx_dir {
+            src_roots.push(jadx_dir.as_path());
+        }
+        src_roots.push(&extracted_dir);
+        for root in src_roots {
+            findings.extend(scan_dir_for_api34_source(root, ctx.metadata.target_sdk));
+        }
+    }
+
+    // DET-06: Native attack surface (JNI export demangling + unsafe libc imports).
+    for lib in &native_libs {
+        let so_path = extracted_dir.join(&lib.path);
+        if let Ok(bytes) = std::fs::read(&so_path) {
+            if let Some(surface) =
+                starcy_native::analyze_native_surface_bytes(&lib.name, &bytes, &call_graph)
+            {
+                if !surface.unsafe_libc_imports.is_empty() {
+                    let jni_note = if surface.jni_exports.is_empty() {
+                        "no Java_* JNI exports".to_string()
+                    } else {
+                        let names: Vec<String> = surface
+                            .jni_exports
+                            .iter()
+                            .take(5)
+                            .map(|j| {
+                                format!(
+                                    "{}.{} (reachable={})",
+                                    j.java_class, j.java_method, j.reachable_from_java
+                                )
+                            })
+                            .collect();
+                        format!("JNI exports: {}", names.join(", "))
+                    };
+                    let imports_str = surface.unsafe_libc_imports.join(", ");
+                    let summary = format!(
+                        "{} imports unsafe libc function(s): {imports_str}. {jni_note}.",
+                        lib.name
+                    );
+                    let id = starcy_model::compute_finding_id(
+                        "android.native.unsafe_libc",
+                        &lib.path,
+                        None,
+                        &imports_str,
+                    );
+                    findings.push(Finding {
+                        id,
+                        rule_id: "android.native.unsafe_libc".to_string(),
+                        title: format!("Unsafe libc import(s) in {}", lib.name),
+                        category: Category::Native,
+                        severity: Severity::Medium,
+                        confidence: Confidence::High,
+                        summary,
+                        impact: "Unsafe C string/process APIs may introduce memory corruption or command injection in native code.".to_string(),
+                        evidence: vec![Evidence {
+                            file: lib.path.clone(),
+                            line_range: None,
+                            snippet: imports_str,
+                            tool: "starcy-jni-surface".to_string(),
+                            jadx_link: None,
+                            symbol: surface.jni_exports.first().map(|j| j.symbol.clone()),
+                        }],
+                        occurrences: Vec::new(),
+                        standards: starcy_model::Standards {
+                            cwe: vec!["CWE-120".to_string()],
+                            masvs: vec!["MASVS-CODE-4".to_string()],
+                            mastg: Vec::new(),
+                            cvss_score: None,
+                            cvss_vector: None,
+                        },
+                        cves: Vec::new(),
+                        sources: vec!["starcy-jni-surface".to_string()],
+                        remediation: Remediation {
+                            summary: "Replace unsafe libc calls (strcpy/strcat/sprintf/gets/system/popen/scanf) with bounded, safe equivalents.".to_string(),
+                            ..Remediation::default()
+                        },
+                        reachability: Reachability::default(),
+                        tags: vec!["native".to_string(), "jni".to_string()],
+                        origin: starcy_model::Origin::default(),
+                        origin_reason: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
     // Normalize all finding paths (strip workdir / extracted / local user prefixes)
     // BEFORE Stage 4 correlation so deduplication matches across tools.
     sanitize_findings_paths(&mut findings, &workdir, &extracted_dir, &options.input_path);
@@ -1167,6 +1256,14 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
 
         findings =
             correlate_and_enrich_reachability(findings, &sbom, &exported_components, &call_graph);
+
+        // DET-02: Inter-procedural taint tracing from exported entry points to sensitive sinks.
+        taint_paths.extend(starcy_correlate::trace_exported_taint_paths(
+            &exported_components,
+            &call_graph,
+            6,
+        ));
+        canonicalize_taint_paths(&mut taint_paths);
 
         let (mut reachable, mut potentially_reachable, mut unreachable, mut unknown) =
             (0usize, 0usize, 0usize, 0usize);
@@ -4156,6 +4253,51 @@ struct HermesStageResult {
     findings: Vec<Finding>,
     endpoints: Vec<NetworkEndpoint>,
     secrets: Vec<SecretFinding>,
+}
+
+fn scan_dir_for_api34_source(root: &Path, target_sdk: Option<u32>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        if scanned >= 2000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            if !matches!(ext.as_deref(), Some("java" | "kt")) {
+                continue;
+            }
+            if let Ok(meta) = path.metadata() {
+                if meta.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.extend(starcy_native::check_api34_source(
+                    &rel, &content, target_sdk,
+                ));
+                scanned += 1;
+            }
+        }
+    }
+    out
 }
 
 fn canonicalize_taint_paths(paths: &mut Vec<TaintPath>) {
