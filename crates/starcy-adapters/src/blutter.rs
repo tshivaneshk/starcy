@@ -257,6 +257,7 @@ pub struct BlutterAdapter {
     binary: PathBuf,
     timeout: Duration,
     semaphore: Arc<Semaphore>,
+    #[allow(dead_code)]
     cache: Option<DiskCache>,
 }
 
@@ -342,7 +343,8 @@ impl ToolAdapter for BlutterAdapter {
             input_sha256: ctx.hashes.sha256.clone(),
             permits: 1,
         };
-        let mut raw = run_command(&req, Some(&self.semaphore), self.cache.as_ref()).await?;
+        // Blutter writes its output tree to a positional directory; do not cache without saving files.
+        let mut raw = run_command(&req, Some(&self.semaphore), None).await?;
         for name in ["pp.txt", "objs.txt"] {
             let candidate = out_dir.join(name);
             if candidate.is_file() {

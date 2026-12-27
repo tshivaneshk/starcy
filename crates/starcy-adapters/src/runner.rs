@@ -210,8 +210,25 @@ pub async fn run_command(
     run_command_capturing_file(req, semaphore, cache, None, false).await
 }
 
+/// Returns `true` if `args` contains a flag that writes output files/folders to disk.
+fn has_output_path_arg(args: &[OsString]) -> bool {
+    args.iter().any(|a| {
+        let s = a.to_string_lossy();
+        matches!(
+            s.as_ref(),
+            "--out" | "-o" | "--output" | "-d" | "--output-dir"
+        ) || s.starts_with("--out=")
+            || s.starts_with("--output=")
+            || s.starts_with("--output-dir=")
+    })
+}
+
 /// Runs an external tool and optionally captures `output_file` into `RawOutput.stdout`
 /// **before** writing to `DiskCache`, optionally deleting the file immediately afterwards.
+///
+/// Tools that write output files/folders to disk (e.g., `apktool`, `jadx`, `dex2jar`) are
+/// never served from or written to `DiskCache`, because the cache stores only command stdout/stderr
+/// and not the generated directory tree (PERF-02).
 pub async fn run_command_capturing_file(
     req: &RunRequest,
     semaphore: Option<&Semaphore>,
@@ -219,16 +236,22 @@ pub async fn run_command_capturing_file(
     output_file: Option<&Path>,
     delete_after_read: bool,
 ) -> Result<RawOutput, AdapterError> {
+    let allow_cache = match output_file {
+        Some(_) => delete_after_read,
+        None => !has_output_path_arg(&req.args),
+    };
     let cache_key = req.cache_key();
-    if let Some(c) = cache {
-        match c.get(&cache_key) {
-            Ok(Some(hit)) => {
-                debug!(tool = %req.tool_id, key = %cache_key.digest(), "adapter cache hit");
-                return Ok(hit);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(tool = %req.tool_id, error = %err, "cache read failed; running tool");
+    if allow_cache {
+        if let Some(c) = cache {
+            match c.get(&cache_key) {
+                Ok(Some(hit)) => {
+                    debug!(tool = %req.tool_id, key = %cache_key.digest(), "adapter cache hit");
+                    return Ok(hit);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(tool = %req.tool_id, error = %err, "cache read failed; running tool");
+                }
             }
         }
     }
@@ -375,7 +398,7 @@ pub async fn run_command_capturing_file(
         }
     }
 
-    if status.success() && !output_truncated {
+    if allow_cache && status.success() && !output_truncated {
         if let Some(c) = cache {
             if let Err(err) = c.put(&cache_key, &raw) {
                 warn!(tool = %req.tool_id, error = %err, "cache write failed");
@@ -707,6 +730,78 @@ mod tests {
         };
         let err = run_command(&timeout_req, Some(&sem), None).await;
         assert!(matches!(err, Err(AdapterError::Timeout { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn output_writing_tool_does_not_lose_files_on_second_run_with_new_dir(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let cache = DiskCache::new(dir.path().join("cache"));
+        let sem = Semaphore::new(2);
+        let out1 = dir.path().join("run1");
+        let out2 = dir.path().join("run2");
+        std::fs::create_dir_all(&out1)?;
+        std::fs::create_dir_all(&out2)?;
+
+        #[cfg(windows)]
+        let (exec, make_args) = {
+            let script = dir.path().join("stub.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\necho decompiled>\"%2\\decompiled.java\"\r\n",
+            )?;
+            (
+                script,
+                (|d: &Path| vec![OsString::from("--out"), d.as_os_str().to_os_string()])
+                    as fn(&Path) -> Vec<OsString>,
+            )
+        };
+        #[cfg(not(windows))]
+        let (exec, make_args) = {
+            let script = dir.path().join("stub.sh");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\necho decompiled > \"$2/decompiled.java\"\n",
+            )?;
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms)?;
+            (
+                script,
+                (|d: &Path| vec![OsString::from("--out"), d.as_os_str().to_os_string()])
+                    as fn(&Path) -> Vec<OsString>,
+            )
+        };
+
+        let req1 = RunRequest {
+            tool_id: "stub-decompiler".into(),
+            executable: exec.clone(),
+            args: make_args(&out1),
+            cwd: None,
+            timeout: Duration::from_secs(5),
+            tool_version: "1.0".into(),
+            input_sha256: "abc123".into(),
+            permits: 1,
+        };
+        let r1 = run_command(&req1, Some(&sem), Some(&cache)).await?;
+        assert!(!r1.cache_hit);
+        assert!(out1.join("decompiled.java").is_file());
+
+        let req2 = RunRequest {
+            args: make_args(&out2),
+            ..req1
+        };
+        let r2 = run_command(&req2, Some(&sem), Some(&cache)).await?;
+        assert!(
+            !r2.cache_hit,
+            "folder-writing tool must not hit metadata-only cache"
+        );
+        assert!(
+            out2.join("decompiled.java").is_file(),
+            "second run must produce output files"
+        );
         Ok(())
     }
 }
