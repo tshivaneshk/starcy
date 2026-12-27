@@ -320,7 +320,7 @@ fn sample_report(reversed: bool) -> Report {
             nsc_summary: None,
         },
         signing: SigningInfo {
-            verified: true,
+            verification: starcy_model::SigningVerificationStatus::CryptoVerified,
             v2: true,
             ..SigningInfo::default()
         },

@@ -162,7 +162,7 @@ fn invariant_unmapped_permissions_are_unknown_not_unused() {
 #[test]
 fn invariant_positive_controls_match_exact_signature_schemes() {
     let mut r = base_report();
-    r.signing.verified = true;
+    r.signing.verification = starcy_model::SigningVerificationStatus::CryptoVerified;
     r.signing.v3 = true;
     r.signing.v3_1 = false;
     let html = render_html(&r).unwrap_or_default();

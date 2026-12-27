@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://starcy.local/schemas/dynamic_hints.schema.json",
+  "title": "DynamicHints",
+  "type": "object",
+  "properties": {
+    "schema_version": { "type": "string" },
+    "package_name": { "type": "string" },
+    "exported_providers": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "exported_components": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "kind"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": "string" },
+          "permission": { "type": ["string", "null"] },
+          "read_permission": { "type": ["string", "null"] },
+          "write_permission": { "type": ["string", "null"] },
+          "authorities": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "actions": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

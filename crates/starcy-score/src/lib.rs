@@ -228,7 +228,7 @@ mod tests {
             ..AppMetadata::default()
         };
         let bad_sig = SigningInfo {
-            verified: false,
+            verification: starcy_model::SigningVerificationStatus::Failed,
             v1: true,
             certificates: vec![CertInfo {
                 is_debug_cert: true,
@@ -241,6 +241,29 @@ mod tests {
         assert!((zero.score - 0.0).abs() < 1e-4);
         assert!((100.0 - zero_sum - zero.score).abs() < 1e-4);
         assert_eq!(zero.grade, "F");
+    }
+
+    #[test]
+    fn structure_only_signing_is_not_passed_in_masvs_or_penalized_as_failed() {
+        let mut report = empty_report();
+        report.signing = SigningInfo {
+            verification: starcy_model::SigningVerificationStatus::StructureOnly,
+            v1: true,
+            v2: true,
+            ..SigningInfo::default()
+        };
+        score_and_assess(&mut report);
+        let code1 = report
+            .masvs
+            .iter()
+            .find(|c| c.control_id == "MASVS-CODE-1")
+            .map(|c| c.status);
+        assert_eq!(code1, Some(MasvsStatus::NotTested));
+        let score = compute_posture_score(&[], &report.signing, &report.metadata, &[]);
+        assert!(!score
+            .deductions
+            .iter()
+            .any(|d| d.source == "hardening:signing_unverified"));
     }
 
     #[test]
@@ -279,7 +302,7 @@ mod tests {
             ..AppMetadata::default()
         };
         report.signing = SigningInfo {
-            verified: true,
+            verification: starcy_model::SigningVerificationStatus::CryptoVerified,
             v2: true,
             ..SigningInfo::default()
         };

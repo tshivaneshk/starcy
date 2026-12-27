@@ -12,7 +12,7 @@ use std::path::Path;
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use starcy_model::{CertInfo, SigningInfo};
+use starcy_model::{CertInfo, SigningInfo, SigningVerificationStatus};
 use zip::ZipArchive;
 
 use crate::error::NativeError;
@@ -87,9 +87,14 @@ pub fn inspect_apk_signing_native(apk_path: &Path) -> Result<SigningInfo, Native
         info.v4 = true;
     }
 
-    // Mark verified if any embedded signing scheme structure was found.
-    info.verified = info.v2 || info.v3 || info.v3_1 || info.v1;
-    if !info.verified {
+    // Native inspector only checks signing structure, never cryptographic signatures.
+    let has_structure = info.v2 || info.v3 || info.v3_1 || info.v1;
+    info.verification = if has_structure {
+        SigningVerificationStatus::StructureOnly
+    } else {
+        SigningVerificationStatus::Unsigned
+    };
+    if !has_structure {
         info.errors
             .push("no APK Signature Scheme v1/v2/v3 block detected".to_string());
     }
@@ -386,7 +391,7 @@ mod tests {
             z.finish().expect("finish");
         }
         let info = inspect_apk_signing_native(&unsigned).expect("inspect unsigned");
-        assert!(!info.verified);
+        assert_eq!(info.verification, SigningVerificationStatus::Unsigned);
         assert!(!info.v1 && !info.v2 && !info.v3);
 
         let v1_apk = dir.path().join("v1.apk");
@@ -403,7 +408,36 @@ mod tests {
             z.finish().expect("finish");
         }
         let info_v1 = inspect_apk_signing_native(&v1_apk).expect("inspect v1");
-        assert!(info_v1.verified && info_v1.v1);
+        assert_eq!(
+            info_v1.verification,
+            SigningVerificationStatus::StructureOnly
+        );
+        assert!(info_v1.v1);
         assert!(!info_v1.v2);
+    }
+
+    #[test]
+    fn garbage_signing_entries_are_structure_only_not_verified() {
+        let dir = TempDir::new().expect("tempdir");
+        let fake_apk = dir.path().join("fake.apk");
+        {
+            let f = File::create(&fake_apk).expect("create apk");
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in [
+                "AndroidManifest.xml",
+                "META-INF/MANIFEST.MF",
+                "META-INF/CERT.SF",
+                "META-INF/CERT.RSA",
+            ] {
+                z.start_file(name, opts).expect("entry");
+                z.write_all(b"garbage").expect("write");
+            }
+            z.finish().expect("finish");
+        }
+        let info = inspect_apk_signing_native(&fake_apk).expect("inspect fake");
+        assert_eq!(info.verification, SigningVerificationStatus::StructureOnly);
+        assert_ne!(info.verification, SigningVerificationStatus::CryptoVerified);
+        assert!(info.certificates.is_empty());
     }
 }

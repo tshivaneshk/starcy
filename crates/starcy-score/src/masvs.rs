@@ -389,28 +389,37 @@ pub fn build_masvs_matrix(report: &Report) -> Vec<MasvsControlResult> {
         let ids = sorted_ids(&matched);
         let has_debug_cert = signing.certificates.iter().any(|c| c.is_debug_cert);
         let has_modern_sig = signing.v2 || signing.v3 || signing.v3_1;
-        let has_sig_data = signing.v1 || has_modern_sig || !signing.certificates.is_empty();
+        let is_verified =
+            signing.verification == starcy_model::SigningVerificationStatus::CryptoVerified;
+        let is_failed = signing.verification == starcy_model::SigningVerificationStatus::Failed;
+        let is_structure_only =
+            signing.verification == starcy_model::SigningVerificationStatus::StructureOnly;
         let (status, note) = if has_debug_cert {
             (
                 MasvsStatus::Fail,
                 "APK is signed with a debug/test certificate.",
             )
-        } else if has_sig_data && !signing.verified {
+        } else if is_failed {
             (MasvsStatus::Fail, "APK signature verification failed.")
         } else if let Some(s) = status_from_findings(&matched) {
             (
                 s,
                 "Mapped static findings affect app signing or build integrity.",
             )
-        } else if signing.verified && signing.v1 && !has_modern_sig {
+        } else if is_verified && signing.v1 && !has_modern_sig {
             (
                 MasvsStatus::Warning,
                 "APK uses legacy v1-only JAR signing without v2/v3+ schemes.",
             )
-        } else if signing.verified && has_modern_sig {
+        } else if is_verified && has_modern_sig {
             (
                 MasvsStatus::Pass,
                 "APK signature verified with modern APK Signature Scheme (v2/v3+).",
+            )
+        } else if is_structure_only {
+            (
+                MasvsStatus::NotTested,
+                "Signing structure detected, but cryptographic verification was not performed.",
             )
         } else {
             (

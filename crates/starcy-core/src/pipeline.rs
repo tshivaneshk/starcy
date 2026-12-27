@@ -1152,6 +1152,9 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
                 name: c.name.clone(),
                 kind: c.kind,
                 permission: c.permission.clone(),
+                read_permission: c.read_permission.clone(),
+                write_permission: c.write_permission.clone(),
+                authorities: c.authorities.clone(),
                 actions: c
                     .intent_filters
                     .iter()
@@ -1261,6 +1264,9 @@ pub async fn run_stage0_stage1(options: &ScanOptions) -> Result<Stage01Output, C
             name: c.name.clone(),
             kind: c.kind,
             permission: c.permission.clone(),
+            read_permission: c.read_permission.clone(),
+            write_permission: c.write_permission.clone(),
+            authorities: c.authorities.clone(),
             actions: c
                 .intent_filters
                 .iter()

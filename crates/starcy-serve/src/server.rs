@@ -115,6 +115,38 @@ fn error_response(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorBody { error: msg.into() })).into_response()
 }
 
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_host = format!("localhost:{port}");
+    host.eq_ignore_ascii_case(&expected_ip) || host.eq_ignore_ascii_case(&expected_host)
+}
+
+fn validate_host_header(headers: &HeaderMap, port: u16) -> Result<(), Response> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .ok_or_else(|| error_response(StatusCode::FORBIDDEN, "missing Host header"))?
+        .to_str()
+        .map_err(|_| error_response(StatusCode::FORBIDDEN, "invalid Host header"))?;
+    if !is_allowed_host(host, port) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "Host header rejected",
+        ));
+    }
+    Ok(())
+}
+
+async fn host_guard_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(resp) = validate_host_header(req.headers(), state.port) {
+        return resp;
+    }
+    next.run(req).await
+}
+
 fn is_allowed_origin(origin: &str, port: u16) -> bool {
     let expected_ip = format!("http://127.0.0.1:{port}");
     let expected_host = format!("http://localhost:{port}");
@@ -150,6 +182,7 @@ fn authorize_request(headers: &HeaderMap, state: &AppState) -> Result<(), Respon
     Ok(())
 }
 
+#[allow(dead_code)]
 fn inject_session_meta(html: &str, token: &str) -> String {
     let meta = format!(r#"<meta name="starcy-session" content="{token}">"#);
     if let Some(idx) = html.to_ascii_lowercase().find("</head>") {
@@ -219,8 +252,7 @@ async fn handle_index(State(state): State<AppState>) -> Response {
     let report_path = state.scan_dir.join("report.html");
     match tokio::fs::read_to_string(&report_path).await {
         Ok(html) => {
-            let injected = inject_session_meta(&html, &state.token);
-            let mut resp = Html(injected).into_response();
+            let mut resp = Html(html).into_response();
             let headers = resp.headers_mut();
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
             headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -686,6 +718,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/tree", get(handle_tree))
         .route("/api/source", get(handle_source))
         .route("/api/open-jadx", post(handle_open_jadx))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            host_guard_middleware,
+        ))
         .with_state(state)
 }
 
@@ -715,7 +751,7 @@ pub async fn start_server(
     };
 
     let router = build_router(state);
-    let url = format!("http://127.0.0.1:{}/", local_addr.port());
+    let url = format!("http://127.0.0.1:{}/#token={}", local_addr.port(), token);
     tracing::info!(addr = %local_addr, "starcy-serve listening on loopback");
 
     let handle = ServerHandle {
@@ -743,6 +779,40 @@ pub async fn serve_scan_dir(
     tracing::info!(url = %handle.url, "Starcy report server ready");
     task.await
         .map_err(|e| ServeError::Server(format!("server task join error: {e}")))?
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod sec02_host_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn host_header_validation_rejects_dns_rebinding() {
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("evil.test"),
+        );
+        assert!(validate_host_header(&bad, 8080).is_err());
+
+        let mut ok_ip = HeaderMap::new();
+        ok_ip.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:8080"),
+        );
+        assert!(validate_host_header(&ok_ip, 8080).is_ok());
+
+        let mut ok_host = HeaderMap::new();
+        ok_host.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("localhost:8080"),
+        );
+        assert!(validate_host_header(&ok_host, 8080).is_ok());
+
+        let empty = HeaderMap::new();
+        assert!(validate_host_header(&empty, 8080).is_err());
+    }
 }
 
 #[cfg(test)]

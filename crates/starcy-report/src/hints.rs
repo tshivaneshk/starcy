@@ -44,6 +44,9 @@ pub fn build_dynamic_hints(report: &Report) -> DynamicHints {
                     name: comp.name.clone(),
                     kind: comp.kind,
                     permission: comp.permission.clone(),
+                    read_permission: comp.read_permission.clone(),
+                    write_permission: comp.write_permission.clone(),
+                    authorities: comp.authorities.clone(),
                     actions,
                     deep_links: comp.deep_links.clone(),
                     risk_note,
@@ -204,5 +207,47 @@ fn extract_js_interface_name(snippet: &str) -> Option<String> {
         None
     } else {
         Some(name.to_string())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use starcy_model::{Component, ComponentKind};
+
+    #[test]
+    fn int01_build_dynamic_hints_emits_provider_authorities_and_permissions() {
+        let mut hints = DynamicHints::default();
+        let comp = Component {
+            name: "com.example.app.DataProvider".to_string(),
+            kind: ComponentKind::Provider,
+            exported: true,
+            exported_explicit: true,
+            permission: None,
+            read_permission: Some("com.example.READ".to_string()),
+            write_permission: Some("com.example.WRITE".to_string()),
+            authorities: vec!["com.example.app.provider".to_string()],
+            grant_uri_permissions: false,
+            intent_filters: Vec::new(),
+            deep_links: Vec::new(),
+        };
+        hints.exported_components.push(ExportedComponent {
+            name: comp.name.clone(),
+            kind: comp.kind,
+            permission: comp.permission.clone(),
+            read_permission: comp.read_permission.clone(),
+            write_permission: comp.write_permission.clone(),
+            authorities: comp.authorities.clone(),
+            actions: Vec::new(),
+            deep_links: Vec::new(),
+            risk_note: None,
+        });
+        let json = serde_json::to_value(&hints).expect("serialize");
+        let arr = json["exported_components"].as_array().expect("array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["authorities"][0], "com.example.app.provider");
+        assert_eq!(arr[0]["read_permission"], "com.example.READ");
+        assert_eq!(arr[0]["write_permission"], "com.example.WRITE");
     }
 }

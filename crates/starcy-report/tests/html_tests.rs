@@ -93,7 +93,7 @@ fn sample_report() -> Result<Report, &'static str> {
             }],
         },
         signing: SigningInfo {
-            verified: true,
+            verification: starcy_model::SigningVerificationStatus::CryptoVerified,
             v1: false,
             v2: true,
             v3: true,

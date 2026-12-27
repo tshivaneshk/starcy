@@ -358,6 +358,9 @@ fn report_and_context_serde_roundtrip() -> TestResult {
             name: "com.example.MainActivity".to_string(),
             kind: ComponentKind::Activity,
             permission: None,
+            read_permission: None,
+            write_permission: None,
+            authorities: Vec::new(),
             actions: vec!["android.intent.action.VIEW".to_string()],
             deep_links: vec![deep_link.clone()],
             risk_note: Some("Handles browsable deep links".to_string()),
@@ -396,7 +399,7 @@ fn report_and_context_serde_roundtrip() -> TestResult {
         stage_timings_ms: std::collections::BTreeMap::new(),
         metadata: metadata.clone(),
         signing: SigningInfo {
-            verified: true,
+            verification: starcy_model::SigningVerificationStatus::CryptoVerified,
             v1: false,
             v2: true,
             v3: true,

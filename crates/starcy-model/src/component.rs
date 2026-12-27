@@ -90,6 +90,15 @@ pub struct ExportedComponent {
     /// Optional guarding permission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<String>,
+    /// Optional read permission (content providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_permission: Option<String>,
+    /// Optional write permission (content providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_permission: Option<String>,
+    /// Provider authorities declared on exported content providers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorities: Vec<String>,
     /// Actions handled by the component's intent filters.
     #[serde(default)]
     pub actions: Vec<String>,
@@ -213,12 +222,27 @@ pub struct AppMetadata {
     pub nsc_summary: Option<crate::analysis::NetworkSecurityConfigSummary>,
 }
 
-/// APK signing verification result from `apksigner`.
+/// Cryptographic verification state of an APK's signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningVerificationStatus {
+    /// Cryptographically verified by a full verifier (e.g., `apksigner`).
+    CryptoVerified,
+    /// Cryptographic verification explicitly failed.
+    Failed,
+    /// Signature block/JAR entries are structurally present, but not cryptographically verified.
+    StructureOnly,
+    /// No signing structure detected (or not yet inspected).
+    #[default]
+    Unsigned,
+}
+
+/// APK signing verification result from `apksigner` or native structure inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SigningInfo {
-    /// Whether overall signature verification passed.
+    /// Overall signature verification status.
     #[serde(default)]
-    pub verified: bool,
+    pub verification: SigningVerificationStatus,
     /// JAR signing (v1) present and valid.
     #[serde(default)]
     pub v1: bool,

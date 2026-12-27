@@ -18,6 +18,7 @@ pub use analysis::{
 pub use component::{
     AppMetadata, CertInfo, Component, ComponentKind, DeepLink, ExportedComponent, FrameworkKind,
     InputFormat, IntentFilter, PackerDetection, PermissionDecl, SigningInfo,
+    SigningVerificationStatus,
 };
 pub use context::{
     AppContext, FileInventoryEntry, Hashes, RawOutput, Requirement, SplitArtifact, Workdir,

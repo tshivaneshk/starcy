@@ -493,9 +493,9 @@ pub fn compute_posture_score(
             DEDUCTION_CLEARTEXT_TRAFFIC,
         );
     }
-    let has_signing_data =
-        signing.v1 || signing.v2 || signing.v3 || signing.v3_1 || !signing.certificates.is_empty();
-    if has_signing_data && !signing.verified {
+    let is_verified =
+        signing.verification == starcy_model::SigningVerificationStatus::CryptoVerified;
+    if signing.verification == starcy_model::SigningVerificationStatus::Failed {
         push_capped(
             &mut deductions,
             &mut remaining,
@@ -503,7 +503,7 @@ pub fn compute_posture_score(
             "APK signature verification failed".to_string(),
             DEDUCTION_SIGNING_UNVERIFIED,
         );
-    } else if signing.verified && signing.v1 && !signing.v2 && !signing.v3 && !signing.v3_1 {
+    } else if is_verified && signing.v1 && !signing.v2 && !signing.v3 && !signing.v3_1 {
         push_capped(
             &mut deductions,
             &mut remaining,

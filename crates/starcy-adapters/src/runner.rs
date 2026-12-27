@@ -267,14 +267,14 @@ pub async fn run_command_capturing_file(
     let stdout_task = tokio::spawn(async move {
         match stdout_pipe {
             Some(out) => read_capped(out, DEFAULT_MAX_STDOUT_BYTES).await,
-            None => Vec::new(),
+            None => (Vec::new(), false),
         }
     });
 
     let stderr_task = tokio::spawn(async move {
         match stderr_pipe {
             Some(err) => read_capped(err, DEFAULT_MAX_STDERR_BYTES).await,
-            None => Vec::new(),
+            None => (Vec::new(), false),
         }
     });
 
@@ -306,12 +306,22 @@ pub async fn run_command_capturing_file(
         }
     };
 
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = stdout_task.await.unwrap_or_default();
+    let (stderr_bytes, stderr_truncated) = stderr_task.await.unwrap_or_default();
+    let output_truncated = stdout_truncated || stderr_truncated;
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     let duration_ms = started.elapsed().as_millis() as u64;
+
+    if output_truncated {
+        warn!(
+            tool = %req.tool_id,
+            stdout_truncated,
+            stderr_truncated,
+            "tool output exceeded capture cap; skipping cache write"
+        );
+    }
 
     let mut raw = RawOutput {
         tool_id: req.tool_id.clone(),
@@ -338,7 +348,7 @@ pub async fn run_command_capturing_file(
         }
     }
 
-    if status.success() {
+    if status.success() && !output_truncated {
         if let Some(c) = cache {
             if let Err(err) = c.put(&cache_key, &raw) {
                 warn!(tool = %req.tool_id, error = %err, "cache write failed");
@@ -349,10 +359,18 @@ pub async fn run_command_capturing_file(
     Ok(raw)
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: R, max_bytes: u64) -> Vec<u8> {
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: u64,
+) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
-    let _ = reader.take(max_bytes).read_to_end(&mut buf).await;
-    buf
+    let limit = max_bytes.saturating_add(1);
+    let _ = reader.take(limit).read_to_end(&mut buf).await;
+    let truncated = (buf.len() as u64) > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    (buf, truncated)
 }
 
 /// Kills a process and all its descendant processes.
@@ -376,7 +394,23 @@ async fn kill_process_tree(pid: Option<u32>) {
 
     #[cfg(not(windows))]
     {
-        let _ = pid;
+        let mut pkill_cmd = Command::new("pkill");
+        pkill_cmd
+            .args(["-TERM", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pkill_cmd.status()).await;
+
+        let mut kill_cmd = Command::new("kill");
+        kill_cmd
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), kill_cmd.status()).await;
     }
 }
 
@@ -549,8 +583,9 @@ mod tests {
     #[tokio::test]
     async fn read_capped_truncates_at_limit() {
         let data = b"0123456789abcdef";
-        let out = read_capped(std::io::Cursor::new(&data[..]), 6).await;
+        let (out, truncated) = read_capped(std::io::Cursor::new(&data[..]), 6).await;
         assert_eq!(out, b"012345");
+        assert!(truncated);
     }
 
     #[test]

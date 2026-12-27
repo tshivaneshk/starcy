@@ -42,11 +42,11 @@ pub fn parse_apksigner(output: &str) -> SigningInfo {
         }
 
         if line.eq_ignore_ascii_case("Verifies") {
-            info.verified = true;
+            info.verification = starcy_model::SigningVerificationStatus::CryptoVerified;
             continue;
         }
         if line.eq_ignore_ascii_case("DOES NOT VERIFY") {
-            info.verified = false;
+            info.verification = starcy_model::SigningVerificationStatus::Failed;
             continue;
         }
 
@@ -159,7 +159,10 @@ fn parse_scheme_bool(line: &str, needle: &str) -> Option<bool> {
 pub fn normalize_signing(info: &SigningInfo, min_sdk: Option<u32>, tool_id: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
 
-    if !info.verified {
+    if info.verification == starcy_model::SigningVerificationStatus::Failed
+        || (info.verification == starcy_model::SigningVerificationStatus::Unsigned
+            && !info.errors.is_empty())
+    {
         let rule_id = "android.signing.verification_failed";
         let detail = if info.errors.is_empty() {
             "APK signature verification failed".to_string()
@@ -668,7 +671,10 @@ WARNING: META-INF/services/foo not protected by signature.\r\n";
     #[test]
     fn parses_apksigner_schemes_and_certs() {
         let info = parse_apksigner(V1_ONLY_DEBUG_OUTPUT);
-        assert!(info.verified);
+        assert_eq!(
+            info.verification,
+            starcy_model::SigningVerificationStatus::CryptoVerified
+        );
         assert!(info.v1);
         assert!(!info.v2);
         assert!(!info.v3);
@@ -721,7 +727,11 @@ Verified using v3 scheme (APK Signature Scheme v3): true\n\
 Signer #1 certificate DN: CN=Example Corp, O=Example, C=US\n\
 Signer #1 certificate SHA-256 digest: deadbeef\n";
         let info = parse_apksigner(ok_release);
-        assert!(info.verified && info.v1 && info.v2 && info.v3);
+        assert_eq!(
+            info.verification,
+            starcy_model::SigningVerificationStatus::CryptoVerified
+        );
+        assert!(info.v1 && info.v2 && info.v3);
         assert!(normalize_signing(&info, Some(21), "apksigner").is_empty());
     }
 }
