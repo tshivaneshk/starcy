@@ -2,19 +2,26 @@
 //! Stage 3a ELF `checksec`, in-process YARA-X scanning, native YAML rule
 //! engine, library fingerprinting, and DEX metadata inspection.
 
+pub mod api34_checks;
 pub mod apksig;
 pub mod checksec;
 pub mod dex_meta;
 pub mod error;
 pub mod framework;
 pub mod intake;
+pub mod jni_surface;
 pub mod lib_fingerprint;
 pub mod manifest;
 pub mod nsc;
 pub mod rules_engine;
 pub mod yara_scan;
 
+pub use api34_checks::{check_api34_manifest, check_api34_source};
 pub use apksig::inspect_apk_signing_native;
+pub use jni_surface::{
+    analyze_native_surface_bytes, build_surface_from_symbols, demangle_jni_export, JniExport,
+    NativeAttackSurface, UNSAFE_LIBC_SYMBOLS,
+};
 
 pub use checksec::{
     analyze_elf_bytes, analyze_elf_file, build_framework_aware_native_findings,

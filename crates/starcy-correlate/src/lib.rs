@@ -4,10 +4,12 @@
 pub mod dedup;
 pub mod error;
 pub mod reachability;
+pub mod taint;
 
 pub use dedup::{collapse_occurrences, deduplicate_findings};
 pub use error::CorrelateError;
 pub use reachability::{enrich_reachability, CallGraph, ReachabilityIndex};
+pub use taint::{classify_taint_sink, trace_exported_taint_paths};
 
 use starcy_model::{sort_findings, CallEdge, ExportedComponent, Finding, SbomComponent};
 

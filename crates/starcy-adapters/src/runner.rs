@@ -34,8 +34,35 @@ pub struct CacheKey {
     pub args: Vec<String>,
 }
 
+/// Strips volatile output-directory flags so cache keys hit across runs (PERF-02).
+pub fn normalize_cache_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--out" | "-o" | "--output" | "-d" | "--output-dir"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--out=")
+            || arg.starts_with("--output=")
+            || arg.starts_with("--output-dir=")
+        {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
 impl CacheKey {
-    /// Constructs a new cache key.
+    /// Constructs a new cache key with volatile output-path arguments normalized.
     pub fn new(
         tool_version: impl Into<String>,
         input_sha256: impl Into<String>,
@@ -44,7 +71,7 @@ impl CacheKey {
         Self {
             tool_version: tool_version.into(),
             input_sha256: input_sha256.into(),
-            args,
+            args: normalize_cache_args(&args),
         }
     }
 
@@ -586,6 +613,31 @@ mod tests {
         let (out, truncated) = read_capped(std::io::Cursor::new(&data[..]), 6).await;
         assert_eq!(out, b"012345");
         assert!(truncated);
+    }
+
+    #[test]
+    fn cache_key_normalizes_volatile_output_paths() {
+        let k1 = CacheKey::new(
+            "jadx-1.5.0",
+            "abc123",
+            vec![
+                "--threads".into(),
+                "4".into(),
+                "--out".into(),
+                "/tmp/run1".into(),
+            ],
+        );
+        let k2 = CacheKey::new(
+            "jadx-1.5.0",
+            "abc123",
+            vec![
+                "--threads".into(),
+                "4".into(),
+                "--out".into(),
+                "/tmp/run2".into(),
+            ],
+        );
+        assert_eq!(k1.digest(), k2.digest());
     }
 
     #[test]
